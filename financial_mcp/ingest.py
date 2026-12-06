@@ -95,8 +95,10 @@ def _alias_transition_lock() -> Iterator[None]:
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR)
     try:
         if os.name == "nt":
+            # typeshed only declares msvcrt's members when mypy targets win32,
+            # so these look-ups are untyped when checking for the POSIX CI.
             import msvcrt
-            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)  # type: ignore[attr-defined]
         else:
             import fcntl  # type: ignore[import]
             fcntl.flock(fd, fcntl.LOCK_EX)  # type: ignore[attr-defined]
@@ -104,7 +106,7 @@ def _alias_transition_lock() -> Iterator[None]:
     finally:
         if os.name == "nt":
             import msvcrt
-            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
         else:
             import fcntl  # type: ignore[import]
             fcntl.flock(fd, fcntl.LOCK_UN)  # type: ignore[attr-defined]

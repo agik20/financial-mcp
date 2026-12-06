@@ -1041,6 +1041,26 @@ class TestAliasTransitionLock:
             pass
         # No exception = lock acquired and released cleanly
 
+    def test_windows_branch_uses_msvcrt_locking(self, monkeypatch):
+        """The nt branch acquires and releases via msvcrt.locking — mocked so
+        the Windows path is covered on Linux CI."""
+        import sys
+        import types
+        import financial_mcp.ingest as mod
+
+        calls = []
+        fake = types.ModuleType("msvcrt")
+        fake.LK_LOCK = 1
+        fake.LK_UNLCK = 0
+        fake.locking = lambda fd, mode, nbytes: calls.append((mode, nbytes))
+        monkeypatch.setattr(mod.os, "name", "nt", raising=False)
+        monkeypatch.setitem(sys.modules, "msvcrt", fake)
+
+        with mod._alias_transition_lock():
+            pass
+
+        assert calls == [(1, 1), (0, 1)]
+
     def test_lock_file_created_in_temp_dir(self):
         """The lock file is created in a predictable temp location."""
         import financial_mcp.ingest as mod
