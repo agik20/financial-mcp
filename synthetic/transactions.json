@@ -1,0 +1,72 @@
+[
+  {
+    "transaction_id": "TX-00001",
+    "transaction_date": "2026-01-05",
+    "category": "Salary",
+    "type": "Income",
+    "parent_category": "Financial",
+    "source_account": "BNI",
+    "destination_account": null,
+    "amount": 7500000,
+    "signed_amount": 7500000,
+    "currency": "IDR",
+    "description": "Monthly salary (synthetic sample)",
+    "pay_cycle": "2026-01-01"
+  },
+  {
+    "transaction_id": "TX-00002",
+    "transaction_date": "2026-01-06",
+    "category": "Food & Drink",
+    "type": "Expense",
+    "parent_category": "Living",
+    "source_account": "BNI",
+    "destination_account": null,
+    "amount": 45000,
+    "signed_amount": -45000,
+    "currency": "IDR",
+    "description": "Lunch (synthetic sample)",
+    "pay_cycle": "2026-01-01"
+  },
+  {
+    "transaction_id": "TX-00003",
+    "transaction_date": "2026-01-08",
+    "category": "Bank Transfer",
+    "type": "Transfer",
+    "parent_category": "Internal",
+    "source_account": "BNI",
+    "destination_account": "BRI",
+    "amount": 500000,
+    "signed_amount": -500000,
+    "currency": "IDR",
+    "description": "Transfer to savings (synthetic sample)",
+    "pay_cycle": null
+  },
+  {
+    "transaction_id": "TX-00004",
+    "transaction_date": "2026-01-15",
+    "category": "Utilities",
+    "type": "Expense",
+    "parent_category": "Living",
+    "source_account": "BNI",
+    "destination_account": null,
+    "amount": 380000,
+    "signed_amount": -380000,
+    "currency": "IDR",
+    "description": "Electricity bill (synthetic sample)",
+    "pay_cycle": "2026-01-01"
+  },
+  {
+    "transaction_id": "TX-00005",
+    "transaction_date": "2026-01-20",
+    "category": "Transport",
+    "type": "Expense",
+    "parent_category": "Living",
+    "source_account": "BNI",
+    "destination_account": null,
+    "amount": 120000,
+    "signed_amount": -120000,
+    "currency": "IDR",
+    "description": "Fuel (synthetic sample)",
+    "pay_cycle": "2026-01-01"
+  }
+]

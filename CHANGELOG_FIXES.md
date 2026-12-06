@@ -2,6 +2,20 @@
 
 Terbaru di atas, terlama di bawah.
 
+### Fix #6 — Data sintetis TX-00003 tak valid: kategori/tipe/parent salah
+
+| | |
+|---|---|
+| Tanggal | 2026-11-26 |
+| File | `synthetic/transactions.json` |
+| Masalah | TX-00003 memakai `category="Transfer"`, `type="Expense"`, `parent_category="Financial"` — ketiganya salah terhadap skema kanonik. `category` harus berupa label kategori yang dikenal (`CATEGORY_MAPPING`), bukan jenis transaksi; transfer ber-tipe `Transfer` tidak boleh ber-tipe `Expense`; dan parent transfer bukan `Financial`. Akibatnya `generate_actions` (yang memvalidasi tiap baris) melempar `ValueError` di baris 3 dari 5, sehingga pipeline tidak pernah sampai ke ingestion. |
+| Akar | Data sintetis ditulis sebagai *tipe* transaksi alih-alih *kategori* — `type` dan `category` ditukar peran, dan parent diinferensikan asal. Transfer sesungguhnya: `category="Bank Transfer"` (kategori leaf di bawah parent `Internal`, parent-nya `Internal`), `type="Transfer"`, `pay_cycle=null`, `signed_amount<0`, `destination_account` terisi. |
+| Fix | TX-00003 diperbaiki ke `category="Bank Transfer"`, `type="Transfer"`, `parent_category="Internal"`, `pay_cycle=null` (field lain sudah benar: `source=BNI`, `destination=BRI`, `amount=500000`, `signed=-500000`). |
+| Verifikasi | `python -c "...validate_transaction per doc; generate_actions('synthetic/transactions.json', '__synth_test__')"` → **5/5 doc lolos** (sebelumnya gagal di doc ke-3). Suite penuh: `uv run pytest -q` → 517 passed, 1 warning. |
+| Pelajaran | Data sample/sintetis harus divalidasi lewat pipeline sesungguhnya (skema kanonik + validator), bukan cuma "terlihat mirip". Skema kanonik memisahkan `type` (Expense/Income/Transfer) dari `category` (label daun `CATEGORY_MAPPING`); transfer = `Bank Transfer`/`Internal`, bukan `Transfer`/`Financial`. |
+| Log Keyword | synthetic, TX-00003, Bank Transfer, Internal, generate_actions, category, type, parent_category |
+| Deploy | — (lokal saja; belum commit/push) |
+
 ### Fix #5 — Validasi `destination_account` non-Transfer: cabang `else` tak terjangkau
 
 | | |

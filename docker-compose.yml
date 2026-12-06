@@ -1,0 +1,28 @@
+# Local development Elasticsearch for financial-mcp.
+# Run:  docker compose up -d
+# Health: curl http://localhost:9200/_cluster/health
+services:
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.17.0
+    container_name: financial-mcp-es
+    environment:
+      # Dev-only security posture: unbound, single-node, no auth, no auto-install.
+      # xpack.security.enabled=false: local dev instance with no auth.
+      # Do NOT run a network-exposed instance with these settings.
+      - xpack.security.enabled=false
+      - discovery.type=single-node
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+    ports:
+      - "9200:9200"
+    volumes:
+      - es_data:/usr/share/elasticsearch/data
+    healthcheck:
+      # curl ships in the 8.x image.
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+volumes:
+  es_data:

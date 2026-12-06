@@ -65,7 +65,13 @@ Each ingestion run:
 
 If any step before the alias switch fails, the staging index is cleaned up and
 the alias is untouched. The previous physical index is always kept — the
-operator can manually roll back at any time.
+operator can manually roll back at any time via
+`ingest.py::rollback_alias(client, new_index, previous_index)`:
+preconditions are checked first (both indexes exist, alias currently targets
+the new index), the alias is moved back atomically, and the new index is
+left in place. If the post-switch readback shows the alias in an unexpected
+state, `run_ingest` reports the ambiguity in `IngestResult.error` and names
+`rollback_alias` as the recovery path.
 
 ### Query path
 
@@ -146,9 +152,9 @@ Natural-language response
 | Build Backend | setuptools |
 | MCP Transport | stdio |
 | LLM | None on server; handled by MCP client |
-| Containerization | Not currently implemented |
+| Containerization | Docker Compose for Elasticsearch (`docker-compose.yml`) |
 | Testing | pytest + 517 tests (mocked ES client, no live cluster required) |
-| CI/CD | Not currently implemented |
+| CI/CD | GitHub Actions (`.github/workflows/ci.yml`) — pytest + mypy on every push/PR |
 
 ## Project Structure
 
@@ -251,6 +257,36 @@ ES_API_KEY=
 
 No `.env` file is required by the current implementation.
 
+## Running Elasticsearch with Docker
+
+For local development, `docker-compose.yml` starts a single-node
+Elasticsearch 8.17 with security disabled (dev only):
+
+```bash
+docker compose up -d
+docker compose logs -f elasticsearch   # wait for health check to pass
+curl http://localhost:9200/_cluster/health
+```
+
+Stop and remove the container (the volume preserves data):
+
+```bash
+docker compose down
+```
+
+The MCP server itself is not containerized — it runs from source and points
+at `http://localhost:9200` by default.
+
+## CI
+
+GitHub Actions (`.github/workflows/ci.yml`) runs on every push to `main` and
+on every pull request, on Python 3.14:
+
+1. `pip install -r requirements.txt pytest pytest-asyncio mypy pandas-stubs`
+2. `python -m pytest tests/ -q` — full suite (517 tests, mocked ES client; no
+   live cluster required)
+3. `python -m mypy financial_mcp/`
+
 ## Data Conversion
 
 `converter.py` converts the source CSV into the normalized JSON format used by Elasticsearch.
@@ -302,7 +338,8 @@ operator can manually roll back.
 Run with:
 
 ```bash
-python -m financial_mcp.ingest
+python -m financial_mcp.ingest                 # default data/ path
+python -c "from financial_mcp.ingest import run_ingest; print(run_ingest('synthetic/transactions.json'))"
 ```
 
 Output on success:
@@ -416,6 +453,35 @@ The server also provides three MCP prompts for common analysis workflows:
 - `cashflow_check`
 
 These prompts provide structured entry points for common financial-analysis tasks while the underlying data retrieval remains handled by the MCP tools.
+
+## Demo Script (Claude Desktop)
+
+End-to-end demo assuming `docker compose up -d` is running and the synthetic
+dataset is ingested:
+
+1. **Ingest** — run the pipeline against the shipped synthetic data:
+   ```bash
+   uv run python -c "from financial_mcp.ingest import run_ingest; print(run_ingest('synthetic/transactions.json'))"
+   ```
+   Expected: `IngestResult(success=True, staging_index=..., docs=5)`.
+   The plain CLI entry `python -m financial_mcp.ingest` ingests the default
+   `data/` path instead.
+2. **Verify alias** — confirm the live alias target:
+   ```bash
+   curl "http://localhost:9200/_aliases?filter_path=*.aliases"
+   ```
+3. **Register the MCP server** — add the Claude Desktop configuration from
+   the "Claude Desktop Configuration" section, with `cwd` set to the repo
+   root. Restart Claude Desktop.
+4. **Query** — ask Claude, e.g. `"Berapa total pengeluaran saya?"` and
+   `"Tampilkan transaksi terakhir saya"`. The client calls
+   `get_financial_summary` / `query_transactions` against the alias and
+   returns the synthetic results (5 documents: 1 salary, 2 expenses,
+   1 transfer, 1 utilities, 1 transport — transfer excluded from totals).
+5. **Rollback drill (optional)** — with both old and new indexes present,
+   call `rollback_alias` to move the alias back; both indexes remain.
+
+No screenshots are bundled; the steps above are the reproducible script.
 
 ## Example Queries
 
@@ -580,9 +646,12 @@ Never commit:
 - Authentication tokens
 - Other personal or financial information
 
-The `data/` directory is intended to remain excluded from version control.
+The `data/` directory is intended to remain excluded from version control
+and has never been committed to this repository's history.
 
-The repository's Git history has been cleaned after sensitive development data was previously committed during early development.
+`synthetic/transactions.json` is a small, clearly-labeled fake dataset
+(5 records) provided so the converter/ingestion pipeline can be
+exercised without real transaction data.
 
 ## Development Status
 
@@ -594,11 +663,11 @@ Current state:
 - mypy-clean type checking (`uv run mypy financial_mcp/` → 0 errors)
 - Staging-index ingestion with atomic alias switch
 - Canonical 12-field schema with strict validation
+- GitHub Actions CI (pytest + mypy) and Docker Compose for local Elasticsearch
+- Synthetic sample dataset (`synthetic/transactions.json`) validated end-to-end
 - No release tags
 - No linting configuration
 - No pre-commit hooks
-- No GitHub Actions CI/CD
-- No Docker configuration
 - Single-source transaction dataset
 - No documented public roadmap yet
 
