@@ -136,9 +136,25 @@ class TestCleanCurrency:
         with pytest.raises(ValueError):
             clean_currency("")
 
-    def test_indonesian_thousand_sep_unsupported(self):
-        with pytest.raises(ValueError):
-            clean_currency("Rp 1.000")
+    def test_indonesian_thousand_sep_supported(self):
+        # "Rp1.234.567" — Indonesian thousands format (period separator)
+        assert clean_currency("Rp1.234.567") == 1234567
+        # "Rp 1.000" — single-group Indonesian thousands
+        assert clean_currency("Rp 1.000") == 1000
+
+    def test_indonesian_decimal_round_half_up(self):
+        # "Rp 1.234,56" → 1234.56 → round half-up → 1235
+        assert clean_currency("Rp 1.234,56") == 1235
+        # "Rp 1.234,49" → 1234.49 → 1234
+        assert clean_currency("Rp 1.234,49") == 1234
+        # "Rp 1.234,5" → 1234.5 → 1235 (half-up)
+        assert clean_currency("Rp 1.234,5") == 1235
+        # "Rp 1.234,50" → 1234.50 → 1235
+        assert clean_currency("Rp 1.234,50") == 1235
+
+    def test_negative_indonesian_thousand(self):
+        # "-Rp1.234.567" — negative Indonesian thousands
+        assert clean_currency("-Rp1.234.567") == -1234567
 
 
 # ---------------------------------------------------------------------------

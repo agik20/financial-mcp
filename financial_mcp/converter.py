@@ -15,6 +15,7 @@ import os
 import sys
 import tempfile
 from datetime import datetime
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
@@ -70,6 +71,20 @@ class ConversionError(Exception):
 def clean_currency(value: Any) -> Optional[int]:
     """Strip currency formatting and return an integer.
 
+    Supported formats:
+
+    - ``"Rp588,000"`` / ``"Rp 588,000"`` — comma as thousands separator
+      (the format the shipped source CSV actually uses).
+    - ``"Rp1.234.567"`` — Indonesian thousands format (period separator).
+    - ``"Rp 1.234,56"`` — Indonesian decimal format (period = thousands,
+      comma = decimal).
+
+    Rounding policy for decimals: round to the nearest integer with
+    .5 rounded **up** (``Decimal.ROUND_HALF_UP``).  Example:
+    ``"Rp 1.234,56"`` -> ``1235``.  The decimal point is never treated
+    as a thousands separator, so ``"1.234,56"`` unambiguously means
+    1234.56.
+
     Args:
         value: Raw cell value, e.g. ``"Rp 1.234,56"``.
 
@@ -78,12 +93,31 @@ def clean_currency(value: Any) -> Optional[int]:
     """
     if pd.isna(value):
         return None
-    return int(
-        str(value)
-        .replace("Rp", "")
-        .replace(",", "")
-        .strip()
-    )
+    s = str(value).strip().replace("Rp", "").strip()
+    sign = 1
+    if s.startswith("-"):
+        sign = -1
+        s = s[1:].strip()
+    elif s.startswith("+"):
+        s = s[1:].strip()
+    # Normalize to one canonical decimal representation.
+    if "." in s and "," in s:
+        s = s.replace(".", "").replace(",", ".")
+    elif "." in s:
+        # "1.234.567" / "1.000" (thousands) or "1234.56" (decimal)
+        parts = s.split(".")
+        if all(len(p) == 3 for p in parts[1:]):
+            s = s.replace(".", "")
+        # else: already decimal ("1234.56") — keep as is
+    elif "," in s:
+        s = s.replace(",", "")
+    if not s:
+        raise ValueError("clean_currency: empty currency value")
+    try:
+        d = Decimal(s)
+    except InvalidOperation:
+        raise ValueError(f"clean_currency: invalid numeric value {value!r}") from None
+    return sign * int(d.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
 def parse_date(date_val: Any) -> Optional[pd.Timestamp]:

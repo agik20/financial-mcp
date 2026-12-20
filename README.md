@@ -313,6 +313,9 @@ is normalized into:
 588000
 ```
 
+Indonesian-formatted values are also supported: `Rp1.234.567` → `1234567`
+and `Rp 1.234,56` → `1235` (decimals rounded half-up to the nearest rupiah).
+
 The resulting JSON is stored under the `data/` directory.
 
 ## Data Ingestion
