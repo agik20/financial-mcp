@@ -255,7 +255,11 @@ ES_HOST=http://localhost:9200
 ES_API_KEY=
 ```
 
-No `.env` file is required by the current implementation.
+A `.env` file at the project root is loaded automatically (via
+`python-dotenv`); shell environment variables take precedence over any
+`.env` values.  A `.env` file is optional — all settings have safe
+defaults or may be exported directly in the shell.  Copy
+`.env.example` to `.env` as a starting point.
 
 ## Running Elasticsearch with Docker
 

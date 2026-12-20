@@ -8,6 +8,12 @@ import os
 import time
 from typing import Optional
 
+from dotenv import load_dotenv
+
+# Load a .env file from the working directory if present.  Existing
+# environment variables take precedence (load_dotenv default override=False).
+load_dotenv()
+
 # --- Elasticsearch -----------------------------------------------------------
 ES_HOST: str = os.getenv("ES_HOST", "http://localhost:9200")
 ES_API_KEY: Optional[str] = os.getenv("ES_API_KEY")

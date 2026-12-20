@@ -5,3 +5,6 @@ pydantic>=2.12.5
 
 # Data conversion (CLI helper)
 pandas>=2.0.0
+
+# .env auto-load
+python-dotenv>=1.0.0
