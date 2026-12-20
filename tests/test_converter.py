@@ -111,6 +111,17 @@ class TestTransformRowNullableFields:
         assert result["source_account"] == "BNI"
         assert result["category"] == "Food & Drink"
 
+    def test_nan_id_raises_valueerror(self):
+        """A blank ID cell read as NaN must raise, not produce 'nan'."""
+        row = _make_row(**{"ID": float("nan")})
+        with pytest.raises(ValueError, match="transaction_id is missing"):
+            transform_row(row)
+
+    def test_none_id_raises_valueerror(self):
+        row = _make_row(**{"ID": None})
+        with pytest.raises(ValueError, match="transaction_id is missing"):
+            transform_row(row)
+
 
 # ---------------------------------------------------------------------------
 # clean_currency

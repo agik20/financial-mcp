@@ -318,6 +318,9 @@ def transform_row(row: pd.Series) -> Dict[str, Any]:
     transaction_date = parse_date(row["Date"])
     pay_cycle = parse_date(row["Pay Cycle"])
 
+    if pd.isna(row["ID"]):
+        raise ValueError("transaction_id is missing")
+
     return {
         "transaction_id": str(row["ID"]).strip(),
         "transaction_date": (
