@@ -13,7 +13,10 @@ services:
       - discovery.type=single-node
       - ES_JAVA_OPTS=-Xms512m -Xmx512m
     ports:
-      - "9200:9200"
+      # Bind to localhost only.  With xpack.security.enabled=false there is
+      # no authentication, so exposing 9200 on 0.0.0.0 would let any device
+      # on the local network reach an unauthenticated Elasticsearch.
+      - "127.0.0.1:9200:9200"
     volumes:
       - es_data:/usr/share/elasticsearch/data
     healthcheck:
