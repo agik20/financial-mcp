@@ -34,7 +34,7 @@ The project currently uses a single sample financial transaction dataset and a l
 - Expose financial operations through MCP tools
 - Provide MCP prompts for common financial analysis workflows
 - Run entirely against a local Elasticsearch instance
-- 517 automated tests covering ingestion, query, and validation logic
+- 531 automated tests covering ingestion, query, and validation logic
 
 ## Architecture
 
@@ -143,7 +143,7 @@ Natural-language response
 
 | Component | Technology |
 |---|---|
-| Language | Python 3.14 |
+| Language | Python 3.14 (minimum `requires-python >= 3.10`) |
 | MCP | `mcp[cli]` / FastMCP |
 | Search & Analytics | Elasticsearch 8.x |
 | Data Validation | Pydantic 2.x |
@@ -153,8 +153,8 @@ Natural-language response
 | MCP Transport | stdio |
 | LLM | None on server; handled by MCP client |
 | Containerization | Docker Compose for Elasticsearch (`docker-compose.yml`) |
-| Testing | pytest + 517 tests (mocked ES client, no live cluster required) |
-| CI/CD | GitHub Actions (`.github/workflows/ci.yml`) — pytest + mypy on every push/PR |
+| Testing | pytest + 531 tests (mocked ES client, no live cluster required) |
+| CI/CD | GitHub Actions (`.github/workflows/ci.yml`) — gitleaks secret scan + pytest + mypy on every push/PR |
 
 ## Project Structure
 
@@ -173,7 +173,7 @@ financial-mcp/
 │       ├── transactions.py
 │       └── analytics.py
 │
-├── tests/                 # 517 pytest tests (mocked, no live ES needed)
+├── tests/                 # 531 pytest tests (mocked, no live ES needed)
 ├── docs/
 └── USER_MANUAL.md
 ├── data/
@@ -197,7 +197,7 @@ financial-mcp/
 
 ## Prerequisites
 
-- Python 3.14
+- Python 3.14 (CI target; package metadata allows >= 3.10)
 - Elasticsearch 8.x
 - `uv`
 - Claude Desktop or another MCP-compatible client
@@ -230,6 +230,7 @@ dependencies = [
     "mcp[cli]>=1.26.0",
     "pydantic>=2.12.5",
     "pandas>=2.0.0",
+    "python-dotenv>=1.0.0",
 ]
 ```
 
@@ -286,10 +287,13 @@ at `http://localhost:9200` by default.
 GitHub Actions (`.github/workflows/ci.yml`) runs on every push to `main` and
 on every pull request, on Python 3.14:
 
-1. `pip install -r requirements.txt pytest pytest-asyncio mypy pandas-stubs`
-2. `python -m pytest tests/ -q` — full suite (517 tests, mocked ES client; no
+1. `uv sync --locked --group dev`
+2. `uv run python -m pytest tests/ -q` — full suite (531 tests, mocked ES client; no
    live cluster required)
-3. `python -m mypy financial_mcp/`
+3. `uv run python -m mypy financial_mcp/`
+
+A separate `secret-scan` job runs `gitleaks` across the full git history on
+every push to `main` and every pull request.
 
 ## Data Conversion
 
@@ -510,9 +514,6 @@ Once connected to Claude Desktop, examples of natural-language requests include:
 "Tampilkan 20 transaksi terakhir saya."
 ```
 
-```text
-```
-
 Claude translates these requests into appropriate MCP tool calls.
 
 For example:
@@ -666,11 +667,11 @@ This project is currently in **development**.
 
 Current state:
 
-- 517 automated tests (pytest, mocked ES — no live cluster required)
+- 531 automated tests (pytest, mocked ES — no live cluster required)
 - mypy-clean type checking (`uv run mypy financial_mcp/` → 0 errors)
 - Staging-index ingestion with atomic alias switch
 - Canonical 12-field schema with strict validation
-- GitHub Actions CI (pytest + mypy) and Docker Compose for local Elasticsearch
+- GitHub Actions CI (gitleaks + pytest + mypy) and Docker Compose for local Elasticsearch
 - Synthetic sample dataset (`synthetic/transactions.json`) validated end-to-end
 - No release tags
 - No linting configuration
@@ -694,7 +695,7 @@ The current implementation supports:
 - Daily / weekly / monthly time-series aggregation
 - Category-level spending analysis
 - Financial summary generation
-- 517 automated tests (pytest)
+- 531 automated tests (pytest)
 
 ## Roadmap
 

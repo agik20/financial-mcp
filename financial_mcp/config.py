@@ -2,6 +2,8 @@
 
 All Elasticsearch connection settings, index names, and data file paths
 are defined here so that other modules import a single source of truth.
+A `.env` file in the working directory is loaded at import time via
+python-dotenv; shell environment variables take precedence over `.env`.
 """
 
 import os
