@@ -3,7 +3,7 @@ import json
 import logging
 from contextlib import asynccontextmanager
 from datetime import date
-from typing import Any, AsyncGenerator, Dict, Iterator, Optional
+from typing import Any, AsyncGenerator, Dict, Iterator, List, Optional
 
 from elasticsearch import AsyncElasticsearch, Elasticsearch
 
@@ -444,11 +444,13 @@ async def get_async_es_client() -> AsyncGenerator[AsyncElasticsearch, None]:
 # Bulk-action generator
 # ---------------------------------------------------------------------------
 
-def generate_actions(
-    filepath: str,
-    index_name: str,
-) -> Iterator[Dict[str, Any]]:
+def load_validated_documents(filepath: str) -> List[Dict[str, Any]]:
+    """Read the dataset once and validate every record against the schema.
 
+    Raises ``ValueError`` on a bad root, empty dataset, invalid record,
+    or duplicate ``transaction_id``.  No action is built and no
+    Elasticsearch state is touched.
+    """
     with open(filepath, "r", encoding="utf-8") as file:
         data = json.load(file)
 
@@ -459,9 +461,8 @@ def generate_actions(
         raise ValueError("Transaction dataset is empty")
 
     seen_ids = set()
-    validated_documents = []
+    validated_documents: List[Dict[str, Any]] = []
 
-    # Phase 1: Validate the entire dataset before yielding anything.
     for row_number, doc in enumerate(data, start=1):
         if not isinstance(doc, dict):
             raise ValueError(
@@ -485,13 +486,31 @@ def generate_actions(
                 f"Validation failed at row {row_number}: {exc}"
             ) from exc
 
-    # Phase 2: Yield actions only after every document is valid.
+    return validated_documents
+
+
+def build_actions(
+    validated_documents: List[Dict[str, Any]],
+    index_name: str,
+) -> Iterator[Dict[str, Any]]:
+    """Turn already-validated documents into bulk-index actions.
+
+    Does not read a file and does not re-validate.
+    """
     for doc in validated_documents:
         yield {
             "_index": index_name,
             "_id": doc["transaction_id"],
             "_source": doc,
         }
+
+
+def generate_actions(
+    filepath: str,
+    index_name: str,
+) -> Iterator[Dict[str, Any]]:
+    """Read, validate, then yield bulk actions (backward-compatible wrapper)."""
+    yield from build_actions(load_validated_documents(filepath), index_name)
 
 
 # ---------------------------------------------------------------------------

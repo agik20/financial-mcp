@@ -48,8 +48,9 @@ from financial_mcp.config import (
 )
 from financial_mcp.es_client import (
     INDEX_MAPPING,
+    build_actions,
     create_es_client,
-    generate_actions,
+    load_validated_documents,
 )
 
 logger = logging.getLogger(__name__)
@@ -255,42 +256,13 @@ class SwitchOutcome:
 def preflight(data_path: str = DATA_FILE_PATH) -> int:
     """Validate the entire JSON dataset and return the expected document count.
 
-    No Elasticsearch state is touched here.  A :class:`FileNotFoundError`,
-    :class:`ValueError` (schema / duplicate / bad root), or :class:`json`
-    error is raised and the caller is expected to abort before creating any
-    index.
+    The dataset is read and validated exactly once (via
+    :func:`load_validated_documents`).  No Elasticsearch state is touched.
+    A :class:`FileNotFoundError`, :class:`ValueError` (schema / duplicate /
+    bad root), or :class:`json` error is raised and the caller is expected
+    to abort before creating any index.
     """
-    docs = _load_dataset(data_path)
-    expected = len(docs)
-    # Force the full validation pass: iterating the generator yields *zero*
-    # items until every record has been validated; only then does the
-    # generator start producing actions.  We break after the first action --
-    # the validation work has already completed.
-    for _action in generate_actions(data_path, "__preflight__"):
-        break
-    return expected
-
-
-def _load_dataset(data_path: str) -> List[Dict[str, Any]]:
-    """Load and top-level-shape-check the JSON dataset.
-
-    Returns the parsed list (guaranteed non-empty).  Raises on any shape
-    violation so that preflight never proceeds with a bad root.
-    """
-    with open(data_path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    if not isinstance(data, list):
-        raise ValueError(
-            f"Transaction JSON root must be a list, got {type(data).__name__}"
-        )
-    if not data:
-        raise ValueError("Transaction JSON is empty; ingestion aborted")
-    for _i, doc in enumerate(data):
-        if not isinstance(doc, dict):
-            raise ValueError(
-                f"Transaction entry at index {_i} is not a JSON object"
-            )
-    return data
+    return len(load_validated_documents(data_path))
 
 
 # ---------------------------------------------------------------------------
@@ -397,15 +369,15 @@ def _create_staging_index(client: Elasticsearch, staging: str) -> bool:
 # ---------------------------------------------------------------------------
 # Step 4 -- Bulk ingestion
 # ---------------------------------------------------------------------------
-def _bulk_ingest(client: Elasticsearch, staging: str, data_path: str,
-                 expected: int) -> int:
-    """Bulk-index all validated documents into *staging* and return the
-    success count.
+def _bulk_ingest(client: Elasticsearch, staging: str,
+                 documents: List[Dict[str, Any]], expected: int) -> int:
+    """Bulk-index the already-validated *documents* into *staging* and
+    return the success count.
 
     Partial success is never treated as complete: any non-empty ``failed``
     list from :func:`helpers.bulk` raises, and the caller cleans up.
     """
-    actions = generate_actions(data_path, staging)
+    actions = build_actions(documents, staging)
     success, failed = helpers.bulk(client, actions)
     # ``failed`` is a list of ``{"index": {...error...}}`` dicts from
     # helpers.bulk; it can also be an int in edge cases (ES 8.x changed the
@@ -727,8 +699,14 @@ def run_ingest(
     result = IngestResult()
 
     # --- Step 1: Preflight ---
+    # Read and validate the dataset exactly once; the same in-memory list
+    # is reused for the bulk index so the file is never read a second
+    # time (avoids the TOCTOU window where the file changes between
+    # preflight and bulk, and saves the redundant validation pass).
+    documents: List[Dict[str, Any]] = []
     try:
-        result.expected_docs = preflight(data_path)
+        documents = load_validated_documents(data_path)
+        result.expected_docs = len(documents)
         result.stages.append("preflight")
         logger.info("Preflight OK: %d docs ready", result.expected_docs)
     except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
@@ -767,7 +745,7 @@ def run_ingest(
         result.stages.append("create_staging")
 
         # --- Step 4: Bulk ingest ---
-        indexed = _bulk_ingest(client, staging, data_path, result.expected_docs)
+        indexed = _bulk_ingest(client, staging, documents, result.expected_docs)
         result.indexed_docs = indexed
         result.stages.append("bulk_ingest")
 
