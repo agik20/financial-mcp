@@ -312,6 +312,18 @@ class TestValidateTransaction:
         with pytest.raises(ValueError, match="currency must be IDR"):
             validate_transaction(_valid_doc({"currency": "USD"}))
 
+    @pytest.mark.parametrize(
+        "bad_currency",
+        [[], ["IDR"], {}, {"IDR": 1}, 0, None],
+        ids=["list", "list_idr", "dict", "dict_idr", "int", "none"],
+    )
+    def test_unhashable_or_wrong_type_currency_raises_valueerror(
+        self, bad_currency
+    ):
+        """list / dict / int / None must raise ValueError, not TypeError."""
+        with pytest.raises(ValueError, match="currency must be IDR"):
+            validate_transaction(_valid_doc({"currency": bad_currency}))
+
     def test_pay_cycle_none_valid(self):
         validate_transaction(_valid_doc({"pay_cycle": None}))
 

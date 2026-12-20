@@ -342,7 +342,8 @@ def validate_transaction(doc: Dict[str, Any]) -> None:
         raise ValueError(f"{tid}description must be a string or null")
 
     # --- currency ---
-    if doc["currency"] not in ALLOWED_CURRENCIES:
+    currency = doc["currency"]
+    if not isinstance(currency, str) or currency not in ALLOWED_CURRENCIES:
         raise ValueError(f"{tid}currency must be IDR")
 
     # --- type-specific rules ---
