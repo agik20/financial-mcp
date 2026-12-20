@@ -4,6 +4,96 @@
 
 ---
 
+### Fix #32 — .env.example: komentar precedence shell env vars ambigu
+> Terverifikasi — commit `4936b8f` (2026-12-20)
+
+| | |
+|---|---|
+| Tanggal | 2026-12-20 |
+| File | `.env.example` |
+| Masalah | Komentar awal .env.example hanya menyebut "shell env vars take precedence" tanpa menyebut mekanisme `load_dotenv` default `override=False`. |
+| Akar | Komentar ditulis sebelum B2 (python-dotenv) diimplementasikan; mekanisme precedence tidak eksplisit. |
+| Fix | Komentar diperjelas: `load_dotenv` default `override=False` → shell environment variables take precedence over `.env` values. |
+| Verifikasi | `grep -n "precedence" .env.example` — teks sekarang menyebut mekanisme eksplisit. |
+| Deploy | commit `4936b8f` |
+
+---
+
+### Fix #31 — README: klaim Python 3.14 tanpa kualifikasi requires-python
+> Terverifikasi — commit `4936b8f` (2026-12-20)
+
+| | |
+|---|---|
+| Tanggal | 2026-12-20 |
+| File | `README.md` (2 lokasi) |
+| Masalah | README menyatakan "Python 3.14" sebagai requirement, padahal `pyproject.toml` punya `requires-python = ">=3.10"`. 3.14 adalah CI target, bukan minimum. |
+| Akar | Klaim ditulis saat CI di-pin ke 3.14; klaim minimum tidak diperbarui saat `requires-python` di-set ke `>=3.10`. |
+| Fix | Tech stack table: `Python 3.14 (minimum requires-python >= 3.10)`; Prerequisites: `Python 3.14 (CI target; package metadata allows >= 3.10)`. |
+| Verifikasi | `grep -n "3.14" README.md` — dua klaim sekarang dikualifikasi. |
+| Deploy | commit `4936b8f` |
+
+---
+
+### Fix #30 — config.py: docstring tidak mendokumentasikan .env auto-load
+> Terverifikasi — commit `4936b8f` (2026-12-20)
+
+| | |
+|---|---|
+| Tanggal | 2026-12-20 |
+| File | `financial_mcp/config.py` |
+| Masalah | Docstring modul tidak menyebut bahwa `.env` di-working-directory di-load otomatis via python-dotenv saat import. Perilaku B2 tidak terlihat di level modul. |
+| Akar | Docstring ditulis sebelum `load_dotenv()` ditambahkan di commit `5e79769`. |
+| Fix | Baris tambahan di docstring: "A `.env` file in the working directory is loaded at import time via python-dotenv; shell environment variables take precedence over `.env`." |
+| Verifikasi | `head -20 financial_mcp/config.py` — docstring sekarang mencakup mekanisme .env. |
+| Deploy | commit `4936b8f` |
+
+---
+
+### Fix #29 — README: dependency snippet tidak mencantumkan python-dotenv
+> Terverifikasi — commit `4936b8f` (2026-12-20)
+
+| | |
+|---|---|
+| Tanggal | 2026-12-20 |
+| File | `README.md` (section "Installation") |
+| Masalah | Snippet `dependencies = [...]` di README tidak mencantumkan `python-dotenv>=1.0.0` yang sudah ada di `pyproject.toml` sejak commit `5e79769`. |
+| Akar | Snippet tidak di-update saat B2 (python-dotenv) ditambahkan. |
+| Fix | Baris `"python-dotenv>=1.0.0"` ditambahkan ke snippet. |
+| Verifikasi | `grep -n "python-dotenv" README.md` — snippet sekarang lengkap. |
+| Deploy | commit `4936b8f` |
+
+---
+
+### Fix #28 — README: langkah CI menyebut pip, padahal workflow pakai uv
+> Terverifikasi — commit `4936b8f` (2026-12-20)
+
+| | |
+|---|---|
+| Tanggal | 2026-12-20 |
+| File | `README.md` (section "CI") |
+| Masalah | README mendeskripsikan langkah CI sebagai `pip install -r requirements.txt ...` padahal `.github/workflows/ci.yml` memakai `uv sync --locked --group dev` + `uv run python -m pytest` + `uv run python -m mypy`. |
+| Akar | Workflow di-migrasi ke uv; deskripsi README tidak di-update. |
+| Fix | Langkah CI di-rewrite sesuai workflow aktual: (1) `uv sync --locked --group dev`, (2) `uv run python -m pytest tests/ -q`, (3) `uv run python -m mypy financial_mcp/`. Job `secret-scan` (gitleaks) juga didokumentasikan. |
+| Verifikasi | `grep -n "uv sync" README.md` — langkah CI sesuai `ci.yml`. |
+| Deploy | commit `4936b8f` |
+
+---
+
+### Fix #27 — README: test count 517 stale (seharusnya 531)
+> Terverifikasi — commit `4936b8f` (2026-12-20); suite 531 passed (2026-12-20)
+
+| | |
+|---|---|
+| Tanggal | 2026-12-20 |
+| File | `README.md` (5 lokasi: Features, Tech Stack table, Project Structure, CI section, Development Status, Current Capabilities) |
+| Masalah | README menyebut "517 automated tests" di 6 lokasi; suite aktual 531 test. |
+| Akar | 14 test baru ditambahkan selama sesi fix (A1–A4, B2, C-fixes); angka README tidak di-update. |
+| Fix | Semua klaim "517" diganti "531". |
+| Verifikasi | `uv run python -m pytest tests/ -q --collect-only` → 531 collected. |
+| Deploy | commit `4936b8f` |
+
+---
+
 ### Fix #26 — Validasi `destination_account` non-Transfer: cabang `else` tak terjangkau (root CHANGELOG Fix #5)
 > Terverifikasi — 517 passed saat verifikasi (2026-11-20)
 
