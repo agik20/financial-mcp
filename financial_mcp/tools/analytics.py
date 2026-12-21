@@ -73,6 +73,7 @@ def register_analytics_tools(mcp: FastMCP) -> None:
         guard = check_tool_capability(params.dataset_id or "", "get_spending_by_category")
         if guard is not None and guard.get("status") == "unsupported":
             return guard_response(guard, params.dataset_id or "") or ""
+        partial_guard = guard  # non-None and partial → merge into response
         alias = _resolve_alias(params.dataset_id)
         tx_type = params.type or "Expense"
         must_clauses: list[Dict[str, Any]] = [
@@ -151,16 +152,19 @@ def register_analytics_tools(mcp: FastMCP) -> None:
 
             result.sort(key=lambda x: x["total"], reverse=True)
 
-            return json.dumps(
-                {
-                    "dataset_id": params.dataset_id,
-                    "type": tx_type,
-                    "grand_total": grand_total,
-                    "categories": result,
-                },
-                indent=2,
-                ensure_ascii=False,
-            )
+            resp: Dict[str, Any] = {
+                "dataset_id": params.dataset_id,
+                "type": tx_type,
+                "grand_total": grand_total,
+                "categories": result,
+            }
+            if partial_guard is not None:
+                resp["capability_warnings"] = {
+                    "status": "partial",
+                    "missing_capabilities": partial_guard.get("missing_capabilities", []),
+                    "message": partial_guard.get("message", ""),
+                }
+            return json.dumps(resp, indent=2, ensure_ascii=False)
         except MonetaryCoercionError as e:
             return json.dumps(
                 monetary_error(e.field), indent=2, ensure_ascii=False
@@ -200,6 +204,7 @@ def register_analytics_tools(mcp: FastMCP) -> None:
         guard = check_tool_capability(dataset_id, "get_financial_summary")
         if guard is not None and guard.get("status") == "unsupported":
             return guard_response(guard, dataset_id) or ""
+        partial_guard = guard  # non-None and partial → merge into response
         alias = _resolve_alias(dataset_id or None)
         es_query: Dict[str, Any] = {
             "size": 0,
@@ -279,19 +284,22 @@ def register_analytics_tools(mcp: FastMCP) -> None:
 
             total_documents = data["hits"]["total"]["value"]
 
-            return json.dumps(
-                {
-                    "dataset_id": dataset_id or None,
-                    "total_income": total_income,
-                    "total_expense": total_expense,
-                    "net_cash_flow": net_cash_flow,
-                    "income_source": income_source,
-                    "top_categories": top_categories,
-                    "total_documents": total_documents,
-                },
-                indent=2,
-                ensure_ascii=False,
-            )
+            resp: Dict[str, Any] = {
+                "dataset_id": dataset_id or None,
+                "total_income": total_income,
+                "total_expense": total_expense,
+                "net_cash_flow": net_cash_flow,
+                "income_source": income_source,
+                "top_categories": top_categories,
+                "total_documents": total_documents,
+            }
+            if partial_guard is not None:
+                resp["capability_warnings"] = {
+                    "status": "partial",
+                    "missing_capabilities": partial_guard.get("missing_capabilities", []),
+                    "message": partial_guard.get("message", ""),
+                }
+            return json.dumps(resp, indent=2, ensure_ascii=False)
         except MonetaryCoercionError as e:
             return json.dumps(
                 monetary_error(e.field), indent=2, ensure_ascii=False

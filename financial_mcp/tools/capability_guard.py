@@ -77,13 +77,18 @@ def check_tool_capability(
 def guard_response(guard: Optional[Dict[str, Any]], dataset_id: Optional[str]) -> Optional[str]:
     """Serialise a guard dict to the JSON string a tool should return.
 
-    Returns ``None`` when *guard* is ``None`` (supported → continue).
-    For ``partial`` the caller should merge into the normal response; for
-    ``unsupported`` this is the full response body.
+    * ``None`` guard → returns ``None`` (supported → continue normally).
+    * ``unsupported`` → returns the full guard JSON (caller returns it as the response).
+    * ``partial`` → returns the guard JSON with a ``_merge_hint`` marker so the
+      caller can merge ``missing_capabilities`` and ``message`` into its
+      normal response instead of discarding them.
     """
     if guard is None:
         return None
-    return json.dumps(guard, indent=2, ensure_ascii=False)
+    if guard.get("status") == "partial":
+        merged = dict(guard)
+        merged["_merge_hint"] = "merge into normal response; do not return this as the full response"
+    return json.dumps(merged if guard.get("status") == "partial" else guard, indent=2, ensure_ascii=False)
 
 
 def check_prompt_capability(

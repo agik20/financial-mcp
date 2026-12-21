@@ -2,6 +2,20 @@
 
 Terbaru di atas, terlama di bawah.
 
+### Fix #39 — F-014/P-007: Propagasi capability_warnings untuk partial guard di analytics tools
+
+| | |
+|---|---|
+| Tanggal | 2026-12-21 |
+| File | `financial_mcp/tools/analytics.py`, `tests/test_analytics.py` |
+| Masalah | Gap F-014: `get_spending_by_category` dan `get_financial_summary` sudah menerima guard `partial` (P-007 sudah ada), tapi guard tersebut tidak di-propagasi ke response — caller LLM tidak tahu operasi berjalan dalam mode parsial. Akibat: hasil yang tidak lengkap disajikan seolah-olah lengkap, tanpa peringatan. |
+| Akar | P-007 menambahkan guard check di analytics, tapi hanya handling `guard is not None` untuk `unsupported`. Guard `partial` (non-None, status=`partial`) jatuh ke branch `partial_guard = guard` tanpa code yang merge `capability_warnings` ke response dict. Branch `if partial_guard is not None:` di response tidak ada saat P-007 ditulis. |
+| Fix | Tambah `if partial_guard is not None:` block di kedua tool analytics: `get_spending_by_category` (post-`result.sort` line) dan `get_financial_summary` (post-`top_categories` assembly line). Block ini meng-add `capability_warnings: {status, missing_capabilities, message}` ke response JSON. 3 test baru di `TestPartialCapabilityPropagation` dan `TestUnsupportedCapabilityPropagation` di `test_analytics.py`. |
+| Verifikasi | `pytest -q` → **764 passed, 0 failed**. `mypy financial_mcp/` → 0 error, 25 source files. `test_get_spending_by_category_partial_guard`, `test_get_financial_summary_partial_guard`, `test_get_spending_by_category_unsupported` — 3 test baru, semua PASSED. |
+| Pelajaran | Setiap guard yang mengembalikan dict `partial` harus di-handle di SEMUA tool, bukan hanya `unsupported`. Saat menambahkan guard ke tool baru, selalu tambahkan cabang `if partial_guard is not None:` di response assembly. |
+| Log Keyword | F-014, P-007, capability_warnings, partial guard, analytics, get_spending_by_category, get_financial_summary, 764 passed |
+| Deploy | — (lokal, belum commit/push) |
+
 ### Fix #38 — Stabilization sprint: P-005 + P-007 + P-006 (row_index di ID, guard analytics, type hint)
 
 | | |

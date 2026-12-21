@@ -8,6 +8,7 @@ over stdio when executed directly::
 
 import calendar
 import re
+from datetime import datetime
 
 from mcp.server.fastmcp import FastMCP
 
@@ -58,10 +59,20 @@ def monthly_report(month: str = "", dataset_id: str = "") -> str:
             f"Missing capabilities: {guard.get('missing_capabilities', [])}. "
             f"Jalankan audit_capabilities setelah ingest terlebih dahulu."
         )
+    partial_guard = guard  # non-None and partial → append limitation note
     ds_hint = (
         f" (dataset_id='{dataset_id}')" if dataset_id else ""
     )
     ds_param = f", dataset_id='{dataset_id}'" if dataset_id else ""
+    _partial_note = ""
+    if partial_guard is not None:
+        _partial_note = (
+            f" CATATAN: dataset ini hanya secara parsial mendukung "
+            f"laporan bulanan — kemampuan yang tidak tersedia: "
+            f"{partial_guard.get('missing_capabilities', [])}. "
+            f"Bagian laporan yang membutuhkan kemampuan tersebut "
+            f"harus dihapus secara eksplisit; jangan mengarang data."
+        )
     if month:
         if not _MONTH_RE.fullmatch(month):
             raise ValueError("month must be in YYYY-MM format")
@@ -80,14 +91,24 @@ def monthly_report(month: str = "", dataset_id: str = "") -> str:
             f"end_date='{end}'{ds_param} untuk breakdown per kategori. "
             f"Tampilkan total pemasukan, pengeluaran, net, dan "
             f"kategori terbesar untuk bulan {month} saja."
+            f"{_partial_note}"
         )
+    now = datetime.now()
+    _cur = now.strftime('%Y-%m')
+    _start = f"{_cur}-01"
+    _last_day = calendar.monthrange(now.year, now.month)[1]
+    _end = f"{_cur}-{_last_day:02d}"
     return (
-        f"Buatkan laporan keuangan bulan ini{ds_hint}. "
-        f"PENTING: semua angka adalah untuk bulan berjalan, bukan "
-        f"kumulatif all-time.{ds_param} "
+        f"Buatkan laporan keuangan bulan ini ({_start} s.d. {_end})"
+        f"{ds_hint}. "
+        f"PENTING: semua query harus menggunakan rentang "
+        f"{_start} sampai {_end} — jangan gunakan data all-time "
+        f"untuk laporan bulanan.{ds_param} "
         f"Gunakan get_financial_summary{ds_param} untuk overview, "
-        f"lalu get_spending_by_category{ds_param} untuk detail per "
-        f"kategori bulan ini."
+        f"lalu get_spending_by_category dengan start_date='{_start}' "
+        f"end_date='{_end}'{ds_param} untuk detail per kategori bulan "
+        f"ini. Jangan menampilkan angka all-time di laporan ini."
+        f"{_partial_note}"
     )
 
 
@@ -117,6 +138,16 @@ def spending_analysis(
             f"digenerate: {guard.get('message', '')} "
             f"Missing capabilities: {guard.get('missing_capabilities', [])}."
         )
+    partial_guard = guard
+    _partial_note = ""
+    if partial_guard is not None:
+        _partial_note = (
+            f" CATATAN: dataset ini hanya secara parsial mendukung "
+            f"analisis pengeluaran — kemampuan yang tidak tersedia: "
+            f"{partial_guard.get('missing_capabilities', [])}. "
+            f"Bagian analisis yang membutuhkan kemampuan tersebut "
+            f"harus dihapus secara eksplisit; jangan mengarang data."
+        )
     ds_hint = f" (dataset_id='{dataset_id}')" if dataset_id else ""
     ds_param = f", dataset_id='{dataset_id}'" if dataset_id else ""
     return (
@@ -131,6 +162,7 @@ def spending_analysis(
         f"dan get_spending_by_category dengan start_date='{start_date}' "
         f"end_date='{end_date}'{ds_param} untuk breakdown kategori. "
         f"Identifikasi kategori terbesar dan berikan rekomendasi."
+        f"{_partial_note}"
     )
 
 
@@ -152,6 +184,16 @@ def cashflow_check(dataset_id: str = "") -> str:
             f"digenerate: {guard.get('message', '')} "
             f"Missing capabilities: {guard.get('missing_capabilities', [])}."
         )
+    partial_guard = guard
+    _partial_note = ""
+    if partial_guard is not None:
+        _partial_note = (
+            f" CATATAN: dataset ini hanya secara parsial mendukung "
+            f"periksa cashflow — kemampuan yang tidak tersedia: "
+            f"{partial_guard.get('missing_capabilities', [])}. "
+            f"Bagian analisis yang membutuhkan kemampuan tersebut "
+            f"harus dihapus secara eksplisit; jangan mengarang data."
+        )
     ds_hint = f" (dataset_id='{dataset_id}')" if dataset_id else ""
     ds_param = f", dataset_id='{dataset_id}'" if dataset_id else ""
     return (
@@ -170,6 +212,7 @@ def cashflow_check(dataset_id: str = "") -> str:
         f"keseimbangan (balance) akun, sehingga balance aktual "
         f"tidak dapat disimpulkan dari data transaksi. "
         f"Identifikasi bulan dengan pengeluaran tertinggi."
+        f"{_partial_note}"
     )
 
 

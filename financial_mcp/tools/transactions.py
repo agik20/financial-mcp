@@ -91,6 +91,7 @@ def register_transaction_tools(mcp: FastMCP) -> None:
         guard = check_tool_capability(dataset_id, "get_all_transactions")
         if guard is not None and guard.get("status") == "unsupported":
             return guard_response(guard, dataset_id) or ""
+        partial_guard = guard  # non-None and partial → merge into response
         alias = _resolve_alias(dataset_id or None)
         query: Dict[str, Any] = {
             "size": 50,
@@ -106,16 +107,19 @@ def register_transaction_tools(mcp: FastMCP) -> None:
         hits = data["hits"]["hits"]
         records = [h["_source"] for h in hits]
         total_records, _ = _parse_es_total(data["hits"]["total"])
-        return json.dumps(
-            {
-                "dataset_id": dataset_id or None,
-                "total_records": total_records,
-                "returned": len(records),
-                "data": records,
-            },
-            indent=2,
-            ensure_ascii=False,
-        )
+        resp: Dict[str, Any] = {
+            "dataset_id": dataset_id or None,
+            "total_records": total_records,
+            "returned": len(records),
+            "data": records,
+        }
+        if partial_guard is not None:
+            resp["capability_warnings"] = {
+                "status": "partial",
+                "missing_capabilities": partial_guard.get("missing_capabilities", []),
+                "message": partial_guard.get("message", ""),
+            }
+        return json.dumps(resp, indent=2, ensure_ascii=False)
 
     @mcp.tool()
     async def query_transactions(params: QueryTransactionParams) -> str:
@@ -151,6 +155,7 @@ def register_transaction_tools(mcp: FastMCP) -> None:
         guard = check_tool_capability(params.dataset_id or "", "query_transactions")
         if guard is not None and guard.get("status") == "unsupported":
             return guard_response(guard, params.dataset_id or "") or ""
+        partial_guard = guard  # non-None and partial → merge into response
         alias = _resolve_alias(params.dataset_id)
         must_clauses: list[Dict[str, Any]] = []
 
@@ -253,16 +258,19 @@ def register_transaction_tools(mcp: FastMCP) -> None:
                         }
                     )
 
-                return json.dumps(
-                    {
-                        "dataset_id": params.dataset_id,
-                        "aggregation": params.aggregation,
-                        "total_periods": len(result),
-                        "data": result,
-                    },
-                    indent=2,
-                    ensure_ascii=False,
-                )
+                agg_resp: Dict[str, Any] = {
+                    "dataset_id": params.dataset_id,
+                    "aggregation": params.aggregation,
+                    "total_periods": len(result),
+                    "data": result,
+                }
+                if partial_guard is not None:
+                    agg_resp["capability_warnings"] = {
+                        "status": "partial",
+                        "missing_capabilities": partial_guard.get("missing_capabilities", []),
+                        "message": partial_guard.get("message", ""),
+                    }
+                return json.dumps(agg_resp, indent=2, ensure_ascii=False)
             except MonetaryCoercionError as e:
                 return json.dumps(
                     monetary_error(e.field), indent=2, ensure_ascii=False
@@ -278,15 +286,18 @@ def register_transaction_tools(mcp: FastMCP) -> None:
         records = [h["_source"] for h in hits]
         total_matched, total_relation = _parse_es_total(data["hits"]["total"])
         has_more = _compute_has_more(total_matched, len(records), total_relation)
-        return json.dumps(
-            {
-                "dataset_id": params.dataset_id,
-                "total_matched": total_matched,
-                "returned": len(records),
-                "has_more": has_more,
-                "total_relation": total_relation,
-                "data": records,
-            },
-            indent=2,
-            ensure_ascii=False,
-        )
+        list_resp: Dict[str, Any] = {
+            "dataset_id": params.dataset_id,
+            "total_matched": total_matched,
+            "returned": len(records),
+            "has_more": has_more,
+            "total_relation": total_relation,
+            "data": records,
+        }
+        if partial_guard is not None:
+            list_resp["capability_warnings"] = {
+                "status": "partial",
+                "missing_capabilities": partial_guard.get("missing_capabilities", []),
+                "message": partial_guard.get("message", ""),
+            }
+        return json.dumps(list_resp, indent=2, ensure_ascii=False)

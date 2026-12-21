@@ -1531,5 +1531,146 @@ class TestDecimalPercentageBoundaries:
         assert pct == 50.0
 
 
+class TestPartialCapabilityPropagation:
+    """Verify that when check_tool_capability returns a partial guard,
+    the tool response includes capability_warnings (not silently dropped)."""
+
+    PARTIAL_GUARD = {
+        "status": "partial",
+        "tool": "get_spending_by_category",
+        "dataset_id": "ds_test",
+        "missing_capabilities": ["category"],
+        "message": "some fields unavailable",
+    }
+
+    @pytest.mark.asyncio
+    async def test_get_spending_by_category_partial_guard(
+        self, mcp, monkeypatch
+    ):
+        import financial_mcp.tools.analytics as mod
+        import financial_mcp.tools.capability_guard as cg
+
+        monkeypatch.setattr(
+            cg, "check_tool_capability",
+            lambda did, tool: self.PARTIAL_GUARD,
+        )
+        monkeypatch.setattr(
+            mod, "check_tool_capability",
+            lambda did, tool: self.PARTIAL_GUARD,
+        )
+
+        async def fake_query(q, **kw):
+            return {
+                "aggregations": {
+                    "grand_total": {"value": 100000},
+                    "by_category": {"buckets": [
+                        {"key": "Food", "total": {"value": 100000},
+                         "tx_count": {"value": 10}},
+                    ]},
+                }
+            }
+        monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
+
+        params = QueryTransactionParams()
+        params.dataset_id = "ds_test"
+        tool = mcp._tool_manager._tools["get_spending_by_category"].fn
+        result = json.loads(await tool(params))
+        assert "capability_warnings" in result, (
+            "partial guard must produce capability_warnings in response"
+        )
+        assert result["capability_warnings"]["status"] == "partial"
+        assert "category" in result["capability_warnings"]["missing_capabilities"]
+
+    @pytest.mark.asyncio
+    async def test_get_financial_summary_partial_guard(
+        self, mcp, monkeypatch
+    ):
+        import financial_mcp.tools.analytics as mod
+        import financial_mcp.tools.capability_guard as cg
+
+        partial_guard = {
+            "status": "partial",
+            "tool": "get_financial_summary",
+            "dataset_id": "ds_test",
+            "missing_capabilities": ["signed_amount"],
+            "message": "signed_amount unavailable; using amount fallback",
+        }
+        monkeypatch.setattr(cg, "check_tool_capability",
+                            lambda did, tool: partial_guard)
+        monkeypatch.setattr(mod, "check_tool_capability",
+                            lambda did, tool: partial_guard)
+
+        async def fake_query(q, **kw):
+            return {
+                "hits": {"total": {"value": 3, "relation": "eq"}, "hits": []},
+                "aggregations": {
+                    "total_income": {
+                        "sum": {"value": 50000},
+                        "amount_sum": {"value": 50000},
+                    },
+                    "total_expense": {"sum": {"value": 30000}},
+                    "by_category": {
+                        "terms": {
+                            "buckets": [
+                                {"key": "Food", "total": {"value": 30000}},
+                            ],
+                        },
+                    },
+                },
+            }
+        monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
+
+        tool = mcp._tool_manager._tools["get_financial_summary"].fn
+        result = json.loads(await tool("ds_test"))
+        assert "capability_warnings" in result, (
+            "partial guard must produce capability_warnings in response"
+        )
+        assert result["capability_warnings"]["status"] == "partial"
+        assert "signed_amount" in result["capability_warnings"]["missing_capabilities"]
+
+
+class TestUnsupportedCapabilityPropagation:
+    """Verify that when check_tool_capability returns unsupported,
+    the tool returns the guard_response (no capability_warnings key,
+    no data execution)."""
+
+    @pytest.mark.asyncio
+    async def test_get_spending_by_category_unsupported(
+        self, mcp, monkeypatch
+    ):
+        import financial_mcp.tools.analytics as mod
+        import financial_mcp.tools.capability_guard as cg
+
+        unsupported = {
+            "status": "unsupported",
+            "tool": "get_spending_by_category",
+            "dataset_id": "ds_test",
+            "missing_capabilities": ["category"],
+            "message": "category field not available",
+        }
+        monkeypatch.setattr(cg, "check_tool_capability",
+                            lambda did, tool: unsupported)
+        monkeypatch.setattr(mod, "check_tool_capability",
+                            lambda did, tool: unsupported)
+
+        called = []
+        async def fake_query(q, **kw):
+            called.append(True)
+            return {}
+        monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
+
+        params = QueryTransactionParams()
+        params.dataset_id = "ds_test"
+        tool = mcp._tool_manager._tools["get_spending_by_category"].fn
+        result = json.loads(await tool(params))
+        # unsupported guard is returned directly (not nested under a key)
+        assert result.get("status") == "unsupported", (
+            "unsupported guard must appear at top level in response"
+        )
+        assert result.get("dataset_id") == "ds_test"
+        assert "categories" not in result, "unsupported tool must not return data"
+        assert not called, "ES must not be queried when tool is unsupported"
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
