@@ -34,7 +34,7 @@ The project currently uses a single sample financial transaction dataset and a l
 - Expose financial operations through MCP tools
 - Provide MCP prompts for common financial analysis workflows
 - Run entirely against a local Elasticsearch instance
-- 531 automated tests covering ingestion, query, and validation logic
+- 551 automated tests covering ingestion, query, and validation logic
 
 ## Architecture
 
@@ -153,7 +153,7 @@ Natural-language response
 | MCP Transport | stdio |
 | LLM | None on server; handled by MCP client |
 | Containerization | Docker Compose for Elasticsearch (`docker-compose.yml`) |
-| Testing | pytest + 531 tests (mocked ES client, no live cluster required) |
+| Testing | pytest + 551 tests (mocked ES client, no live cluster required) |
 | CI/CD | GitHub Actions (`.github/workflows/ci.yml`) — gitleaks secret scan + pytest + mypy on every push/PR |
 
 ## Project Structure
@@ -173,7 +173,7 @@ financial-mcp/
 │       ├── transactions.py
 │       └── analytics.py
 │
-├── tests/                 # 531 pytest tests (mocked, no live ES needed)
+├── tests/                 # 551 pytest tests (mocked, no live ES needed)
 ├── docs/
 └── USER_MANUAL.md
 ├── data/
@@ -288,7 +288,7 @@ GitHub Actions (`.github/workflows/ci.yml`) runs on every push to `main` and
 on every pull request, on Python 3.14:
 
 1. `uv sync --locked --group dev`
-2. `uv run python -m pytest tests/ -q` — full suite (531 tests, mocked ES client; no
+2. `uv run python -m pytest tests/ -q` — full suite (551 tests, mocked ES client; no
    live cluster required)
 3. `uv run python -m mypy financial_mcp/`
 
@@ -667,7 +667,7 @@ This project is currently in **development**.
 
 Current state:
 
-- 531 automated tests (pytest, mocked ES — no live cluster required)
+- 551 automated tests (pytest, mocked ES — no live cluster required)
 - mypy-clean type checking (`uv run mypy financial_mcp/` → 0 errors)
 - Staging-index ingestion with atomic alias switch
 - Canonical 12-field schema with strict validation
@@ -695,7 +695,11 @@ The current implementation supports:
 - Daily / weekly / monthly time-series aggregation
 - Category-level spending analysis
 - Financial summary generation
-- 531 automated tests (pytest)
+- 551 automated tests (pytest)
+
+## Demo
+
+## Screenshots
 
 ## Roadmap
 

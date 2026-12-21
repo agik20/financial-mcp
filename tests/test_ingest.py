@@ -1070,6 +1070,55 @@ class TestAliasTransitionLock:
         path = mod._alias_lock_path()
         assert os.path.exists(path), f"lock file not created at {path}"
 
+    def test_lock_released_on_normal_exit(self, tmp_path, monkeypatch):
+        """After a clean (non-exception) exit of the with-block, a
+        subsequent acquire must succeed — the finally block released
+        the lock."""
+        import financial_mcp.ingest as mod
+        lock_file = str(tmp_path / "alias.lock")
+        monkeypatch.setattr(mod, "_alias_lock_path", lambda: lock_file)
+
+        with mod._alias_transition_lock():
+            pass
+
+        # Second acquire on the same path must succeed without blocking
+        # (if the first lock were still held, this would deadlock on
+        # a real OS lock; we give it a short scope by just entering).
+        with mod._alias_transition_lock():
+            pass
+
+    def test_lock_released_after_exception(self, tmp_path, monkeypatch):
+        """An exception raised inside the with-block must not leave the
+        lock held — the finally block releases it.  A subsequent
+        acquire must succeed."""
+        import financial_mcp.ingest as mod
+        lock_file = str(tmp_path / "alias.lock")
+        monkeypatch.setattr(mod, "_alias_lock_path", lambda: lock_file)
+
+        try:
+            with mod._alias_transition_lock():
+                raise ValueError("boom")
+        except ValueError:
+            pass
+
+        # Lock was released in finally; a new acquire must work.
+        with mod._alias_transition_lock():
+            pass
+
+    def test_lock_docstring_states_host_local(self):
+        """The ingest module docstring must state the host-local scope
+        of the lock and must NOT claim a distributed or Redis-based
+        lock."""
+        import financial_mcp.ingest as mod
+        doc = mod.__doc__ or ""
+        assert "host-local" in doc or "same host" in doc, (
+            f"module docstring must mention 'host-local' or 'same host', "
+            f"but neither phrase was found"
+        )
+        assert "distributed lock" not in doc.lower() and "redis" not in doc.lower(), (
+            "module docstring must NOT claim a distributed lock or Redis"
+        )
+
     def test_competing_transitions_cannot_both_use_stale_state(self, monkeypatch):
         """Simulate two competing _atomic_alias_switch calls where the alias
         target changes between the two calls.

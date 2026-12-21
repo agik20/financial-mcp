@@ -97,12 +97,19 @@ def cashflow_check() -> str:
         monthly-trend tools.
     """
     return (
-        "Lakukan pengecekan cashflow: gunakan get_financial_summary "
-        "untuk overview, "
+        "Lakukan pengecekan kesehatan arus kas (cashflow). "
+        "Gunakan get_financial_summary untuk total pemasukan, total pengeluaran, "
+        "dan arus kas bersih, "
         "lalu query_transactions dengan aggregation='monthly' "
-        "untuk tren bulanan. "
-        "Hitung apakah saldo cenderung naik atau turun, "
-        "dan identifikasi bulan dengan pengeluaran tertinggi."
+        "untuk tren arus kas bulanan. "
+        "Analisis distribusi pengeluaran per kategori "
+        "dan identifikasi pola pengeluaran yang tidak biasa. "
+        "Transfer antar akun adalah pergerakan internal, "
+        "bukan pemasukan atau pengeluaran. "
+        "Catatan: catatan transaksi tidak memuat informasi "
+        "keseimbangan (balance) akun, sehingga balance aktual "
+        "tidak dapat disimpulkan dari data transaksi. "
+        "Identifikasi bulan dengan pengeluaran tertinggi."
     )
 
 

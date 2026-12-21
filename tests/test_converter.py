@@ -15,7 +15,39 @@ from financial_mcp.converter import (
     transform_row,
     ConversionError,
 )
+from financial_mcp.config import DATA_CSV_PATH, DATA_FILE_PATH
 from financial_mcp.es_client import REQUIRED_FIELDS
+
+
+# ---------------------------------------------------------------------------
+# Data path consistency
+# ---------------------------------------------------------------------------
+
+class TestDataPathConstants:
+    """Verify the canonical data file paths and their basenames."""
+
+    def test_data_file_path_ends_with_expected_basename(self):
+        assert os.path.basename(DATA_FILE_PATH) == "Financ - Transactions.json"
+
+    def test_data_csv_path_ends_with_expected_basename(self):
+        assert os.path.basename(DATA_CSV_PATH) == "Financ - Transactions.csv"
+
+    def test_converter_uses_config_constants(self):
+        """converter.py must reference the config constants, not literal paths."""
+        import financial_mcp.converter as conv
+        assert conv.DATA_CSV_PATH == DATA_CSV_PATH
+        assert conv.DATA_FILE_PATH == DATA_FILE_PATH
+
+    def test_converter_docstring_filenames_match_config(self):
+        """The converter module docstring must name the same filenames as
+        the config constants — no double-space or 'Finance' variants."""
+        import financial_mcp.converter as conv
+        doc = conv.__doc__ or ""
+        assert "Financ - Transactions.csv" in doc
+        assert "Financ - Transactions.json" in doc
+        assert "Financ  - Transactions" not in doc
+        assert "Finance - Transactions" not in doc
+        assert "Personal Finance" not in doc
 
 
 # ---------------------------------------------------------------------------

@@ -24,6 +24,13 @@ index aborts the run before creation; a concurrent run that created the
 same staging name between our probe and creation is detected by the
 ``indices.exists`` guard in :func:`_create_staging_index`.
 
+Concurrency scope: the alias transition lock is a host-local file lock.
+It coordinates cooperating ingestion processes on the same host and is
+released automatically when the lock block exits (including on exception).
+It does NOT provide distributed mutual exclusion across multiple hosts;
+a deployment spanning more than one machine would require an external
+coordination mechanism.
+
 Usage::
 
     python -m financial_mcp.ingest

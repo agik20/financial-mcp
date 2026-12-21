@@ -2,7 +2,7 @@
 
 Reads ``Financ - Transactions.csv``, transforms each row into the
 canonical 12-field transaction schema, and writes the result to
-``Financ  - Transactions.json``.
+``Financ - Transactions.json``.
 
 Usage::
 

@@ -1170,5 +1170,159 @@ class TestEsQueryErrorCallerContract:
         assert "net_cash_flow" not in result
 
 
+# ---------------------------------------------------------------------------
+# track_total_hits: exact document count in get_financial_summary
+# ---------------------------------------------------------------------------
+
+class TestTrackTotalHits:
+    """get_financial_summary must set track_total_hits=True so that
+    hits.total.value is an exact count, not a lower-bound estimate
+    (ES defaults to tracking only up to 10 000 hits)."""
+
+    @pytest.mark.asyncio
+    async def test_summary_query_includes_track_total_hits(self, mcp, monkeypatch):
+        import financial_mcp.tools.analytics as mod
+        captured = {}
+
+        async def fake(q):
+            captured["query"] = q
+            return {
+                "hits": {"total": {"value": 25_000}},
+                "aggregations": {
+                    "total_income": {"sum": {"value": 0}},
+                    "total_expense": {"sum": {"value": 0}},
+                    "by_category": {"terms": {"buckets": []}},
+                },
+            }
+
+        monkeypatch.setattr(mod, "query_elasticsearch", fake)
+        tool = mcp._tool_manager._tools["get_financial_summary"].fn
+        result = json.loads(await tool())
+        assert captured["query"].get("track_total_hits") is True
+        assert result["total_documents"] == 25_000
+
+    @pytest.mark.asyncio
+    async def test_spending_by_category_query_does_not_include_track_total_hits(
+        self, mcp, monkeypatch
+    ):
+        """get_spending_by_category uses size=0 with aggregations only and
+        never reads hits.total, so track_total_hits must be absent."""
+        import financial_mcp.tools.analytics as mod
+        captured = {}
+
+        async def fake(q):
+            captured["query"] = q
+            return {
+                "aggregations": {
+                    "grand_total": {"value": 0},
+                    "by_category": {"buckets": []},
+                }
+            }
+
+        monkeypatch.setattr(mod, "query_elasticsearch", fake)
+        tool = mcp._tool_manager._tools["get_spending_by_category"].fn
+        json.loads(await tool(QueryTransactionParams()))
+        assert "track_total_hits" not in captured["query"]
+
+
+# ---------------------------------------------------------------------------
+# Percentage precision: lock in float64 behaviour for 1-dp display
+# ---------------------------------------------------------------------------
+
+class TestPercentagePrecision:
+    """The percentage field in get_spending_by_category is computed as
+    round(total / grand_total * 100, 1).  Both operands are validated
+    ints (<= 2**53 - 1 after coerce_monetary).  The float64 intermediate
+    has ~15 significant digits, so rounding to 1 dp is safe: the
+    worst-case error sits in the 15th digit and never affects the
+    1st.  These tests document and lock that contract."""
+
+    @staticmethod
+    def _spending_response(grand_total, buckets):
+        """Build an ES response with custom buckets.
+
+        buckets: list of (key, total, tx_count) tuples."""
+        return {
+            "aggregations": {
+                "grand_total": {"value": grand_total},
+                "by_category": {
+                    "buckets": [
+                        {"key": k, "total": {"value": t},
+                         "tx_count": {"value": c}}
+                        for k, t, c in buckets
+                    ]
+                },
+            }
+        }
+
+    @pytest.mark.asyncio
+    async def test_percentage_zero_grand_total(self, mcp, monkeypatch):
+        """grand_total == 0 → percentage must be 0 (not NaN/ZeroDivision)."""
+        import financial_mcp.tools.analytics as mod
+
+        async def fake(q):
+            return self._spending_response(0, [("Food", 100, 1)])
+
+        monkeypatch.setattr(mod, "query_elasticsearch", fake)
+        tool = mcp._tool_manager._tools["get_spending_by_category"].fn
+        result = json.loads(await tool(QueryTransactionParams()))
+        assert result["categories"][0]["percentage"] == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "grand_total,buckets,expected_pct",
+        [
+            (300, [("A", 100, 1)], 33.3),
+            (1000, [("A", 500, 1)], 50.0),
+            (700, [("A", 100, 1)], 14.3),
+            (3_000_000_000_000, [("A", 1_000_000_000_000, 1)], 33.3),
+            (1_000_000, [("A", 600_000, 2), ("B", 400_000, 3)], [60.0, 40.0]),
+        ],
+    )
+    async def test_percentage_values(self, mcp, monkeypatch,
+                                    grand_total, buckets, expected_pct):
+        import financial_mcp.tools.analytics as mod
+
+        async def fake(q):
+            return self._spending_response(grand_total, buckets)
+
+        monkeypatch.setattr(mod, "query_elasticsearch", fake)
+        tool = mcp._tool_manager._tools["get_spending_by_category"].fn
+        result = json.loads(await tool(QueryTransactionParams()))
+        cats = result["categories"]
+        if isinstance(expected_pct, list):
+            assert [c["percentage"] for c in cats] == expected_pct
+        else:
+            assert cats[0]["percentage"] == expected_pct
+
+    @pytest.mark.asyncio
+    async def test_percentage_does_not_affect_monetary_fields(self, mcp, monkeypatch):
+        """total, avg_per_tx, and tx_count must be exact ints regardless
+        of the float percentage computation."""
+        import financial_mcp.tools.analytics as mod
+
+        async def fake(q):
+            return self._spending_response(
+                1_000_001,
+                [("Food", 333_333, 7), ("Other", 666_668, 4)],
+            )
+
+        monkeypatch.setattr(mod, "query_elasticsearch", fake)
+        tool = mcp._tool_manager._tools["get_spending_by_category"].fn
+        result = json.loads(await tool(QueryTransactionParams()))
+        for c in result["categories"]:
+            assert isinstance(c["total"], int)
+            assert isinstance(c["tx_count"], int)
+            assert isinstance(c["avg_per_tx"], int)
+            assert isinstance(c["percentage"], float)
+        food = next(c for c in result["categories"] if c["category"] == "Food")
+        assert food["total"] == 333_333
+        assert food["tx_count"] == 7
+        assert food["avg_per_tx"] == 47_619
+        other = next(c for c in result["categories"] if c["category"] == "Other")
+        assert other["total"] == 666_668
+        assert other["avg_per_tx"] == 166_667
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

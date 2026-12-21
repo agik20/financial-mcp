@@ -2,7 +2,7 @@
 
 import pytest
 
-from financial_mcp.server import monthly_report
+from financial_mcp.server import cashflow_check, monthly_report
 
 
 class TestMonthlyReport:
@@ -46,3 +46,24 @@ class TestMonthlyReport:
         for bad in ("٢٠٢٦-٠٢", "٢٠٢٦-١٢", "２０２６-０２"):
             with pytest.raises(ValueError, match="YYYY-MM"):
                 monthly_report(bad)
+
+
+class TestCashflowCheck:
+    def test_no_balance_reference(self):
+        prompt = cashflow_check()
+        assert "saldo" not in prompt
+
+    def test_mentions_cashflow_concepts(self):
+        prompt = cashflow_check()
+        lower = prompt.lower()
+        assert "arus kas" in lower or "cashflow" in lower or "cash flow" in lower
+
+    def test_mentions_income_and_expense(self):
+        prompt = cashflow_check()
+        assert "pemasukan" in prompt
+        assert "pengeluaran" in prompt
+
+    def test_transfers_described_as_internal(self):
+        prompt = cashflow_check()
+        assert "transfer" in prompt.lower()
+        assert "internal" in prompt.lower() or "antar akun" in prompt.lower()

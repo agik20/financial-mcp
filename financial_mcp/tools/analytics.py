@@ -200,6 +200,7 @@ def register_analytics_tools(mcp: FastMCP) -> None:
         es_query: Dict[str, Any] = {
             "size": 0,
             "query": {"match_all": {}},
+            "track_total_hits": True,
             "aggs": {
                 "total_income": {
                     "filter": {"term": {"type": "Income"}},

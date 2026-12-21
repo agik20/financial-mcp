@@ -2,8 +2,9 @@
 
 All Elasticsearch connection settings, index names, and data file paths
 are defined here so that other modules import a single source of truth.
-A `.env` file in the working directory is loaded at import time via
-python-dotenv; shell environment variables take precedence over `.env`.
+A `.env` file at the project root (the directory containing the
+``financial_mcp/`` package) is loaded at import time via python-dotenv;
+shell environment variables take precedence over `.env` values.
 """
 
 import os
@@ -12,9 +13,16 @@ from typing import Optional
 
 from dotenv import load_dotenv
 
-# Load a .env file from the working directory if present.  Existing
-# environment variables take precedence (load_dotenv default override=False).
-load_dotenv()
+# Derive the project root from this file's location so that .env
+# discovery is deterministic and independent of the process cwd.
+# financial_mcp/config.py → financial_mcp/ → project root
+_PROJECT_ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
+_ENV_FILE = os.path.join(_PROJECT_ROOT, ".env")
+
+# Load the project .env if it exists.  Existing shell environment
+# variables take precedence (override=False).  A missing file is
+# not an error.
+load_dotenv(dotenv_path=_ENV_FILE, override=False)
 
 # --- Elasticsearch -----------------------------------------------------------
 ES_HOST: str = os.getenv("ES_HOST", "http://localhost:9200")

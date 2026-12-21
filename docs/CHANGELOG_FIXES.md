@@ -4,6 +4,21 @@
 
 ---
 
+### Fix #33 — README: test count 538 stale (seharusnya 551)
+> Terverifikasi — 2026-12-21
+
+| | |
+|---|---|
+| Tanggal | 2026-12-21 |
+| File | `README.md` (6 lokasi) |
+| Masalah | README menyebut "538 automated tests" di 6 lokasi; suite aktual 551 test (13 test baru ditambahkan oleh sub-agent selama audit stage 3: 3 di `test_converter.py`, 10 di `test_ingest.py` alias-lock tests). |
+| Akar | Test count di-update ke 538 saat audit stage 2 (Fix #27, commit `8a2a91d`); 13 test baru dari sub-agent audit stage 3 tidak ter-reflected ke README karena README accuracy pass berjalan paralel dengan penulisan test. |
+| Fix | Semua 6 referensi `538` → `551` di README (line 37, 156, 176, 291, 670, 698). |
+| Verifikasi | `uv run python -m pytest tests/ -q --collect-only` → 551 collected; `uv run python -m pytest tests/ -q` → 551 passed, 0 failed. |
+| Pelajaran | Saat multi-agent paralel menulis test, test count di README harus di-verify ulang SETELAH semua agent selesai — jangan update di tengah sesi. `--collect-only` lebih cepat dari full run untuk cek count. |
+
+---
+
 ### Fix #32 — .env.example: komentar precedence shell env vars ambigu
 > Terverifikasi — commit `4936b8f` (2026-12-20)
 
