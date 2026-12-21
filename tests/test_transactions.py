@@ -23,7 +23,7 @@ class TestGetAllTransactions:
         import financial_mcp.tools.transactions as mod
         captured = {}
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             captured["query"] = q
             return {"hits": {"total": {"value": 1}, "hits": [{"_source": {"transaction_date": "2026-01-01"}}]}}
 
@@ -38,7 +38,7 @@ class TestGetAllTransactions:
         import financial_mcp.tools.transactions as mod
         from financial_mcp.es_client import ElasticsearchQueryError, es_error_payload
 
-        async def fail_query(q):
+        async def fail_query(q, **kw):
             raise ElasticsearchQueryError(
                 es_error_payload("es_connection")["error"],
                 reason="es_connection",
@@ -57,7 +57,7 @@ class TestQueryTransactions:
         import financial_mcp.tools.transactions as mod
         captured = {}
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             captured["query"] = q
             return {"hits": {"total": {"value": 0}, "hits": []}}
 
@@ -80,7 +80,7 @@ class TestQueryTransactions:
         import financial_mcp.tools.transactions as mod
         captured = {}
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             captured["query"] = q
             return {"hits": {"total": {"value": 0}, "hits": []}}
 
@@ -96,7 +96,7 @@ class TestQueryTransactions:
         import financial_mcp.tools.transactions as mod
         captured = {}
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             captured["query"] = q
             return {"hits": {"total": {"value": 0}, "hits": []}}
 
@@ -112,7 +112,7 @@ class TestQueryTransactions:
         import financial_mcp.tools.transactions as mod
         captured = {}
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             captured["query"] = q
             return {"hits": {"total": {"value": 0}, "hits": []}}
 
@@ -128,7 +128,7 @@ class TestQueryTransactions:
         import financial_mcp.tools.transactions as mod
         captured = {}
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             captured["query"] = q
             return {"hits": {"total": {"value": 0}, "hits": []}}
 
@@ -146,7 +146,7 @@ class TestQueryTransactions:
         import financial_mcp.tools.transactions as mod
         captured = {}
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             captured["query"] = q
             return {
                 "aggregations": {
@@ -192,7 +192,7 @@ class TestQueryTransactions:
         import financial_mcp.tools.transactions as mod
         captured = {}
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             captured["query"] = q
             return {
                 "aggregations": {
@@ -227,7 +227,7 @@ class TestQueryTransactions:
         import financial_mcp.tools.transactions as mod
         captured = {}
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             captured["query"] = q
             return {"aggregations": {"time_series": {"buckets": []}}}
 
@@ -257,7 +257,7 @@ class TestQueryConstruction:
         import financial_mcp.tools.transactions as mod
         captured = {}
 
-        async def fake(q):
+        async def fake(q, **kw):
             captured["q"] = q
             return _make_hits(1, "eq", 1)
 
@@ -271,7 +271,7 @@ class TestQueryConstruction:
         import financial_mcp.tools.transactions as mod
         captured = {}
 
-        async def fake(q):
+        async def fake(q, **kw):
             captured["q"] = q
             return _make_hits(0, "eq", 0)
 
@@ -287,7 +287,7 @@ class TestQueryConstruction:
         import financial_mcp.tools.transactions as mod
         captured = {}
 
-        async def fake(q):
+        async def fake(q, **kw):
             captured["q"] = q
             return {"aggregations": {"time_series": {"buckets": []}}}
 
@@ -305,7 +305,7 @@ class TestCompletenessMetadata:
         import financial_mcp.tools.transactions as mod
         resp = _make_hits(15000, "eq", 50)
 
-        async def fake(q):
+        async def fake(q, **kw):
             return resp
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
@@ -321,7 +321,7 @@ class TestCompletenessMetadata:
         import financial_mcp.tools.transactions as mod
         resp = _make_hits(50, "eq", 50)
 
-        async def fake(q):
+        async def fake(q, **kw):
             return resp
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
@@ -340,7 +340,7 @@ class TestCompletenessMetadata:
         import financial_mcp.tools.transactions as mod
         resp = _make_hits(0, "eq", 0)
 
-        async def fake(q):
+        async def fake(q, **kw):
             return resp
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
@@ -356,7 +356,7 @@ class TestCompletenessMetadata:
         import financial_mcp.tools.transactions as mod
         resp = _make_hits(10000, "gte", 50)
 
-        async def fake(q):
+        async def fake(q, **kw):
             return resp
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
@@ -372,7 +372,7 @@ class TestCompletenessMetadata:
         # gte with total == returned: completeness unknown -> has_more is null (None)
         resp = _make_hits(10000, "gte", 10000)
 
-        async def fake(q):
+        async def fake(q, **kw):
             return resp
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
@@ -390,7 +390,7 @@ class TestCompletenessMetadata:
             {"_source": {"transaction_date": "2026-01-01"}},
         ] * 50}}
 
-        async def fake(q):
+        async def fake(q, **kw):
             return resp
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
@@ -407,7 +407,7 @@ class TestBackwardCompatibility:
         import financial_mcp.tools.transactions as mod
         resp = _make_hits(5, "eq", 5)
 
-        async def fake(q):
+        async def fake(q, **kw):
             return resp
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
@@ -424,7 +424,7 @@ class TestBackwardCompatibility:
         import financial_mcp.tools.transactions as mod
         resp = _make_hits(200, "eq", 50)
 
-        async def fake(q):
+        async def fake(q, **kw):
             return resp
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
@@ -447,7 +447,7 @@ class TestBackwardCompatibility:
             }
         }
 
-        async def fake(q):
+        async def fake(q, **kw):
             return resp
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
@@ -463,7 +463,7 @@ class TestBackwardCompatibility:
     async def test_agg_response_unchanged(self, mcp, monkeypatch):
         import financial_mcp.tools.transactions as mod
 
-        async def fake(q):
+        async def fake(q, **kw):
             return {
                 "aggregations": {
                     "time_series": {
@@ -482,7 +482,7 @@ class TestBackwardCompatibility:
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["query_transactions"].fn
         result = json.loads(await tool(QueryTransactionParams(aggregation="daily")))
-        assert set(result.keys()) == {"aggregation", "total_periods", "data"}
+        assert set(result.keys()) == {"dataset_id", "aggregation", "total_periods", "data"}
         assert result["aggregation"] == "daily"
         assert result["total_periods"] == 1
         assert "has_more" not in result
@@ -523,7 +523,7 @@ class TestDateRangeValidation:
         import financial_mcp.tools.transactions as mod
         called = {}
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             called["query"] = q
             return {"hits": {"total": {"value": 0}, "hits": []}}
 
@@ -607,7 +607,7 @@ class TestDateRangeValidation:
         import financial_mcp.tools.transactions as mod
         called = False
 
-        async def fail_if_called(q):
+        async def fail_if_called(q, **kw):
             nonlocal called
             called = True
             return {"hits": {"total": {"value": 0}, "hits": []}}
@@ -639,7 +639,7 @@ class TestF007CallerLevel:
     endpoint, query body, credentials, or transaction data."""
 
     def _make_fail(self, reason):
-        async def _fail(q):
+        async def _fail(q, **kw):
             raise ElasticsearchQueryError(
                 es_error_payload(reason)["error"], reason=reason
             )
@@ -730,7 +730,7 @@ class TestMonetaryCoercionErrorEnvelopes:
     async def test_rejects_bad_tx_count(self, mcp, monkeypatch, bad_value):
         import financial_mcp.tools.transactions as mod
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             return self._aggregation_with_bad_value("2026-01-01", bad_value)
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
@@ -747,7 +747,7 @@ class TestMonetaryCoercionErrorEnvelopes:
         explicitly — a naive int check would accept True as 1, False as 0."""
         import financial_mcp.tools.transactions as mod
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             return self._aggregation_with_bad_value("2026-01-01", bad_bool)
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
@@ -766,7 +766,7 @@ class TestMonetaryCoercionErrorEnvelopes:
         validation error envelope."""
         import financial_mcp.tools.transactions as mod
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             return {
                 "aggregations": {
                     "time_series": {
@@ -804,7 +804,7 @@ class TestMonetaryCoercionErrorEnvelopes:
     async def test_rejects_bad_total_expense(self, mcp, monkeypatch, bad_value):
         import financial_mcp.tools.transactions as mod
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             return self._aggregation_with_bad_value(
                 "2026-01-01", 0, total_expense=bad_value
             )
@@ -822,7 +822,7 @@ class TestMonetaryCoercionErrorEnvelopes:
     async def test_rejects_bad_total_income(self, mcp, monkeypatch, bad_value):
         import financial_mcp.tools.transactions as mod
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             return self._aggregation_with_bad_value(
                 "2026-01-01", 0, total_income=bad_value
             )
@@ -836,7 +836,7 @@ class TestMonetaryCoercionErrorEnvelopes:
     async def test_error_envelope_does_not_leak_value(self, mcp, monkeypatch):
         import financial_mcp.tools.transactions as mod
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             return self._aggregation_with_bad_value("2026-01-01", 999_999.5)
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
@@ -849,7 +849,7 @@ class TestMonetaryCoercionErrorEnvelopes:
     async def test_valid_aggregation_still_works(self, mcp, monkeypatch):
         import financial_mcp.tools.transactions as mod
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             return {
                 "aggregations": {
                     "time_series": {
@@ -876,7 +876,7 @@ class TestMonetaryCoercionErrorEnvelopes:
     async def test_negative_tx_count_rejected(self, mcp, monkeypatch):
         import financial_mcp.tools.transactions as mod
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             return self._aggregation_with_bad_value("2026-01-01", -1)
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
@@ -902,7 +902,7 @@ class TestMonetaryCoercionErrorEnvelopes:
 
         import financial_mcp.tools.transactions as mod
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             return {
                 "aggregations": {
                     "time_series": {
@@ -933,7 +933,7 @@ class TestLimitReachesElasticsearch:
         import financial_mcp.tools.transactions as mod
         captured = {}
 
-        async def fake(q):
+        async def fake(q, **kw):
             captured["q"] = q
             return {"hits": {"total": {"value": 0}, "hits": []}}
 
@@ -947,7 +947,7 @@ class TestLimitReachesElasticsearch:
         import financial_mcp.tools.transactions as mod
         captured = {}
 
-        async def fake(q):
+        async def fake(q, **kw):
             captured["q"] = q
             return {"hits": {"total": {"value": 0}, "hits": []}}
 
@@ -968,7 +968,7 @@ class TestLimitReachesElasticsearch:
         import financial_mcp.tools.transactions as mod
         captured = {}
 
-        async def fake(q):
+        async def fake(q, **kw):
             captured["q"] = q
             return {"hits": {"total": {"value": 0}, "hits": []}}
 
@@ -984,7 +984,7 @@ class TestLimitReachesElasticsearch:
         import financial_mcp.tools.transactions as mod
         captured = {}
 
-        async def fake(q):
+        async def fake(q, **kw):
             captured["q"] = q
             return {"aggregations": {"time_series": {"buckets": []}}}
 
@@ -1008,7 +1008,7 @@ class TestEsQueryErrorCallerContract:
         )
 
         raw_msg = "ConnectionError: https://es.internal:9200 [Errno 111] refused"
-        async def fail(q):
+        async def fail(q, **kw):
             raise ElasticsearchQueryError(
                 es_error_payload("es_connection")["error"],
                 reason="es_connection",
@@ -1026,7 +1026,7 @@ class TestEsQueryErrorCallerContract:
         import financial_mcp.tools.transactions as mod
         from financial_mcp.es_client import ElasticsearchQueryError, es_error_payload
 
-        async def fail(q):
+        async def fail(q, **kw):
             raise ElasticsearchQueryError(
                 es_error_payload("es_auth")["error"],
                 reason="es_auth",
@@ -1044,7 +1044,7 @@ class TestEsQueryErrorCallerContract:
         import financial_mcp.tools.transactions as mod
         from financial_mcp.es_client import ElasticsearchQueryError, es_error_payload
 
-        async def fail(q):
+        async def fail(q, **kw):
             raise ElasticsearchQueryError(
                 es_error_payload("es_validation")["error"],
                 reason="es_validation",
@@ -1080,7 +1080,7 @@ class TestGetAllTransactionsEsErrors:
     async def test_returns_sanitized_error(self, mcp, monkeypatch, reason):
         import financial_mcp.tools.transactions as mod
 
-        async def fail(q):
+        async def fail(q, **kw):
             raise _make_es_error(reason)
 
         monkeypatch.setattr(mod, "query_elasticsearch", fail)
@@ -1097,7 +1097,7 @@ class TestGetAllTransactionsEsErrors:
         """es_connection must not be silently treated as an empty result set."""
         import financial_mcp.tools.transactions as mod
 
-        async def fail(q):
+        async def fail(q, **kw):
             raise _make_es_error("es_connection")
 
         monkeypatch.setattr(mod, "query_elasticsearch", fail)
@@ -1116,7 +1116,7 @@ class TestQueryTransactionsEsErrors:
     async def test_raw_branch_returns_sanitized_error(self, mcp, monkeypatch, reason):
         import financial_mcp.tools.transactions as mod
 
-        async def fail(q):
+        async def fail(q, **kw):
             raise _make_es_error(reason)
 
         monkeypatch.setattr(mod, "query_elasticsearch", fail)
@@ -1131,7 +1131,7 @@ class TestQueryTransactionsEsErrors:
     async def test_agg_branch_returns_sanitized_error(self, mcp, monkeypatch, reason):
         import financial_mcp.tools.transactions as mod
 
-        async def fail(q):
+        async def fail(q, **kw):
             raise _make_es_error(reason)
 
         monkeypatch.setattr(mod, "query_elasticsearch", fail)

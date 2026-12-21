@@ -7,9 +7,45 @@ from typing import Any, AsyncGenerator, Dict, Iterator, List, Optional
 
 from elasticsearch import AsyncElasticsearch, Elasticsearch
 
+import re as _re
+import time as _time
+
 from financial_mcp.config import ES_API_KEY, ES_HOST, ES_INDEX
 
 logger = logging.getLogger(__name__)
+
+#: Valid dataset_id: lowercase alphanumerics and underscores, 3-40 chars.
+DATASET_ID_RE = _re.compile(r"^ds_[a-z0-9_]{3,40}$")
+
+
+def dataset_alias(dataset_id: str) -> str:
+    """Return the dataset-specific ES alias name.
+
+    ``ds_a001`` -> ``financial-ds_a001-active``.
+    """
+    if not DATASET_ID_RE.match(dataset_id):
+        raise ValueError(f"invalid dataset_id: {dataset_id!r}")
+    return f"financial-{dataset_id}-active"
+
+
+def dataset_index_prefix(dataset_id: str) -> str:
+    """Return the physical index prefix for a dataset."""
+    if not DATASET_ID_RE.match(dataset_id):
+        raise ValueError(f"invalid dataset_id: {dataset_id!r}")
+    return f"financial-{dataset_id}"
+
+
+def dataset_index_name(dataset_id: str, timestamp: Optional[str] = None) -> str:
+    """Return a concrete physical index name for a dataset ingestion run.
+
+    ``financial-{id}-{YYYYMMDD-HHMMSS}``.  When *timestamp* is None the
+    current UTC time is used; pass an explicit timestamp to make the name
+    reproducible in tests.
+    """
+    if not DATASET_ID_RE.match(dataset_id):
+        raise ValueError(f"invalid dataset_id: {dataset_id!r}")
+    ts = timestamp or _time.strftime("%Y%m%d-%H%M%S", _time.gmtime())
+    return f"{dataset_index_prefix(dataset_id)}-{ts}"
 
 
 # ---------------------------------------------------------------------------
@@ -185,6 +221,37 @@ INDEX_MAPPING: Dict[str, Any] = {
     },
 }
 
+#: ES mapping for datasets that preserve sub-unit (Decimal) monetary
+#: precision.  ``scaled_float`` with ``scaling_factor=100`` supports two
+#: decimal places — sufficient for IDR, USD, and other currencies whose
+#: standard sub-unit is a cent/paise.  ES stores the value internally as
+#: a long and scales back on read, so sum/avg aggregations remain exact.
+#: If a future dataset requires more precision, increase ``scaling_factor``
+#: (e.g. 10000 for 4 dp).  ``dynamic: strict`` is retained.
+INDEX_MAPPING_SUBUNIT: Dict[str, Any] = {
+    "settings": {
+        "number_of_shards": 1,
+        "number_of_replicas": 0,
+    },
+    "mappings": {
+        "dynamic": "strict",
+        "properties": {
+            "transaction_id": {"type": "keyword"},
+            "transaction_date": {"type": "date"},
+            "category": {"type": "keyword"},
+            "type": {"type": "keyword"},
+            "parent_category": {"type": "keyword"},
+            "source_account": {"type": "keyword"},
+            "destination_account": {"type": "keyword"},
+            "amount": {"type": "scaled_float", "scaling_factor": 100},
+            "signed_amount": {"type": "scaled_float", "scaling_factor": 100},
+            "currency": {"type": "keyword"},
+            "description": {"type": "text"},
+            "pay_cycle": {"type": "date"},
+        },
+    },
+}
+
 REQUIRED_FIELDS = {
     "transaction_id",
     "transaction_date",
@@ -353,6 +420,127 @@ def validate_dataset_doc(
             )
 
 
+# ---------------------------------------------------------------------------
+# Flexible (capability-aware) document validation
+# ---------------------------------------------------------------------------
+
+_FLEXIBLE_CORE_FIELDS = frozenset({"transaction_date", "type", "amount", "transaction_id"})
+_FLEXIBLE_OPTIONAL_FIELDS = frozenset({
+    "category", "parent_category", "source_account",
+    "destination_account", "signed_amount", "description", "pay_cycle",
+})
+_FLEXIBLE_ALL_FIELDS = _FLEXIBLE_CORE_FIELDS | _FLEXIBLE_OPTIONAL_FIELDS | frozenset({"currency"})
+
+
+def validate_flexible_doc(
+    doc: Dict[str, Any],
+    *,
+    currency: str = "",
+    allow_subunit: bool = False,
+) -> None:
+    """Validate a document produced by the dataset-aware converter.
+
+    Tolerates the absence of optional canonical fields (mapped to None)
+    when the source dataset lacks them.  The capability profile documents
+    which fields are available; this validator enforces only what is
+    structurally required for a meaningful transaction record.
+
+    Rules:
+    - All 12 canonical keys must be present (keys may be None for optional fields).
+    - Core fields (transaction_date, type, amount, transaction_id) must be non-null.
+    - type must be Expense / Income / Transfer.
+    - amount: non-negative int, or int/Decimal when allow_subunit=True.
+    - signed_amount (when not None): Income>=0, Expense<=0, Transfer<0.
+    - transaction_date: strict YYYY-MM-DD.
+    - currency: when *currency* is non-empty, must be in ALLOWED_CURRENCIES.
+    - No extra keys beyond the canonical schema.
+    """
+    if not isinstance(doc, dict):
+        raise ValueError("Transaction must be a JSON object")
+
+    transaction_id = doc.get("transaction_id")
+    if not isinstance(transaction_id, str) or not transaction_id.strip():
+        raise ValueError("Missing or invalid transaction_id")
+    if transaction_id != transaction_id.strip():
+        raise ValueError(f"transaction_id has whitespace: {transaction_id!r}")
+    if len(transaction_id.encode("utf-8")) > 512:
+        raise ValueError("transaction_id exceeds 512-byte ES _id limit")
+
+    tid = f"{transaction_id}: "
+
+    missing = _FLEXIBLE_ALL_FIELDS - set(doc.keys())
+    if missing:
+        raise ValueError(f"{tid}missing required keys: {sorted(missing)}")
+    extra = set(doc.keys()) - _FLEXIBLE_ALL_FIELDS
+    if extra:
+        raise ValueError(f"{tid}unknown keys: {sorted(extra)}")
+
+    for field in sorted(_FLEXIBLE_CORE_FIELDS - {"transaction_id"}):
+        if doc[field] is None:
+            raise ValueError(f"{tid}core field '{field}' must not be null")
+
+    validate_date(doc["transaction_date"], "transaction_date", transaction_id)
+    if doc["pay_cycle"] is not None:
+        validate_date(doc["pay_cycle"], "pay_cycle", transaction_id)
+
+    tx_type = doc["type"]
+    if not isinstance(tx_type, str) or tx_type not in ("Expense", "Income", "Transfer"):
+        raise ValueError(f"{tid}type must be Expense, Income, or Transfer (got {tx_type!r})")
+
+    amount = doc["amount"]
+    if allow_subunit:
+        from decimal import Decimal as _D
+        if isinstance(amount, bool) or not isinstance(amount, (int, _D)):
+            raise ValueError(f"{tid}amount must be int or Decimal when sub-unit precision enabled")
+        if amount < 0:
+            raise ValueError(f"{tid}amount must be non-negative")
+    else:
+        if isinstance(amount, bool) or not isinstance(amount, int):
+            raise ValueError(f"{tid}amount must be a non-negative integer")
+        if amount < 0:
+            raise ValueError(f"{tid}amount must be non-negative")
+
+    signed = doc["signed_amount"]
+    if signed is not None:
+        if allow_subunit:
+            from decimal import Decimal as _D2
+            if isinstance(signed, bool) or not isinstance(signed, (int, _D2)):
+                raise ValueError(f"{tid}signed_amount must be int or Decimal")
+        else:
+            if isinstance(signed, bool) or not isinstance(signed, int):
+                raise ValueError(f"{tid}signed_amount must be an integer")
+        if tx_type == "Income" and signed < 0:
+            raise ValueError(f"{tid}Income requires signed_amount >= 0")
+        if tx_type == "Expense" and signed > 0:
+            raise ValueError(f"{tid}Expense requires signed_amount <= 0")
+        if tx_type == "Transfer":
+            if amount == 0:
+                raise ValueError(f"{tid}Transfer amount must be > 0")
+            if signed >= 0:
+                raise ValueError(f"{tid}Transfer requires a negative signed_amount")
+
+    dest = doc["destination_account"]
+    if dest is not None and not isinstance(dest, str):
+        raise ValueError(f"{tid}destination_account must be a string or null")
+    src = doc["source_account"]
+    if src is not None and not isinstance(src, str):
+        raise ValueError(f"{tid}source_account must be a string or null")
+    if src is None and tx_type == "Expense":
+        raise ValueError(f"{tid}Expense requires a source_account")
+
+    if currency:
+        doc_currency = doc.get("currency", "")
+        if not isinstance(doc_currency, str) or not doc_currency:
+            raise ValueError(f"{tid}currency must be a non-empty string")
+        if doc_currency not in ALLOWED_CURRENCIES:
+            raise ValueError(f"{tid}unsupported currency '{doc_currency}'")
+        if doc_currency != doc_currency.upper():
+            raise ValueError(f"{tid}currency must be uppercase ISO 4217")
+    else:
+        if not isinstance(doc.get("currency", ""), str):
+            raise ValueError(f"{tid}currency must be a string")
+
+
 def generate_doc_id(doc: Dict[str, Any]) -> str:
     transaction_id = doc.get("transaction_id")
 
@@ -411,8 +599,8 @@ def validate_transaction(doc: Dict[str, Any]) -> None:
     if not isinstance(transaction_type, str) or not transaction_type.strip():
         raise ValueError(f"{tid}invalid type")
 
-    # category stays open-ended: datasets may use any label.  The type
-    # direction is constrained to the canonical three values below.
+    # Open category taxonomy: any non-empty label is allowed.  The type
+    # direction is constrained to the canonical three values.
     if transaction_type not in ("Expense", "Income", "Transfer"):
         raise ValueError(
             f"{tid}type must be Expense, Income, or Transfer "
@@ -438,6 +626,9 @@ def validate_transaction(doc: Dict[str, Any]) -> None:
         )
     if transaction_type == "Transfer" and not isinstance(source_account, str):
         raise ValueError(f"{tid}Transfer requires a source_account")
+    if source_account is not None:
+        if not isinstance(source_account, str) or not source_account.strip():
+            raise ValueError(f"{tid}source_account must be a non-empty string")
 
     # --- amount / signed_amount ---
     amount = doc["amount"]
@@ -642,6 +833,8 @@ def generate_actions(
 
 async def query_elasticsearch(
     query: Dict[str, Any],
+    *,
+    alias: str = ES_INDEX,
 ) -> Dict[str, Any]:
     """Run a search and return the response body.
 
@@ -653,7 +846,7 @@ async def query_elasticsearch(
     try:
         async with get_async_es_client() as client:
             response = await client.search(
-                index=ES_INDEX,
+                index=alias,
                 body=query,
             )
             return response.body

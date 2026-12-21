@@ -24,7 +24,7 @@ class TestGetSpendingByCategory:
         import financial_mcp.tools.analytics as mod
         captured = {}
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             captured["query"] = q
             return {
                 "aggregations": {
@@ -70,7 +70,7 @@ class TestGetSpendingByCategory:
         import financial_mcp.tools.analytics as mod
         captured = {}
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             captured["query"] = q
             return {
                 "aggregations": {
@@ -99,7 +99,7 @@ class TestGetSpendingByCategory:
         import financial_mcp.tools.analytics as mod
         captured = {}
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             captured["query"] = q
             return {"aggregations": {"grand_total": {"value": 0},
                                      "by_category": {"buckets": []}}}
@@ -150,7 +150,7 @@ class TestGetFinancialSummaryTransferExclusion:
         import financial_mcp.tools.analytics as mod
         captured = {}
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             captured["query"] = q
             return TestGetFinancialSummaryTransferExclusion._summary_response(
                 total_income=10_000_000,
@@ -179,7 +179,7 @@ class TestGetFinancialSummaryTransferExclusion:
     async def test_zero_expense_net_equals_income(self, mcp, monkeypatch):
         import financial_mcp.tools.analytics as mod
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             return TestGetFinancialSummaryTransferExclusion._summary_response(0, 0, docs_total=1)
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
@@ -192,7 +192,7 @@ class TestGetFinancialSummaryTransferExclusion:
         import financial_mcp.tools.analytics as mod
         captured = {}
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             captured["query"] = q
             return TestGetFinancialSummaryTransferExclusion._summary_response(0, 0, docs_total=0)
 
@@ -214,7 +214,7 @@ class TestZeroValueTransactions:
         """A zero-value Income document is a valid contract case."""
         import financial_mcp.tools.analytics as mod
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             return TestGetFinancialSummaryTransferExclusion._summary_response(0, 0, docs_total=1)
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
@@ -228,7 +228,7 @@ class TestZeroValueTransactions:
     async def test_zero_expense_valid(self, mcp, monkeypatch):
         import financial_mcp.tools.analytics as mod
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             return TestGetFinancialSummaryTransferExclusion._summary_response(100, 0, docs_total=1)
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
@@ -259,7 +259,7 @@ class TestTransferExclusionNumeric:
         Expected: total_income=100, total_expense=40, net=100-40=60 (not 30)."""
         import financial_mcp.tools.analytics as mod
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             return self._summary_response(
                 total_income=100, total_expense=40, docs_total=3
             )
@@ -284,7 +284,7 @@ class TestTransferExclusionNumeric:
         total_income=0, total_expense=0, net_cash_flow=0."""
         import financial_mcp.tools.analytics as mod
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             # Simulate: only Transfer docs exist; Income and Expense filters
             # match zero documents, so sums are 0.
             return self._summary_response(
@@ -309,7 +309,7 @@ class TestTransferExclusionNumeric:
         import financial_mcp.tools.analytics as mod
         captured = {}
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             captured["query"] = q
             return self._summary_response(0, 0, docs_total=0)
 
@@ -340,7 +340,7 @@ class TestSpendingByCategoryFilters:
 
     @staticmethod
     def _fake_spending(captured, buckets=None):
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             captured["query"] = q
             return {
                 "aggregations": {
@@ -490,7 +490,7 @@ class TestTopCategoriesRanking:
     async def test_terms_agg_size_is_10(self, mcp, monkeypatch):
         import financial_mcp.tools.analytics as mod
         captured = {}
-        async def fake(q):
+        async def fake(q, **kw):
             captured["query"] = q
             return self._summary_with_buckets([])
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
@@ -502,7 +502,7 @@ class TestTopCategoriesRanking:
     async def test_terms_agg_orders_by_total_desc(self, mcp, monkeypatch):
         import financial_mcp.tools.analytics as mod
         captured = {}
-        async def fake(q):
+        async def fake(q, **kw):
             captured["query"] = q
             return self._summary_with_buckets([])
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
@@ -515,7 +515,7 @@ class TestTopCategoriesRanking:
     async def test_terms_agg_uses_key_asc_tie_breaker(self, mcp, monkeypatch):
         import financial_mcp.tools.analytics as mod
         captured = {}
-        async def fake(q):
+        async def fake(q, **kw):
             captured["query"] = q
             return self._summary_with_buckets([])
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
@@ -528,7 +528,7 @@ class TestTopCategoriesRanking:
     async def test_transfer_exclusion_still_present(self, mcp, monkeypatch):
         import financial_mcp.tools.analytics as mod
         captured = {}
-        async def fake(q):
+        async def fake(q, **kw):
             captured["query"] = q
             return self._summary_with_buckets([])
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
@@ -549,7 +549,7 @@ class TestTopCategoriesRanking:
             {"key": "B", "total": 500},
             {"key": "C", "total": 100},
         ]
-        async def fake(q):
+        async def fake(q, **kw):
             return self._summary_with_buckets(buckets)
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["get_financial_summary"].fn
@@ -568,7 +568,7 @@ class TestTopCategoriesRanking:
             {"key": "Banana", "total": 500},
             {"key": "Cherry", "total": 900},
         ]
-        async def fake(q):
+        async def fake(q, **kw):
             return self._summary_with_buckets(buckets)
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["get_financial_summary"].fn
@@ -585,7 +585,7 @@ class TestTopCategoriesRanking:
         buckets = [
             {"key": f"Cat{i}", "total": (10 - i) * 100} for i in range(10)
         ]
-        async def fake(q):
+        async def fake(q, **kw):
             return self._summary_with_buckets(buckets)
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["get_financial_summary"].fn
@@ -598,7 +598,7 @@ class TestTopCategoriesRanking:
         must still be computed correctly regardless of bucket content."""
         import financial_mcp.tools.analytics as mod
         buckets = [{"key": "Food & Drink", "total": 50_000}]
-        async def fake(q):
+        async def fake(q, **kw):
             return self._summary_with_buckets(buckets)
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["get_financial_summary"].fn
@@ -622,7 +622,7 @@ class TestSpendingByCategoryLimitValidation:
     @pytest.mark.asyncio
     async def test_valid_limit_accepted(self, mcp, monkeypatch):
         import financial_mcp.tools.analytics as mod
-        async def fake(q):
+        async def fake(q, **kw):
             return {
                 "aggregations": {
                     "by_category": {"buckets": []},
@@ -671,7 +671,7 @@ class TestAvgPerTxIsInteger:
     async def test_half_even_examples(self, mcp, monkeypatch, total, tx_count, expected):
         import financial_mcp.tools.analytics as mod
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             return self._spending_response(total, tx_count)
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
@@ -685,7 +685,7 @@ class TestAvgPerTxIsInteger:
     async def test_avg_per_tx_zero_when_no_tx(self, mcp, monkeypatch):
         import financial_mcp.tools.analytics as mod
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             return self._spending_response(0, 0)
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
@@ -729,7 +729,7 @@ class TestMonetaryCoercionErrorEnvelopes:
     ):
         import financial_mcp.tools.analytics as mod
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             return self._summary_with_bad_value(bad_value)
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
@@ -746,7 +746,7 @@ class TestMonetaryCoercionErrorEnvelopes:
     ):
         import financial_mcp.tools.analytics as mod
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             return {
                 "aggregations": {
                     "grand_total": {"value": 0},
@@ -780,7 +780,7 @@ class TestMonetaryCoercionErrorEnvelopes:
         ``True`` as 1 and ``False`` as 0.  Both must be rejected."""
         import financial_mcp.tools.analytics as mod
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             return {
                 "aggregations": {
                     "grand_total": {"value": 0},
@@ -811,7 +811,7 @@ class TestMonetaryCoercionErrorEnvelopes:
         ``grand_total``, only the validation error envelope."""
         import financial_mcp.tools.analytics as mod
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             return {
                 "aggregations": {
                     "grand_total": {"value": 300000},
@@ -846,7 +846,7 @@ class TestMonetaryCoercionErrorEnvelopes:
     ):
         import financial_mcp.tools.analytics as mod
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             return {
                 "aggregations": {
                     "grand_total": {"value": float("nan")},
@@ -864,7 +864,7 @@ class TestMonetaryCoercionErrorEnvelopes:
     async def test_error_envelope_does_not_leak_value(self, mcp, monkeypatch):
         import financial_mcp.tools.analytics as mod
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             return self._summary_with_bad_value(999_999.5)
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
@@ -888,7 +888,7 @@ class TestF007AnalyticsCallerLevel:
     into a sanitized JSON error payload."""
 
     def _make_fail(self, reason):
-        async def _fail(q):
+        async def _fail(q, **kw):
             raise ElasticsearchQueryError(
                 es_error_payload(reason)["error"], reason=reason
             )
@@ -965,7 +965,7 @@ class TestTotalDocumentsNotCoerced:
 
         monkeypatch.setattr(mod, "coerce_monetary", tracking_coerce)
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             return self._summary_with_docs_total(
                 docs_total=big, total_income=100, total_expense=50
             )
@@ -996,7 +996,7 @@ class TestTotalDocumentsNotCoerced:
         with _pytest.raises(Exception):
             coerce_monetary(float(big), "check")
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             return self._summary_with_docs_total(
                 docs_total=big, total_income=0, total_expense=0
             )
@@ -1020,7 +1020,7 @@ class TestTotalDocumentsNotCoerced:
 
         big_docs = 2 ** 53 + 1
 
-        async def fake_query(q):
+        async def fake_query(q, **kw):
             return {
                 "hits": {"total": {"value": big_docs}},
                 "aggregations": {
@@ -1059,7 +1059,7 @@ class TestGetSpendingByCategoryEsErrors:
     async def test_returns_sanitized_error(self, mcp, monkeypatch, reason):
         import financial_mcp.tools.analytics as mod
 
-        async def fail(q):
+        async def fail(q, **kw):
             raise _make_es_error(reason)
 
         monkeypatch.setattr(mod, "query_elasticsearch", fail)
@@ -1074,7 +1074,7 @@ class TestGetSpendingByCategoryEsErrors:
         """es_connection must not be silently treated as an empty result set."""
         import financial_mcp.tools.analytics as mod
 
-        async def fail(q):
+        async def fail(q, **kw):
             raise _make_es_error("es_connection")
 
         monkeypatch.setattr(mod, "query_elasticsearch", fail)
@@ -1093,7 +1093,7 @@ class TestGetFinancialSummaryEsErrors:
     async def test_returns_sanitized_error(self, mcp, monkeypatch, reason):
         import financial_mcp.tools.analytics as mod
 
-        async def fail(q):
+        async def fail(q, **kw):
             raise _make_es_error(reason)
 
         monkeypatch.setattr(mod, "query_elasticsearch", fail)
@@ -1108,7 +1108,7 @@ class TestGetFinancialSummaryEsErrors:
         """es_connection must not be silently treated as an empty result set."""
         import financial_mcp.tools.analytics as mod
 
-        async def fail(q):
+        async def fail(q, **kw):
             raise _make_es_error("es_connection")
 
         monkeypatch.setattr(mod, "query_elasticsearch", fail)
@@ -1133,7 +1133,7 @@ class TestEsQueryErrorCallerContract:
             es_error_payload,
         )
 
-        async def fail(q):
+        async def fail(q, **kw):
             raise ElasticsearchQueryError(
                 es_error_payload("es_connection")["error"],
                 reason="es_connection",
@@ -1156,7 +1156,7 @@ class TestEsQueryErrorCallerContract:
             es_error_payload,
         )
 
-        async def fail(q):
+        async def fail(q, **kw):
             raise ElasticsearchQueryError(
                 es_error_payload("es_auth")["error"],
                 reason="es_auth",
@@ -1184,7 +1184,7 @@ class TestTrackTotalHits:
         import financial_mcp.tools.analytics as mod
         captured = {}
 
-        async def fake(q):
+        async def fake(q, **kw):
             captured["query"] = q
             return {
                 "hits": {"total": {"value": 25_000}},
@@ -1210,7 +1210,7 @@ class TestTrackTotalHits:
         import financial_mcp.tools.analytics as mod
         captured = {}
 
-        async def fake(q):
+        async def fake(q, **kw):
             captured["query"] = q
             return {
                 "aggregations": {
@@ -1260,7 +1260,7 @@ class TestPercentagePrecision:
         """grand_total == 0 → percentage must be 0 (not NaN/ZeroDivision)."""
         import financial_mcp.tools.analytics as mod
 
-        async def fake(q):
+        async def fake(q, **kw):
             return self._spending_response(0, [("Food", 100, 1)])
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
@@ -1283,7 +1283,7 @@ class TestPercentagePrecision:
                                     grand_total, buckets, expected_pct):
         import financial_mcp.tools.analytics as mod
 
-        async def fake(q):
+        async def fake(q, **kw):
             return self._spending_response(grand_total, buckets)
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
@@ -1301,7 +1301,7 @@ class TestPercentagePrecision:
         of the float percentage computation."""
         import financial_mcp.tools.analytics as mod
 
-        async def fake(q):
+        async def fake(q, **kw):
             return self._spending_response(
                 1_000_001,
                 [("Food", 333_333, 7), ("Other", 666_668, 4)],
@@ -1358,7 +1358,7 @@ class TestPercentagePrecision:
         boundaries and at maximum realistic IDR amounts."""
         import financial_mcp.tools.analytics as mod
 
-        async def fake(q):
+        async def fake(q, **kw):
             return self._spending_response(
                 grand_total,
                 [("Cat", category_total, 1)],
@@ -1374,7 +1374,7 @@ class TestPercentagePrecision:
         """category total == 0 → percentage == 0.0 (no division issue)."""
         import financial_mcp.tools.analytics as mod
 
-        async def fake(q):
+        async def fake(q, **kw):
             return self._spending_response(
                 1000,
                 [("Empty", 0, 0), ("Food", 1000, 5)],
@@ -1404,7 +1404,7 @@ class TestPercentagePrecision:
         ]
         buckets.append(("CatRemainder", grand - per * (n - 1), 1))
 
-        async def fake(q):
+        async def fake(q, **kw):
             return self._spending_response(grand, buckets)
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
@@ -1457,7 +1457,7 @@ class TestDecimalPercentageBoundaries:
     ):
         import financial_mcp.tools.analytics as mod
 
-        async def fake(q):
+        async def fake(q, **kw):
             return self._spending_response(grand_total, [("Cat", bucket_total, 1)])
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
@@ -1476,7 +1476,7 @@ class TestDecimalPercentageBoundaries:
         gt = 9_000_000_000_000_000  # well under 2**53
         t  = 1_000_000_000_000_000
 
-        async def fake(q):
+        async def fake(q, **kw):
             return self._spending_response(gt, [("A", t, 1)])
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
@@ -1490,7 +1490,7 @@ class TestDecimalPercentageBoundaries:
         """Percentage must be a plain JSON number (float), not Decimal or str."""
         import financial_mcp.tools.analytics as mod
 
-        async def fake(q):
+        async def fake(q, **kw):
             return self._spending_response(100, [("A", 50, 1)])
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)

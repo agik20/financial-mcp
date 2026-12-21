@@ -39,8 +39,31 @@ ES_INDEX_PREFIX: str = "financial-transactions"
 LEGACY_ES_INDEX: str = "financial-transactions"
 
 
+def _sanitize_name(name: str) -> str:
+    """Lowercase, strip unsafe characters, enforce ES naming rules."""
+    import re
+    s = name.strip().lower().replace(" ", "-")
+    s = re.sub(r"[^a-z0-9\-_]", "", s)
+    s = s.lstrip("._-")
+    if not s:
+        raise ValueError(f"index/alias name {name!r} is not ES-safe")
+    return s[:255]
+
+
+def dataset_alias_name(dataset_id: str) -> str:
+    """Dataset-specific active alias, e.g. ``financial-ds_a001-active``."""
+    return _sanitize_name(f"financial-{dataset_id}-active")
+
+
+def dataset_index_prefix(dataset_id: str) -> str:
+    """Dataset-specific physical index prefix, e.g. ``financial-ds_a001``."""
+    return _sanitize_name(f"financial-{dataset_id}")
+
+
 def generate_physical_index_name(
     existing: Optional[set] = None,
+    *,
+    prefix: str = ES_INDEX_PREFIX,
 ) -> str:
     """Return a deterministic, collision-resistant physical index name.
 
@@ -53,11 +76,13 @@ def generate_physical_index_name(
         existing: Optional set of index names already in the cluster.  If the
             generated name collides with one of them, the sequence is bumped
             until it is unique.
+        prefix: Index-name prefix; defaults to the global ``ES_INDEX_PREFIX``.
+            Per-dataset naming passes ``dataset_index_prefix(dataset_id)``.
 
     Returns:
         A physical index name that does not collide with *existing*.
     """
-    base = f"{ES_INDEX_PREFIX}-{time.strftime('%Y%m%d-%H%M%S')}"
+    base = f"{prefix}-{time.strftime('%Y%m%d-%H%M%S')}"
     existing = existing or set()
     candidate = base
     seq = 0

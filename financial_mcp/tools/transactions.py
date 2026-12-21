@@ -9,14 +9,24 @@ from financial_mcp.es_client import (
     ElasticsearchQueryError,
     es_error_payload,
     query_elasticsearch,
+    dataset_alias,
 )
 from financial_mcp.models import QueryTransactionParams
+from financial_mcp.tools.capability_guard import check_tool_capability, guard_response
 from financial_mcp.tools.money import (
     MonetaryCoercionError,
     coerce_count,
     coerce_monetary,
     monetary_error,
 )
+
+
+_GLOBAL_ALIAS = "financial-transactions-active"
+
+
+def _resolve_alias(dataset_id: Optional[str]) -> str:
+    """Return the ES alias to query for *dataset_id* (or global when None)."""
+    return dataset_alias(dataset_id) if dataset_id else _GLOBAL_ALIAS
 
 
 def _parse_es_total(hits_total: Any) -> Tuple[int, str]:
@@ -32,12 +42,9 @@ def _parse_es_total(hits_total: Any) -> Tuple[int, str]:
     if isinstance(hits_total, dict):
         value = int(hits_total.get("value", 0))
         relation = hits_total.get("relation", "eq")
-        # Fail closed: an unrecognised relation is treated as a lower
-        # bound, never as an exact count.
         if relation not in ("eq", "gte"):
             relation = "gte"
         return value, relation
-    # Legacy / ES 7.x scalar: always treated as exact
     return int(hits_total or 0), "eq"
 
 
@@ -56,7 +63,6 @@ def _compute_has_more(
     """
     if relation == "eq":
         return total_value > returned
-    # relation == "gte": total_value is a lower bound
     if total_value > returned:
         return True
     return None
@@ -70,16 +76,22 @@ def register_transaction_tools(mcp: FastMCP) -> None:
     """
 
     @mcp.tool()
-    async def get_all_transactions() -> str:
-        """Get the most recent 50 financial transactions.
+    async def get_all_transactions(dataset_id: str = "") -> str:
+        """Get the most recent 50 financial transactions from a dataset.
 
-        The list is sorted descending by ``transaction_date`` and returns
-        canonical 12-field transaction documents.
+        Args:
+            dataset_id: The dataset to query.  When empty the global
+                alias is used (single-dataset deployments).  Multi-dataset
+                deployments must always pass an explicit dataset_id.
 
         Returns:
             A JSON string containing the total record count, the number
             of records returned, and the list of transaction objects.
         """
+        guard = check_tool_capability(dataset_id, "get_all_transactions")
+        if guard is not None and guard.get("status") == "unsupported":
+            return guard_response(guard, dataset_id) or ""
+        alias = _resolve_alias(dataset_id or None)
         query: Dict[str, Any] = {
             "size": 50,
             "sort": [{"transaction_date": {"order": "desc"}}],
@@ -87,7 +99,7 @@ def register_transaction_tools(mcp: FastMCP) -> None:
             "track_total_hits": True,
         }
         try:
-            data = await query_elasticsearch(query)
+            data = await query_elasticsearch(query, alias=alias)
         except ElasticsearchQueryError as e:
             return json.dumps(es_error_payload(e.reason), indent=2)
 
@@ -96,6 +108,7 @@ def register_transaction_tools(mcp: FastMCP) -> None:
         total_records, _ = _parse_es_total(data["hits"]["total"])
         return json.dumps(
             {
+                "dataset_id": dataset_id or None,
                 "total_records": total_records,
                 "returned": len(records),
                 "data": records,
@@ -105,13 +118,12 @@ def register_transaction_tools(mcp: FastMCP) -> None:
         )
 
     @mcp.tool()
-    async def query_transactions(
-        params: QueryTransactionParams,
-    ) -> str:
+    async def query_transactions(params: QueryTransactionParams) -> str:
         """Query financial transactions with filters and optional aggregation.
 
         Filters use the canonical transaction schema:
 
+        * ``dataset_id`` (params.dataset_id) — scope to a specific dataset's alias.
         * Date range on ``transaction_date``.
         * Type filter (``Income`` / ``Expense`` / ``Transfer``).
         * Category filter.
@@ -124,17 +136,9 @@ def register_transaction_tools(mcp: FastMCP) -> None:
         signed-amount semantics:
 
         * ``total_expense``  -- sum of *amount* for expense documents
-          (positive magnitude of outflows).
         * ``total_income``   -- sum of *signed_amount* for income documents
-          (positive or zero).
-        * ``net``            -- ``total_income - total_expense``.
-          Transfer transactions are **excluded** from the net figure;
-          they represent money moving between the owner's own accounts
-          and must not count as gains or losses.
-
-        ``params.limit`` bounds raw-record pagination (default 50,
-        minimum 1, maximum 10000).  Out-of-range values and ``None``
-        are rejected by validation and never fall back to the default.
+        * ``net``            -- ``total_income - total_expense``
+        * Transfer transactions are **excluded** from the net figure.
 
         Args:
             params: Filter / aggregation parameters (see
@@ -144,9 +148,12 @@ def register_transaction_tools(mcp: FastMCP) -> None:
             A JSON string.  When ``params.aggregation`` is set the result
             contains time-series buckets; otherwise it contains raw records.
         """
+        guard = check_tool_capability(params.dataset_id or "", "query_transactions")
+        if guard is not None and guard.get("status") == "unsupported":
+            return guard_response(guard, params.dataset_id or "") or ""
+        alias = _resolve_alias(params.dataset_id)
         must_clauses: list[Dict[str, Any]] = []
 
-        # Date range filter on the canonical date field.
         if params.start_date or params.end_date:
             date_range: Dict[str, str] = {}
             if params.start_date:
@@ -157,16 +164,12 @@ def register_transaction_tools(mcp: FastMCP) -> None:
                 {"range": {"transaction_date": date_range}}
             )
 
-        # Type filter (canonical: Income / Expense / Transfer).
         if params.type:
             must_clauses.append({"term": {"type": params.type}})
 
-        # Category filter.
         if params.category:
             must_clauses.append({"term": {"category": params.category}})
 
-        # Source account filter (canonical ``source_account``; the legacy
-        # ``source_name`` parameter is folded in by the Pydantic model).
         if params.effective_source_account:
             must_clauses.append(
                 {"term": {"source_account": params.effective_source_account}},
@@ -186,7 +189,6 @@ def register_transaction_tools(mcp: FastMCP) -> None:
             ),
         }
 
-        # Aggregation branch
         if params.aggregation:
             interval_map: Dict[str, str] = {
                 "daily": "1d",
@@ -194,10 +196,6 @@ def register_transaction_tools(mcp: FastMCP) -> None:
                 "monthly": "1M",
             }
             calendar_interval = interval_map[params.aggregation]
-            # ``total_expense`` sums ``amount`` for expense documents;
-            # ``total_income`` sums ``signed_amount`` for income documents.
-            # ``net`` is computed client-side as total_income - total_expense
-            # so Transfer transactions are excluded by construction.
             es_query["aggs"] = {
                 "time_series": {
                     "date_histogram": {
@@ -226,7 +224,7 @@ def register_transaction_tools(mcp: FastMCP) -> None:
             }
 
             try:
-                data = await query_elasticsearch(es_query)
+                data = await query_elasticsearch(es_query, alias=alias)
             except ElasticsearchQueryError as e:
                 return json.dumps(es_error_payload(e.reason), indent=2)
 
@@ -238,17 +236,12 @@ def register_transaction_tools(mcp: FastMCP) -> None:
                 )
                 result: list[Dict[str, Any]] = []
                 for b in buckets:
-                    # F-003: fail-closed coercion.  ES returns sum/value_count
-                    # results as float64; reject values that cannot be
-                    # represented as exact whole-IDR integers above 2**53 - 1.
                     te = coerce_monetary(
                         b["total_expense"]["sum"]["value"], "total_expense"
                     )
                     ti = coerce_monetary(
                         b["total_income"]["sum"]["value"], "total_income"
                     )
-                    # tx_count uses the dedicated count validator: exact
-                    # non-negative integer, no monetary precision guard.
                     tx_count = coerce_count(b["tx_count"]["value"], "tx_count")
                     result.append(
                         {
@@ -262,6 +255,7 @@ def register_transaction_tools(mcp: FastMCP) -> None:
 
                 return json.dumps(
                     {
+                        "dataset_id": params.dataset_id,
                         "aggregation": params.aggregation,
                         "total_periods": len(result),
                         "data": result,
@@ -274,10 +268,9 @@ def register_transaction_tools(mcp: FastMCP) -> None:
                     monetary_error(e.field), indent=2, ensure_ascii=False
                 )
 
-        # No aggregation -- return raw records
         es_query["track_total_hits"] = True
         try:
-            data = await query_elasticsearch(es_query)
+            data = await query_elasticsearch(es_query, alias=alias)
         except ElasticsearchQueryError as e:
             return json.dumps(es_error_payload(e.reason), indent=2)
 
@@ -287,6 +280,7 @@ def register_transaction_tools(mcp: FastMCP) -> None:
         has_more = _compute_has_more(total_matched, len(records), total_relation)
         return json.dumps(
             {
+                "dataset_id": params.dataset_id,
                 "total_matched": total_matched,
                 "returned": len(records),
                 "has_more": has_more,

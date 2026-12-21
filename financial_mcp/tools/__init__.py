@@ -1,1 +1,1 @@
-"""MCP tool sub-package -- exposes transaction and analytics tools."""
+"""MCP tool sub-package -- exposes transaction, analytics, and dataset tools."""

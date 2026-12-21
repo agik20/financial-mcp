@@ -2,6 +2,48 @@
 
 Terbaru di atas, terlama di bawah.
 
+### Fix #9 — Audit final: prompt partial, scaled_float, reconcili, error report lengkap
+
+| | |
+|---|---|
+| Tanggal | 2026-12-21 |
+| File | `financial_mcp/schema/capability.py`, `financial_mcp/es_client.py`, `financial_mcp/schema/converter.py`, `financial_mcp/ingest.py`, `financial_mcp/datasets/manager.py`, `tests/test_multi_dataset.py` |
+| Masalah | 1) Status prompt tidak mempropagasi partial dari tool dependencies — prompt dengan tool `partial` tetap dilaporkan `supported`. 2) `transaction_type` tidak masuk daftar `all_fields`/`available_fields` di `compute_profile` → field report tidak lengkap. 3) Nilai monetary sub-unit (>2 desimal) tidak didukung mapping ES default. 4) `skipped_details` di `convert_csv` dibatasi 50 entri — diagnostik baris invalid terpotong. 5) Jendela kegagalan: alias ES switch sukses tapi `mark_active()` SQLite gagal → dataset stuck di INGESTING tanpa mekanisme reconcili. |
+| Akar | 1) `compute_profile` hanya cek tool `unsupported`, tidak mempropagasi `partial`. 2) Daftar field hardcoded tanpa `transaction_type`. 3) `INDEX_MAPPING` global memakai `long` untuk amount/signed_amount; tidak ada mapping khusus sub-unit. 4) Cap `[:50]` sengaja diterapkan untuk payload kecil, tapi mengorbankan diagnostik penuh. 5) Tidak ada mekanisme auto-detect untuk dataset stuck INGESTING. |
+| Fix | (1) `compute_profile`: tambah cabang — jika ada tool dependency `partial` (bukan `unsupported`), prompt status jadi `partial` dengan `missing_capabilities` dari tool-tool partial. (2) Tambah `transaction_type` ke `all_fields` dan `available_fields`. (3) Tambah `INDEX_MAPPING_SUBUNIT` (`scaled_float` scaling_factor=100) di `es_client.py`; `_create_staging_index` menerima flag `allow_subunit` untuk memilih mapping; converter coerce amount ke `Decimal` saat `allow_subunit=True`. (4) Hapus cap `[:50]` di `convert_csv` — `skipped_details` sekarang daftar lengkap; format entri diperkaya jadi `{"row", "field", "value", "reason"}`; `ConversionError` mendapat atribut `field` dan `value`. (5) Tambah `DatasetManager.reconcile_stuck_ingestions(resolve_alias_target)` — deteksi dataset stuck INGESTING, inspeksi alias aktual via callable read-only, auto-recover hanya jika unambiguous, kembalikan diagnostic jika ambiguous. |
+| Verifikasi | `pytest -q` → **761 passed, 0 failed**. `mypy financial_mcp/` → 0 error, 25 source files. Test baru: `TestScaledFloatPrecision` (5 test), `TestCurrencyConfiguration` (5 test), `TestReconciliation` (4 test), `TestIngestionErrorReporting` (2 test), `TestToolExecution` (5 test) — total 21 test baru. Dataset A: `query_transactions` dan `get_financial_summary` → `partial`; prompt `monthly_report`/`spending_analysis`/`cashflow_check` → `partial` (sebelumnya `supported`, salah). Dataset B: sama. Dataset C: semua tool dan prompt `supported`. |
+| Pelajaran | Prompt status harus mengikuti minimum dari tool dependencies — jika ada tool `partial`, prompt harus `partial`, bukan `supported`. `scaled_float` dengan scaling_factor=100 membulatkan ke 2 desimal; dokumentasikan batas presisi ini. Jendela kegagalan pasca-alias-switch harus punya mekanisme reconcili yang aman (non-destruktif di state ambigu). |
+| Log Keyword | prompt partial, scaled_float, INDEX_MAPPING_SUBUNIT, reconcile_stuck_ingestions, ConversionError field value, skipped_details full list, transaction_type available_fields, 761 passed |
+| Deploy | — (lokal, belum commit/push) |
+
+### Fix #8 — Integrasi 3 dataset referensi: test suite + capability matrix
+
+| | |
+|---|---|
+| Tanggal | 2026-12-21 |
+| File | `tests/test_reference_datasets.py` (baru), `README.md` (capability profile table, test count 689→722) |
+| Masalah | Tiga dataset referensi (Daily Household, Data_Finance_6_Bulan, Financ - Transactions) belum punya test suite terintegrasi; capability profile belum didokumentasikan di README. |
+| Akar | Fase 1 (arsitektur multi-dataset) selesai di sesi sebelumnya; fase 3 (testing & validasi) dan fase 9 (dokumentasi) belum dikerjakan. |
+| Fix | (1) `tests/test_reference_datasets.py` — 33 test: profiling 3 dataset, auto-map, converter doc counts, ID strategy (source vs generated), duplicate-ID check, capability profile per dataset (C=supported, A/B=partial), lifecycle, guard behavior, normalizer edge cases. (2) README: capability profile matrix + missing fields per dataset, test count diperbarui ke 722. |
+| Verifikasi | `pytest -q` → **722 passed, 0 failed** (33 test baru). `mypy financial_mcp/` → 0 error. Dataset A: 2414/2461 baris dikonversi (47 baris `#VALUE!` dilewati). Dataset B: 1200/1200 baris. Dataset C: 1365/1365 baris. |
+| Pelajaran | Row count ≠ doc count: Dataset A punya 47 sel Excel error (`#VALUE!`) di kolom Amount yang secara desain harus dilewati, bukan difabrikasi. Test harus klaim angka konversi aktual, bukan jumlah baris file. |
+| Log Keyword | test_reference_datasets, capability, reference datasets, Daily Household, Data_Finance_6_Bulan, Financ, #VALUE!, id_strategy, 722 |
+| Deploy | — (lokal, belum commit/push) |
+
+### Fix #7 — Arsitektur multi-dataset: schema flexible + capability profiles
+
+| | |
+|---|---|
+| Tanggal | 2026-12-21 |
+| File | `financial_mcp/schema/{aliases,capability,mapper,normalizer,profiler,converter}.py`, `financial_mcp/datasets/{models,repository,manager,lifecycle}.py`, `financial_mcp/es_client.py`, `financial_mcp/ingest.py`, `financial_mcp/tools/{datasets,capability_guard,transactions,analytics}.py`, `financial_mcp/config.py`, `financial_mcp/server.py`, `tests/{test_schema,test_multi_dataset,test_datasets}.py` |
+| Masalah | Sistem terikat satu dataset global (`financial-transactions-active`); converter mengasumsikan header CSV tetap; `validate_transaction` menolak nilai `parent_category`/`source_account` yang nullable; tak ada capability awareness untuk tool/prompt; 3 dataset referensi (Daily Household, Data_Finance_6_Bulan, Financ - Transactions) tidak bisa terdaftar sebagai dataset independen. |
+| Akar | 1) Alias global tunggal → tidak ada isolasi antar-dataset. 2) `ALIAS_TABLE` tidak mengenal kolom `Mode`, `Income/Expense`, `Title` → auto-map gagal. 3) `REQUIRED_FIELDS` mewajibkan semua 12 field → dataset tanpa `signed_amount`/`transaction_id` tak bisa divalidasi. 4) Tool analytics tidak memvalidasi capability sebelum query → hasil misleading untuk dataset minim. |
+| Fix | (1) `dataset_alias_name()` / `dataset_index_prefix()` → alias & index per-dataset. (2) `ALIAS_TABLE` diperluas: `Mode→source_account`, `Income/Expense→transaction_type`, `Title/Note→description`. (3) `validate_flexible_doc()` + `validate_dataset_doc()` → field opsional nullable. (4) `TOOL_REQUIREMENTS` + `PROMPT_REQUIREMENTS` registry → `compute_profile()` menghasilkan status supported/partial/unsupported per tool. (5) `ingest_dataset_csv()` → pipeline CSV→profile→map→convert→ES. (6) 6 MCP dataset tools + `capability_guard` decorator. |
+| Verifikasi | `pytest -q` → 689 passed, 0 failed. `mypy financial_mcp/schema/ financial_mcp/datasets/` → 0 error. Dataset A: 435/435 baris dikonversi, capability `get_financial_summary=partial`. Dataset B: 1200/1200 baris, subunit Decimal, `get_financial_summary=partial`. Dataset C: 739/739 baris, semua tool `supported`. |
+| Pelajaran | Capability profile harus dihitung dari profiling file aktual, bukan dari nama kolom saja. Field yang tidak ada di source (mis. `signed_amount`) tidak boleh difabrikasi — tool harus melaporkan partial/unsupported dengan alasan eksplisit. |
+| Log Keyword | multi-dataset, capability, schema, profiler, mapper, normalizer, converter, validate_flexible_doc, dataset_alias, ingest_dataset_csv, TOOL_REQUIREMENTS |
+| Deploy | — (lokal, belum commit/push) |
+
 ### Fix #6 — Data sintetis TX-00003 tak valid: kategori/tipe/parent salah
 
 | | |

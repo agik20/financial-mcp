@@ -1,0 +1,302 @@
+"""SQLite-backed metadata repository for datasets and ingestion history.
+
+The repository is deliberately thin: it owns only the SQLite schema and
+raw CRUD.  All business rules (lifecycle transitions, mapping validation,
+capability computation) live in :mod:`financial_mcp.datasets.manager` and
+:mod:`financial_mcp.datasets.lifecycle` so the repository can be swapped
+for PostgreSQL later without touching business logic.
+"""
+
+import json
+import os
+import secrets
+import sqlite3
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+
+from financial_mcp.datasets.models import Dataset, IngestionRecord
+
+SCHEMA_VERSION = 1
+
+_DEFAULT_DB_PATH = os.path.normpath(
+    os.path.join(os.path.dirname(__file__), "..", "..", "datasets.sqlite3")
+)
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS _meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS datasets (
+    dataset_id        TEXT PRIMARY KEY,
+    dataset_name      TEXT NOT NULL,
+    description       TEXT NOT NULL DEFAULT '',
+    status            TEXT NOT NULL DEFAULT 'created',
+    source_filename   TEXT,
+    file_path         TEXT,
+    currency          TEXT NOT NULL DEFAULT '',
+    column_mapping    TEXT NOT NULL DEFAULT '{}',
+    capability_profile TEXT NOT NULL DEFAULT 'null',
+    active_index      TEXT,
+    active_alias      TEXT,
+    document_count    INTEGER NOT NULL DEFAULT 0,
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL,
+    last_ingested_at  TEXT
+);
+CREATE TABLE IF NOT EXISTS ingestion_history (
+    ingestion_id      TEXT PRIMARY KEY,
+    dataset_id        TEXT NOT NULL REFERENCES datasets(dataset_id),
+    source_filename   TEXT NOT NULL DEFAULT '',
+    file_hash         TEXT NOT NULL DEFAULT '',
+    staging_index     TEXT NOT NULL DEFAULT '',
+    previous_index    TEXT,
+    document_count    INTEGER NOT NULL DEFAULT 0,
+    status            TEXT NOT NULL DEFAULT 'in_progress',
+    error_message     TEXT,
+    created_at        TEXT NOT NULL,
+    completed_at      TEXT
+);
+"""
+
+
+def _utcnow() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _row_to_dataset(row: sqlite3.Row) -> Dataset:
+    profile_raw = row["capability_profile"]
+    profile: Optional[Any] = None
+    if profile_raw not in (None, "null", ""):
+        profile = json.loads(profile_raw)
+    return Dataset(
+        dataset_id=row["dataset_id"],
+        dataset_name=row["dataset_name"],
+        description=row["description"],
+        status=row["status"],
+        source_filename=row["source_filename"],
+        file_path=row["file_path"],
+        currency=row["currency"],
+        column_mapping=json.loads(row["column_mapping"]) or {},
+        capability_profile=profile,
+        active_index=row["active_index"],
+        active_alias=row["active_alias"],
+        document_count=row["document_count"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+        last_ingested_at=row["last_ingested_at"],
+    )
+
+
+def _row_to_ingestion(row: sqlite3.Row) -> IngestionRecord:
+    return IngestionRecord(
+        ingestion_id=row["ingestion_id"],
+        dataset_id=row["dataset_id"],
+        source_filename=row["source_filename"],
+        file_hash=row["file_hash"],
+        staging_index=row["staging_index"],
+        previous_index=row["previous_index"],
+        document_count=row["document_count"],
+        status=row["status"],
+        error_message=row["error_message"],
+        created_at=row["created_at"],
+        completed_at=row["completed_at"],
+    )
+
+
+class DatasetRepository:
+    """Thin SQLite wrapper.  One connection per instance; not thread-safe.
+
+    Callers that need to use the repository from multiple threads should
+    use ``check_same_thread=False`` and serialise access externally.
+    """
+
+    def __init__(self, db_path: str = _DEFAULT_DB_PATH) -> None:
+        self.db_path = db_path
+        self._conn: Optional[sqlite3.Connection] = None
+        self._connect()
+        self._ensure_schema()
+
+    # -- connection ---------------------------------------------------------
+
+    def _connect(self) -> None:
+        self._conn = sqlite3.connect(self.db_path)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA foreign_keys = ON")
+
+    def _ensure_schema(self) -> None:
+        conn = self._conn
+        assert conn is not None
+        conn.executescript(_SCHEMA)
+        conn.execute(
+            "INSERT OR IGNORE INTO _meta (key, value) VALUES ('schema_version', ?)",
+            (str(SCHEMA_VERSION),),
+        )
+        row = conn.execute("SELECT value FROM _meta WHERE key='schema_version'").fetchone()
+        version = int(row[0]) if row else 0
+        if version != SCHEMA_VERSION:
+            raise RuntimeError(
+                f"Dataset DB schema version {version} != expected {SCHEMA_VERSION}; "
+                "refusing to open (upgrade required)"
+            )
+        conn.commit()
+
+    @property
+    def conn(self) -> sqlite3.Connection:
+        assert self._conn is not None
+        return self._conn
+
+    def close(self) -> None:
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
+
+    # -- datasets -----------------------------------------------------------
+
+    def create_dataset(
+        self,
+        dataset_name: str,
+        description: str = "",
+        source_filename: Optional[str] = None,
+        file_path: Optional[str] = None,
+        currency: str = "IDR",
+        column_mapping: Optional[Dict[str, Any]] = None,
+        capability_profile: Optional[str] = None,
+    ) -> Dataset:
+        dataset_id = f"ds_{secrets.token_hex(4)}"
+        now = _utcnow()
+        self.conn.execute(
+            """INSERT INTO datasets
+               (dataset_id, dataset_name, description, status, source_filename,
+                file_path, currency, column_mapping, capability_profile,
+                active_index, active_alias, document_count, created_at, updated_at, last_ingested_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                dataset_id,
+                dataset_name,
+                description,
+                "created",
+                source_filename,
+                file_path,
+                currency,
+                json.dumps(column_mapping or {}),
+                capability_profile or "null",
+                None,
+                None,
+                0,
+                now,
+                now,
+                None,
+            ),
+        )
+        self.conn.commit()
+        return self.get_dataset(dataset_id)  # type: ignore[return-value]
+
+    def get_dataset(self, dataset_id: str) -> Optional[Dataset]:
+        row = self.conn.execute(
+            "SELECT * FROM datasets WHERE dataset_id = ?", (dataset_id,)
+        ).fetchone()
+        return _row_to_dataset(row) if row else None
+
+    def list_datasets(self, include_deleted: bool = False) -> List[Dataset]:
+        query = "SELECT * FROM datasets"
+        if not include_deleted:
+            query += " WHERE status != 'deleted'"
+        rows = self.conn.execute(query).fetchall()
+        return [_row_to_dataset(r) for r in rows]
+
+    def update_dataset(self, dataset: Dataset) -> None:
+        self.conn.execute(
+            """UPDATE datasets SET
+               dataset_name=?, description=?, status=?, source_filename=?,
+               file_path=?, currency=?, column_mapping=?, capability_profile=?,
+               active_index=?, active_alias=?, document_count=?,
+               updated_at=?, last_ingested_at=?
+               WHERE dataset_id=?""",
+            (
+                dataset.dataset_name,
+                dataset.description,
+                dataset.status,
+                dataset.source_filename,
+                dataset.file_path,
+                dataset.currency,
+                json.dumps(dataset.column_mapping),
+                json.dumps(dataset.capability_profile.model_dump()) if dataset.capability_profile else "null",
+                dataset.active_index,
+                dataset.active_alias,
+                dataset.document_count,
+                _utcnow(),
+                dataset.last_ingested_at,
+                dataset.dataset_id,
+            ),
+        )
+        self.conn.commit()
+
+    def delete_dataset(self, dataset_id: str) -> bool:
+        """Mark a dataset deleted and cascade-delete its ingestion history.
+
+        Returns True when a row was actually updated.
+        """
+        cur = self.conn.execute(
+            "UPDATE datasets SET status='deleted', updated_at=? WHERE dataset_id=?",
+            (_utcnow(), dataset_id),
+        )
+        self.conn.execute(
+            "DELETE FROM ingestion_history WHERE dataset_id=?", (dataset_id,)
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    # -- ingestion history --------------------------------------------------
+
+    def record_ingestion(
+        self,
+        dataset_id: str,
+        source_filename: str,
+        file_hash: str,
+        staging_index: str,
+        previous_index: Optional[str],
+        document_count: int,
+    ) -> str:
+        ingestion_id = f"ing_{secrets.token_hex(6)}"
+        self.conn.execute(
+            """INSERT INTO ingestion_history
+               (ingestion_id, dataset_id, source_filename, file_hash,
+                staging_index, previous_index, document_count, status,
+                created_at, completed_at)
+               VALUES (?,?,?,?,?,?,?,?, 'in_progress', ?)""",
+            (
+                ingestion_id,
+                dataset_id,
+                source_filename,
+                file_hash,
+                staging_index,
+                previous_index,
+                document_count,
+                _utcnow(),
+                None,
+            ),
+        )
+        self.conn.commit()
+        return ingestion_id
+
+    def complete_ingestion(
+        self,
+        ingestion_id: str,
+        status: str,
+        error_message: Optional[str] = None,
+    ) -> None:
+        self.conn.execute(
+            """UPDATE ingestion_history
+               SET status=?, error_message=?, completed_at=?
+               WHERE ingestion_id=?""",
+            (status, error_message, _utcnow(), ingestion_id),
+        )
+        self.conn.commit()
+
+    def ingestion_history(self, dataset_id: str) -> List[IngestionRecord]:
+        rows = self.conn.execute(
+            "SELECT * FROM ingestion_history WHERE dataset_id=? ORDER BY created_at DESC",
+            (dataset_id,),
+        ).fetchall()
+        return [_row_to_ingestion(r) for r in rows]

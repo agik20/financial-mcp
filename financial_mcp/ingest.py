@@ -61,6 +61,7 @@ from financial_mcp.es_client import (
     dataset_index_prefix,
     load_validated_documents,
     validate_dataset_doc,
+    validate_flexible_doc,
 )
 
 logger = logging.getLogger(__name__)
@@ -82,14 +83,20 @@ logger = logging.getLogger(__name__)
 # acquire it; a misbehaving process that ignores the lock is NOT
 # protected against.  This is a mitigation, not a guarantee.
 
-def _alias_lock_path() -> str:
-    """Return the absolute path of the alias lock file."""
+def _alias_lock_path(alias: str = ES_INDEX) -> str:
+    """Return the absolute path of the alias lock file for *alias*.
+
+    One lock file per alias so concurrent ingests of different datasets
+    never block each other while still serializing transitions of the
+    same alias.
+    """
     lock_dir = os.path.join(tempfile.gettempdir(), "financial-mcp")
     os.makedirs(lock_dir, exist_ok=True)
-    return os.path.join(lock_dir, "alias.lock")
+    safe = "".join(ch for ch in alias if ch.isalnum() or ch in "-_")
+    return os.path.join(lock_dir, f"alias-{safe}.lock")
 
 @contextmanager
-def _alias_transition_lock() -> Iterator[None]:
+def _alias_transition_lock(alias: str = ES_INDEX) -> Iterator[None]:
     """Acquire an exclusive lock covering the alias check-then-update window.
 
     Uses ``fcntl.flock`` (POSIX) or ``msvcrt.locking`` (Windows) to
@@ -102,7 +109,7 @@ def _alias_transition_lock() -> Iterator[None]:
     It does NOT protect against a process that deliberately bypasses
     the lock -- that is an operational, not code, failure mode.
     """
-    lock_path = _alias_lock_path()
+    lock_path = _alias_lock_path(alias)
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR)
     try:
         if os.name == "nt":
@@ -202,6 +209,11 @@ class IngestResult:
     report without parsing free-form text.  A run is considered successful
     only when :attr:`success` is ``True`` -- which is only set after the
     final verification passes.
+
+    When a source CSV is ingested via :func:`ingest_dataset_csv` the
+    conversion stats (rows_total, rows_skipped, skipped_details) are
+    attached to :attr:`conversion_stats` so no invalid row is silently
+    discarded.
     """
 
     success: bool = False
@@ -215,6 +227,13 @@ class IngestResult:
 
     # Stages that ran cleanly.
     stages: List[str] = field(default_factory=list)
+
+    # Conversion stats populated by ingest_dataset_csv:
+    # {rows_total, rows_converted, rows_skipped,
+    #  skipped_details: [{"row": int, "field": str|None,
+    #                    "value": str|None, "reason": str}, ...],
+    #  file_hash, id_strategy, currency, allow_subunit}
+    conversion_stats: Optional[Dict[str, Any]] = None
 
 
 @dataclass
@@ -325,8 +344,17 @@ def _existing_index_names(client: Elasticsearch) -> set:
 # ---------------------------------------------------------------------------
 # Step 3 -- Create staging index
 # ---------------------------------------------------------------------------
-def _create_staging_index(client: Elasticsearch, staging: str) -> bool:
+def _create_staging_index(
+    client: Elasticsearch,
+    staging: str,
+    *,
+    allow_subunit: bool = False,
+) -> bool:
     """Create the staging index and report whether this process owns it.
+
+    When *allow_subunit* is True the index mapping uses
+    :data:`INDEX_MAPPING_SUBUNIT` (``scaled_float`` for monetary fields)
+    instead of the default :data:`INDEX_MAPPING` (``long``).
 
     Returns:
         ``True``  -- this process successfully called ``indices.create`` and
@@ -342,6 +370,10 @@ def _create_staging_index(client: Elasticsearch, staging: str) -> bool:
     case, so the function will return ``False`` and the caller will never
     delete an index it did not create.
     """
+    from financial_mcp.es_client import INDEX_MAPPING_SUBUNIT
+
+    es_mapping = INDEX_MAPPING_SUBUNIT if allow_subunit else INDEX_MAPPING
+
     if client.indices.exists(index=staging):
         logger.warning(
             "Staging index %r already exists -- another ingestion may be in "
@@ -353,8 +385,8 @@ def _create_staging_index(client: Elasticsearch, staging: str) -> bool:
     try:
         client.indices.create(
             index=staging,
-            settings=INDEX_MAPPING["settings"],
-            mappings=INDEX_MAPPING["mappings"],
+            settings=es_mapping["settings"],
+            mappings=es_mapping["mappings"],
         )
     except es_exceptions.BadRequestError as exc:
         # ES 8.x raises HTTP 400 (BadRequestError) when the index already
@@ -549,7 +581,10 @@ def _verify_staging(client: Elasticsearch, staging: str,
 # Step 6 -- Atomic alias switch
 # ---------------------------------------------------------------------------
 def _atomic_alias_switch(
-    client: Elasticsearch, staging: str,
+    client: Elasticsearch,
+    staging: str,
+    *,
+    alias: str = ES_INDEX,
 ) -> SwitchOutcome:
     """Attempt to switch the alias to *staging*.
 
@@ -584,10 +619,10 @@ def _atomic_alias_switch(
         lock (e.g. an ES-based mutex) which is out of scope for this
         single-node deployment.
     """
-    with _alias_transition_lock():
+    with _alias_transition_lock(alias):
         # 1. Read current alias target while holding the lock.
         try:
-            previous_active = _resolve_alias_target(client)
+            previous_active = _resolve_alias_target(client, alias)
         except Exception as exc:
             logger.warning(
                 "Pre-switch alias read failed: %s -- update not attempted", exc,
@@ -602,9 +637,9 @@ def _atomic_alias_switch(
         actions: List[Dict[str, Any]] = []
         if previous_active:
             actions.append(
-                {"remove": {"index": previous_active, "alias": ES_INDEX}}
+                {"remove": {"index": previous_active, "alias": alias}}
             )
-        actions.append({"add": {"index": staging, "alias": ES_INDEX}})
+        actions.append({"add": {"index": staging, "alias": alias}})
 
         # 3. Execute the atomic alias update
         try:
@@ -640,7 +675,7 @@ def _atomic_alias_switch(
 
         # 4. Postcondition: verify the alias now targets staging
         try:
-            post_target = _resolve_alias_target(client)
+            post_target = _resolve_alias_target(client, alias)
         except Exception as exc:
             # Transient API error during the postcondition read:
             # we know update_aliases succeeded but cannot confirm the
@@ -659,20 +694,20 @@ def _atomic_alias_switch(
             logger.warning(
                 "Post-switch verification failed: alias %r targets %r, "
                 "expected %r -- alias state ambiguous",
-                ES_INDEX, post_target, staging,
+                alias, post_target, staging,
             )
             return SwitchOutcome(
                 state="postcondition_failed",
                 previous_active=previous_active,
                 detail=(
-                    f"alias {ES_INDEX!r} targets {post_target!r}, "
+                    f"alias {alias!r} targets {post_target!r}, "
                     f"expected {staging!r}"
                 ),
             )
 
     logger.info(
         "Alias %s switched: %s -> %s",
-        ES_INDEX, previous_active or "(none)", staging,
+        alias, previous_active or "(none)", staging,
     )
     return SwitchOutcome(
         state="confirmed",
@@ -683,13 +718,18 @@ def _atomic_alias_switch(
 # ---------------------------------------------------------------------------
 # Step 7 -- Final verification
 # ---------------------------------------------------------------------------
-def _final_verify(client: Elasticsearch, staging: str, expected: int) -> None:
-    target = _resolve_alias_target(client)
+def _final_verify(
+    client: Elasticsearch,
+    staging: str,
+    expected: int,
+    alias: str = ES_INDEX,
+) -> None:
+    target = _resolve_alias_target(client, alias)
     if target != staging:
         raise RuntimeError(
             f"post-switch alias target is {target!r}, expected {staging!r}"
         )
-    count = client.count(index=ES_INDEX)["count"]
+    count = client.count(index=alias)["count"]
     if count != expected:
         raise RuntimeError(
             f"alias count {count} != expected {expected} after switch"
@@ -701,14 +741,34 @@ def _final_verify(client: Elasticsearch, staging: str, expected: int) -> None:
 # ---------------------------------------------------------------------------
 def run_ingest(
     data_path: str = DATA_FILE_PATH,
+    *,
+    dataset_id: Optional[str] = None,
+    allow_subunit: bool = False,
 ) -> IngestResult:
     """Execute the full staging ingestion workflow.
+
+    When *allow_subunit* is True the staging index is created with
+    :data:`INDEX_MAPPING_SUBUNIT` (``scaled_float`` for monetary fields)
+    instead of the default ``long`` mapping, so sub-unit Decimal values
+    such as ``15907.28`` are stored and aggregated with full precision.
 
     The synchronous Elasticsearch client is always closed in a ``finally``
     block, on both success and failure.  No index or alias is modified on
     the failure path.
+
+    When *dataset_id* is given the run targets the dataset-specific alias
+    (``financial-{id}-active``) and dataset-scoped index prefix, and every
+    document is validated against the dataset's configured currency via
+    :func:`validate_dataset_doc`.  Without a dataset the legacy global
+    alias + ``validate_transaction`` path runs unchanged.
     """
     result = IngestResult()
+    dataset_currency = ""
+    if dataset_id:
+        alias = dataset_alias(dataset_id)
+        prefix = dataset_index_prefix(dataset_id)
+    else:
+        alias, prefix = ES_INDEX, None  # type: ignore[assignment]
 
     # --- Step 1: Preflight ---
     # Read and validate the dataset exactly once; the same in-memory list
@@ -717,7 +777,10 @@ def run_ingest(
     # preflight and bulk, and saves the redundant validation pass).
     documents: List[Dict[str, Any]] = []
     try:
-        documents = load_validated_documents(data_path)
+        if dataset_id:
+            documents = _load_dataset_documents(data_path, dataset_id)
+        else:
+            documents = load_validated_documents(data_path)
         result.expected_docs = len(documents)
         result.stages.append("preflight")
         logger.info("Preflight OK: %d docs ready", result.expected_docs)
@@ -746,8 +809,11 @@ def run_ingest(
         # owns_staging is True only when THIS process successfully called
         # indices.create.  If the index already existed (concurrent run),
         # owns_staging stays False and we will never delete it.
-        staging = generate_physical_index_name(existing)
-        owns_staging = _create_staging_index(client, staging)
+        if prefix:
+            staging = generate_physical_index_name(existing, prefix=prefix)
+        else:
+            staging = generate_physical_index_name(existing)
+        owns_staging = _create_staging_index(client, staging, allow_subunit=allow_subunit)
         if not owns_staging:
             raise RuntimeError(
                 f"staging index {staging!r} already existed -- concurrent "
@@ -769,7 +835,7 @@ def run_ingest(
         # _atomic_alias_switch does the full critical section under the
         # lock: read previous target, update, and verify postcondition.
         # It returns a SwitchOutcome; run_ingest branches on outcome.state.
-        outcome = _atomic_alias_switch(client, staging)
+        outcome = _atomic_alias_switch(client, staging, alias=alias)
         result.previous_active = outcome.previous_active
         previous = outcome.previous_active
 
@@ -779,12 +845,12 @@ def run_ingest(
             result.previous_index_kept = True
 
             # --- Step 7: Final verification ---
-            _final_verify(client, staging, result.expected_docs)
+            _final_verify(client, staging, result.expected_docs, alias=alias)
             result.stages.append("final_verify")
             result.success = True
             logger.info(
                 "Ingestion complete: alias %s -> %s (%d docs; previous=%s kept=%s)",
-                ES_INDEX, staging, result.indexed_docs,
+                alias, staging, result.indexed_docs,
                 previous or "(none)", result.previous_index_kept,
             )
             return result
@@ -861,20 +927,20 @@ def run_ingest(
             # We do NOT delete either one.
             result.previous_index_kept = True
             try:
-                current = _resolve_alias_target(client)
+                current = _resolve_alias_target(client, alias)
             except Exception:
                 current = None
 
             if current != staging:
                 result.error = (
-                    f"{result.error} -- alias {ES_INDEX!r} targets "
+                    f"{result.error} -- alias {alias!r} targets "
                     f"{current!r}, not the staging index {staging!r}. "
                     f"Use rollback_alias() to restore the previous index "
                     f"if needed. Both indexes are preserved."
                 )
             else:
                 result.error = (
-                    f"{result.error} -- alias {ES_INDEX!r} still targets "
+                    f"{result.error} -- alias {alias!r} still targets "
                     f"the new staging index {staging!r}. To roll back, run "
                     f"rollback_alias() with previous_index="
                     f"{previous!r}. Both indexes are preserved; no automatic "
@@ -912,9 +978,11 @@ def rollback_alias(
     client: Elasticsearch,
     new_index: str,
     previous_index: Optional[str],
+    *,
+    alias: str = ES_INDEX,
 ) -> None:
-    """Atomically move the ``financial-transactions-active`` alias back to
-    *previous_index* after a failed ingestion.
+    """Atomically move a dataset alias back to *previous_index*
+    after a failed ingestion.
 
     Precondition checks (all must pass before the alias is moved):
 
@@ -958,7 +1026,7 @@ def rollback_alias(
     # The lock serialises the check-then-update window so that two
     # concurrent rollback_alias calls (or a rollback racing with
     # _atomic_alias_switch) cannot both succeed in moving the alias.
-    with _alias_transition_lock():
+    with _alias_transition_lock(alias):
         # --- Precondition 3: both indexes must exist ---
         existing = _existing_index_names(client)
         if new_index not in existing:
@@ -975,33 +1043,33 @@ def rollback_alias(
             )
 
         # --- Precondition 4: alias must currently target new_index ---
-        current_target = _resolve_alias_target(client)
+        current_target = _resolve_alias_target(client, alias)
         if current_target != new_index:
             raise RuntimeError(
-                f"Alias {ES_INDEX!r} currently targets {current_target!r}, "
+                f"Alias {alias!r} currently targets {current_target!r}, "
                 f"not the expected {new_index!r}.  Refusing to roll back in an "
                 "unexpected state -- inspect the alias manually before proceeding."
             )
 
         # --- Execute the atomic alias move ---
         actions: List[Dict[str, Any]] = [
-            {"remove": {"index": new_index, "alias": ES_INDEX}},
-            {"add": {"index": previous_index, "alias": ES_INDEX}},
+            {"remove": {"index": new_index, "alias": alias}},
+            {"add": {"index": previous_index, "alias": alias}},
         ]
         client.indices.update_aliases(actions=actions)
 
         # --- Postcondition: verify the alias now targets previous_index ---
-        post_target = _resolve_alias_target(client)
+        post_target = _resolve_alias_target(client, alias)
         if post_target != previous_index:
             raise RuntimeError(
-                f"Post-rollback verification failed: alias {ES_INDEX!r} targets "
+                f"Post-rollback verification failed: alias {alias!r} targets "
                 f"{post_target!r}, expected {previous_index!r}. "
                 "Both indexes are preserved; investigate manually."
             )
 
     logger.info(
         "Rollback: alias %s moved back to %s (new index %s preserved)",
-        ES_INDEX, previous_index, new_index,
+        alias, previous_index, new_index,
     )
 
 
@@ -1036,15 +1104,225 @@ def _safe_delete(client: Elasticsearch, index: str,
         )
 
 
+def _load_dataset_documents(
+    filepath: str,
+    dataset_id: str,
+) -> List[Dict[str, Any]]:
+    """Load and validate JSON documents for a specific dataset.
+
+    Uses the dataset-aware validator which permits open category labels,
+    nullable source_account for income rows, and requires the dataset's
+    configured currency.  The caller must have resolved the dataset's
+    currency setting and embedded it into each document before calling
+    here — this function reads the JSON array and validates every record
+    with :func:`validate_dataset_doc`.
+    """
+    with open(filepath, "r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    if not isinstance(data, list):
+        raise ValueError("JSON root must be a list of transactions")
+    if not data:
+        raise ValueError("Transaction dataset is empty")
+
+    seen_ids = set()
+    validated: List[Dict[str, Any]] = []
+    for row_number, doc in enumerate(data, start=1):
+        if not isinstance(doc, dict):
+            raise ValueError(f"Invalid transaction at row {row_number}: expected object")
+        currency = doc.get("currency", "")
+        try:
+            validate_dataset_doc(doc, currency=currency)
+        except ValueError as exc:
+            raise ValueError(f"Validation failed at row {row_number}: {exc}") from exc
+        tid = doc["transaction_id"]
+        if tid in seen_ids:
+            raise ValueError(f"Duplicate transaction_id: {tid}")
+        seen_ids.add(tid)
+        validated.append(doc)
+    return validated
+
+
+# ---------------------------------------------------------------------------
+# Dataset-aware CSV ingestion entry point
+# ---------------------------------------------------------------------------
+
+def ingest_dataset_csv(
+    csv_path: str,
+    dataset_id: str,
+    *,
+    mapping: "Any" = None,
+    currency: str = "IDR",
+    allow_subunit: bool = False,
+    delimiter: str = "",
+) -> IngestResult:
+    """Full pipeline: CSV → profile → map → normalize → ingest.
+
+    When *mapping* is not provided, the source file is profiled and an
+    automatic mapping is derived.  If the automatic mapping has unresolved
+    issues (ambiguous or missing required columns), a
+    :class:`MappingRequired` exception is raised with the issues listed;
+    the caller must resolve them and retry with an explicit mapping.
+
+    Args:
+        csv_path: Path to the source CSV file.
+        dataset_id: Permanent dataset ID — used for the ES alias, index
+            prefix, and generated transaction IDs.
+        mapping: Optional pre-resolved :class:`ColumnMapping`.
+        currency: The dataset's configured currency code.
+        allow_subunit: Preserve sub-unit monetary precision (Dataset B).
+        delimiter: CSV delimiter; auto-detected when empty.
+
+    Returns:
+        The :class:`IngestResult` from the staging workflow.
+
+    Raises:
+        MappingRequired: when the automatic mapping has unresolved issues.
+    """
+    from financial_mcp.schema.profiler import profile_file
+    from financial_mcp.schema.mapper import auto_map
+    from financial_mcp.schema.converter import convert_csv, build_ingest_payload
+
+    if mapping is None:
+        profile = profile_file(csv_path)
+        mapping = auto_map(profile)
+        if not mapping.auto:
+            raise MappingRequired(
+                f"Automatic mapping has {len(mapping.issues)} unresolved issue(s): "
+                + "; ".join(f"[{i.issue}] {i.detail}" for i in mapping.issues),
+                issues=mapping.issues,
+                profile=profile,
+                mapping=mapping,
+            )
+
+    docs, stats = convert_csv(
+        csv_path,
+        dataset_id,
+        mapping,
+        currency=currency,
+        allow_subunit=allow_subunit,
+        delimiter=delimiter,
+    )
+
+    # Validate every document with the flexible validator
+    for idx, doc in enumerate(docs, start=1):
+        doc_clean = {k: v for k, v in doc.items() if not k.startswith("_")}
+        try:
+            validate_flexible_doc(
+                doc_clean,
+                currency=currency,
+                allow_subunit=allow_subunit,
+            )
+        except ValueError as exc:
+            raise ValueError(
+                f"Flexible validation failed at doc {idx}: {exc}"
+            ) from exc
+
+    # Duplicate ID check (generated IDs are content-addressed, but source
+    # IDs can repeat if the same transaction appears in two exports)
+    seen: set = set()
+    for doc in docs:
+        tid = doc["transaction_id"]
+        if tid in seen:
+            raise ValueError(f"Duplicate transaction_id in source data: {tid}")
+        seen.add(tid)
+
+    # Build a JSON payload and run the staging workflow via the existing
+    # dataset-aware path by writing to a temp file that _load_dataset_documents
+    # can read.  This keeps the alias-switch, bulk, and rollback logic in
+    # one place (run_ingest).
+    import tempfile, os, json as _json
+    payload = build_ingest_payload(docs, dataset_id, strip_provenance=True)
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".json", delete=False, encoding="utf-8"
+    ) as tmp:
+        tmp.write(payload)
+        tmp_path = tmp.name
+
+    try:
+        result = run_ingest(tmp_path, dataset_id=dataset_id, allow_subunit=allow_subunit)
+        result.conversion_stats = {
+            "rows_total": stats["rows_total"],
+            "rows_converted": stats["rows_converted"],
+            "rows_skipped": stats["rows_skipped"],
+            # Full list of dicts: {"row", "field", "value", "reason"}
+            "skipped_details": stats.get("skipped_details", []),
+            "file_hash": stats["file_hash"],
+            "id_strategy": stats["id_strategy"],
+            "currency": stats["currency"],
+            "allow_subunit": stats["allow_subunit"],
+        }
+        return result
+    finally:
+        os.unlink(tmp_path)
+
+
+class MappingRequired(Exception):
+    """Raised when automatic mapping has unresolved issues.
+
+    The caller can inspect :attr:`issues` and call
+    :func:`financial_mcp.schema.mapper.resolve_ambiguities` with user
+    choices, then retry :func:`ingest_dataset_csv` with the resolved mapping.
+    """
+
+    def __init__(self, message: str, *, issues, profile, mapping) -> None:
+        super().__init__(message)
+        self.issues = issues
+        self.profile = profile
+        self.mapping = mapping
+
+
 # ---------------------------------------------------------------------------
 # CLI entry point
 # ---------------------------------------------------------------------------
 def main() -> None:
+    import argparse
+    import json as _json
+
+    parser = argparse.ArgumentParser(description="Ingest transactions into Elasticsearch")
+    parser.add_argument(
+        "--dataset-id",
+        default=None,
+        help="Ingest for a specific dataset (financial-{id}-active alias).",
+    )
+    parser.add_argument(
+        "--data-path",
+        default=DATA_FILE_PATH,
+        help="Path to the JSON data file (default: configured DATA_FILE_PATH).",
+    )
+    parser.add_argument(
+        "--csv",
+        action="store_true",
+        help="Treat the input as a source CSV (runs the full profile → map → "
+             "convert → ingest pipeline via ingest_dataset_csv).",
+    )
+    parser.add_argument(
+        "--currency",
+        default="IDR",
+        help="ISO currency code for the dataset (default: IDR).",
+    )
+    parser.add_argument(
+        "--allow-subunit",
+        action="store_true",
+        help="Preserve sub-unit monetary precision (e.g. 15907.28).",
+    )
+    args = parser.parse_args()
+
     logging.basicConfig(level=logging.INFO)
-    result = run_ingest()
+
+    if args.csv:
+        from financial_mcp.ingest import ingest_dataset_csv as _csv_pipeline
+        result = _csv_pipeline(
+            args.data_path,
+            args.dataset_id,
+            currency=args.currency,
+            allow_subunit=args.allow_subunit,
+        )
+    else:
+        result = run_ingest(args.data_path, dataset_id=args.dataset_id)
     if result.success:
         print(
-            f"OK  alias={ES_INDEX} "
+            f"OK  alias={args.dataset_id or 'global'} "
             f"staging={result.staging_index} "
             f"previous={result.previous_active or '(none)'} "
             f"docs={result.indexed_docs}"

@@ -12,6 +12,8 @@ import re
 from mcp.server.fastmcp import FastMCP
 
 from financial_mcp.tools.analytics import register_analytics_tools
+from financial_mcp.tools.capability_guard import check_prompt_capability
+from financial_mcp.tools.datasets import register_dataset_tools
 from financial_mcp.tools.transactions import register_transaction_tools
 
 # Create the FastMCP instance
@@ -20,6 +22,7 @@ mcp = FastMCP("financial-transactions")
 # Register tools
 register_transaction_tools(mcp)
 register_analytics_tools(mcp)
+register_dataset_tools(mcp)
 
 
 # ---------------------------------------------------------------------------
@@ -29,87 +32,144 @@ _MONTH_RE = re.compile(r"^[0-9]{4}-(0[1-9]|1[0-2])$")
 
 
 @mcp.prompt()
-def monthly_report(month: str = "") -> str:
-    """Generate a monthly financial report.
+def monthly_report(month: str = "", dataset_id: str = "") -> str:
+    """Generate a monthly financial report for a specific dataset.
 
     Args:
         month: Month in ``YYYY-MM`` format.  When empty the current
             month is used.
+        dataset_id: The dataset to report on.  When empty the global
+            alias is used (single-dataset deployments).
 
     Returns:
         A prompt string instructing the LLM to call the appropriate
-        MCP tools.
+        MCP tools, with the month's date range applied to *every* query
+        so all-time aggregates are never mixed into a monthly report.
 
     Raises:
         ValueError: when *month* is not empty and not a valid
             ``YYYY-MM`` month.
     """
+    guard = check_prompt_capability(dataset_id, "monthly_report")
+    if guard is not None and guard.get("status") == "unsupported":
+        return (
+            f"Laporan bulanan untuk dataset {dataset_id!r} tidak dapat "
+            f"digenerate: {guard.get('message', '')} "
+            f"Missing capabilities: {guard.get('missing_capabilities', [])}. "
+            f"Jalankan audit_capabilities setelah ingest terlebih dahulu."
+        )
+    ds_hint = (
+        f" (dataset_id='{dataset_id}')" if dataset_id else ""
+    )
+    ds_param = f", dataset_id='{dataset_id}'" if dataset_id else ""
     if month:
         if not _MONTH_RE.fullmatch(month):
             raise ValueError("month must be in YYYY-MM format")
         year, mon = int(month[:4]), int(month[5:7])
         start = f"{month}-01"
-        # Last day of the month, not a hardcoded 31: Feb has 28/29 and
-        # four months have 30 days, so "-31" would query past month-end.
         end = f"{month}-{calendar.monthrange(year, mon)[1]:02d}"
         return (
-            f"Buatkan laporan keuangan bulanan untuk periode {month}. "
+            f"Buatkan laporan keuangan bulanan untuk periode {month}"
+            f"{ds_hint}. "
+            f"PENTING: semua query harus menggunakan rentang bulan "
+            f"{start} sampai {end} — jangan gunakan data all-time untuk "
+            f"laporan bulanan.{ds_param} "
             f"Gunakan tool query_transactions dengan start_date='{start}' "
-            f"end_date='{end}' aggregation='daily', "
-            f"lalu get_spending_by_category untuk breakdown per kategori. "
+            f"end_date='{end}' aggregation='daily'{ds_param}, "
+            f"lalu get_spending_by_category dengan start_date='{start}' "
+            f"end_date='{end}'{ds_param} untuk breakdown per kategori. "
             f"Tampilkan total pemasukan, pengeluaran, net, dan "
-            f"kategori terbesar."
+            f"kategori terbesar untuk bulan {month} saja."
         )
     return (
-        "Buatkan laporan keuangan bulan ini. "
-        "Gunakan get_financial_summary untuk overview, "
-        "lalu get_spending_by_category untuk detail per kategori."
+        f"Buatkan laporan keuangan bulan ini{ds_hint}. "
+        f"PENTING: semua angka adalah untuk bulan berjalan, bukan "
+        f"kumulatif all-time.{ds_param} "
+        f"Gunakan get_financial_summary{ds_param} untuk overview, "
+        f"lalu get_spending_by_category{ds_param} untuk detail per "
+        f"kategori bulan ini."
     )
 
 
 @mcp.prompt()
-def spending_analysis(start_date: str, end_date: str) -> str:
-    """Analyze spending patterns between two dates.
+def spending_analysis(
+    start_date: str, end_date: str, dataset_id: str = "",
+) -> str:
+    """Analyze spending patterns between two dates for a specific dataset.
+
+    The date range is applied to both the weekly-aggregation query and the
+    category breakdown, so the report is scoped to the requested period
+    — not all-time.
 
     Args:
         start_date: Start date in ``YYYY-MM-DD`` format.
         end_date: End date in ``YYYY-MM-DD`` format.
+        dataset_id: The dataset to analyze.  Empty uses the global alias.
 
     Returns:
         A prompt string for the LLM to call weekly-aggregation and
-        category tools.
+        category tools, both scoped to the requested date range.
     """
+    guard = check_prompt_capability(dataset_id, "spending_analysis")
+    if guard is not None and guard.get("status") == "unsupported":
+        return (
+            f"Analisis pengeluaran untuk dataset {dataset_id!r} tidak dapat "
+            f"digenerate: {guard.get('message', '')} "
+            f"Missing capabilities: {guard.get('missing_capabilities', [])}."
+        )
+    ds_hint = f" (dataset_id='{dataset_id}')" if dataset_id else ""
+    ds_param = f", dataset_id='{dataset_id}'" if dataset_id else ""
     return (
-        f"Analisis pola pengeluaran dari {start_date} sampai {end_date}. "
-        f"Gunakan query_transactions dengan aggregation='weekly' "
+        f"Analisis pola pengeluaran dari {start_date} sampai {end_date}"
+        f"{ds_hint}. "
+        f"PENTING: kedua query harus menggunakan rentang tanggal "
+        f"{start_date} sampai {end_date} — jangan analisis all-time "
+        f"untuk laporan periode.{ds_param} "
+        f"Gunakan query_transactions dengan start_date='{start_date}' "
+        f"end_date='{end_date}' aggregation='weekly'{ds_param} "
         f"untuk tren mingguan, "
-        f"dan get_spending_by_category untuk breakdown kategori. "
+        f"dan get_spending_by_category dengan start_date='{start_date}' "
+        f"end_date='{end_date}'{ds_param} untuk breakdown kategori. "
         f"Identifikasi kategori terbesar dan berikan rekomendasi."
     )
 
 
 @mcp.prompt()
-def cashflow_check() -> str:
-    """Quick cashflow health check.
+def cashflow_check(dataset_id: str = "") -> str:
+    """Quick cashflow health check for a specific dataset.
+
+    Args:
+        dataset_id: The dataset to check.  Empty uses the global alias.
 
     Returns:
         A prompt string instructing the LLM to call summary and
-        monthly-trend tools.
+        monthly-trend tools, scoped to the requested dataset.
     """
+    guard = check_prompt_capability(dataset_id, "cashflow_check")
+    if guard is not None and guard.get("status") == "unsupported":
+        return (
+            f"Pengecekan cashflow untuk dataset {dataset_id!r} tidak dapat "
+            f"digenerate: {guard.get('message', '')} "
+            f"Missing capabilities: {guard.get('missing_capabilities', [])}."
+        )
+    ds_hint = f" (dataset_id='{dataset_id}')" if dataset_id else ""
+    ds_param = f", dataset_id='{dataset_id}'" if dataset_id else ""
     return (
-        "Lakukan pengecekan kesehatan arus kas (cashflow). "
-        "Gunakan get_financial_summary untuk total pemasukan, total pengeluaran, "
-        "dan arus kas bersih, "
-        "lalu query_transactions dengan aggregation='monthly' "
-        "untuk tren arus kas bulanan. "
-        "Analisis distribusi pengeluaran per kategori "
-        "dan identifikasi pola pengeluaran yang tidak biasa. "
-        "Transfer antar akun adalah pergerakan internal, "
-        "bukan pemasukan atau pengeluaran. "
-        "Catatan: catatan transaksi tidak memuat informasi "
-        "keseimbangan (balance) akun, sehingga balance aktual "
-        "tidak dapat disimpulkan dari data transaksi. "
-        "Identifikasi bulan dengan pengeluaran tertinggi."
+        f"Lakukan pengecekan kesehatan arus kas (cashflow){ds_hint}. "
+        f"Gunakan get_financial_summary{ds_param} untuk total pemasukan, "
+        f"total pengeluaran, dan arus kas bersih, "
+        f"lalu query_transactions dengan start_date=end_date kosong "
+        f"aggregation='monthly'{ds_param} untuk tren arus kas bulanan. "
+        f"PENTING: tren bulanan adalah all-time (seluruh riwayat), "
+        f"bukan hanya bulan terakhir. "
+        f"Analisis distribusi pengeluaran per kategori "
+        f"dan identifikasi pola pengeluaran yang tidak biasa. "
+        f"Transfer antar akun adalah pergerakan internal, "
+        f"bukan pemasukan atau pengeluaran. "
+        f"Catatan: catatan transaksi tidak memuat informasi "
+        f"keseimbangan (balance) akun, sehingga balance aktual "
+        f"tidak dapat disimpulkan dari data transaksi. "
+        f"Identifikasi bulan dengan pengeluaran tertinggi."
     )
 
 

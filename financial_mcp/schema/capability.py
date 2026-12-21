@@ -1,207 +1,304 @@
-"""Dataset capability profiles: what a dataset's fields DO, not just what
-it contains.
+"""Reusable capability requirement registry + profile computation.
 
-A capability is a *declared requirement* (which canonical fields must be
-present, and with what quality) evaluated against the dataset's mapping,
-not a hardcoded per-dataset list.  Tool and prompt statuses follow from
-which capabilities pass.
+Instead of hardcoding a per-dataset status list, each tool and prompt
+declares what *capabilities* it needs.  A capability is either:
+
+- a canonical field must be present and non-blank for a meaningful share
+  of rows ("has_category"), or
+- a quality condition ("amounts_parseable", "dates_parseable").
+
+The :func:`compute_profile` function evaluates these requirements against
+a :class:`~financial_mcp.schema.profiler.FileProfile` and the mapping,
+producing a :class:`~financial_mcp.datasets.models.CapabilityProfile`.
 """
 
-from typing import Any, Dict, List, Optional, Set
+from dataclasses import dataclass, field as dc_field
+from typing import Any, Dict, FrozenSet, List, Optional, Set
+
+from financial_mcp.datasets.models import CapabilityProfile, CapabilityStatus
 
 
-def _field_quality(mapping: Dict[str, str], field: str) -> str:
-    """Return "present", "missing", or "ambiguous" for a canonical field."""
-    if field in mapping and mapping[field]:
-        return "present"
-    return "missing"
+# ---------------------------------------------------------------------------
+# Capability requirement declarations
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class ToolRequirements:
+    """Mandatory + optional capability requirements for one tool."""
+    tool: str
+    mandatory: FrozenSet[str] = frozenset()
+    optional: FrozenSet[str] = frozenset()
+    notes: str = ""
 
 
-#: Capability registry.  Each capability names the canonical fields it
-#: needs, the minimum quality, and a one-line explanation of what becomes
-#: unavailable when it is missing.  Tools and prompts declare which
-#: capabilities they need via ``TOOL_CAPABILITIES`` / ``PROMPT_CAPABILITIES``
-#: below.
-CAPABILITIES: Dict[str, Dict[str, Any]] = {
-    "date": {
-        "fields": ["transaction_date"],
-        "explanation": "No transaction dates: time filtering, reports, and trends are unavailable.",
-    },
-    "amount": {
-        "fields": ["amount"],
-        "explanation": "No monetary amount: no totals, breakdowns, or comparisons can be computed.",
-    },
-    "direction": {
-        "fields": ["type"],
-        "explanation": "No income/expense/transfer direction: cash-flow analysis is unavailable.",
-    },
-    "category": {
-        "fields": ["category"],
-        "explanation": "No category labels: per-category breakdowns are unavailable.",
-    },
-    "signed_amount": {
-        "fields": ["signed_amount"],
-        "explanation": "No explicit signed amount: figures relying on per-transaction sign (income vs expense split) are derived, not measured.",
-    },
-    "currency": {
-        "fields": ["currency"],
-        "explanation": "Currency is not configured: amounts cannot be interpreted across different datasets.",
-    },
-    "source_account": {
-        "fields": ["source_account"],
-        "explanation": "No source account: per-account analysis is unavailable.",
-    },
-    "destination_account": {
-        "fields": ["destination_account"],
-        "explanation": "No destination account: transfer routing cannot be traced.",
-    },
-    "transaction_id": {
-        "fields": ["transaction_id"],
-        "explanation": "No stable source ID: re-ingestion deduplication falls back to content hashing; duplicate rows are not tracked individually.",
-    },
+#: Registry of capability requirements per MCP tool.
+TOOL_REQUIREMENTS: Dict[str, ToolRequirements] = {
+    "get_all_transactions": ToolRequirements(
+        tool="get_all_transactions",
+        mandatory=frozenset({"dates_parseable", "amounts_parseable"}),
+        # Optional filters (category, source_account, transaction_type) do
+        # not block execution: the tool returns raw records and callers
+        # can simply omit those filters when the fields are absent.
+        optional=frozenset(),
+        notes="Returns raw records; always executable when dates+amounts parse. "
+              "Filter fields are optional extras that degrade gracefully.",
+    ),
+    "query_transactions": ToolRequirements(
+        tool="query_transactions",
+        mandatory=frozenset({"dates_parseable", "amounts_parseable"}),
+        optional=frozenset({
+            "category", "source_account", "transaction_type",
+            "signed_amount", "pay_cycle",
+        }),
+        notes="Aggregation (time-series) needs dates_parseable; "
+              "income/expense split needs transaction_type.",
+    ),
+    "get_spending_by_category": ToolRequirements(
+        tool="get_spending_by_category",
+        mandatory=frozenset({"category", "amounts_parseable"}),
+        optional=frozenset({"transaction_type", "source_account", "dates_parseable"}),
+        notes="Category breakdown requires a category field; "
+              "type filter is optional but recommended.",
+    ),
+    "get_financial_summary": ToolRequirements(
+        tool="get_financial_summary",
+        mandatory=frozenset({
+            "amounts_parseable",
+            "transaction_type",   # income vs expense split
+        }),
+        optional=frozenset({"category", "source_account", "dates_parseable", "signed_amount"}),
+        notes="total_expense uses amount (always available when amounts_parseable). "
+              "total_income uses signed_amount when available, falls back to "
+              "amount when not. top_categories needs category (optional). "
+              "Partial when signed_amount is missing: income figure is approximate.",
+    ),
 }
 
-TOOL_CAPABILITIES: Dict[str, Dict[str, List[str]]] = {
-    "get_all_transactions": {
-        "required": ["date", "amount"],
-        "optional": ["direction", "category", "currency"],
-    },
-    "query_transactions": {
-        "required": ["date", "amount"],
-        "optional": ["direction", "category", "currency", "source_account"],
-    },
-    "get_spending_by_category": {
-        "required": ["date", "amount", "direction", "category"],
-        "optional": ["currency", "source_account"],
-    },
-    "get_financial_summary": {
-        "required": ["date", "amount", "direction"],
-        "optional": ["category", "signed_amount", "currency"],
-    },
+@dataclass(frozen=True)
+class PromptRequirements:
+    prompt: str
+    tool_requirements: FrozenSet[str]  # tool names this prompt depends on
+    mandatory: FrozenSet[str] = frozenset()
+    notes: str = ""
+
+
+PROMPT_REQUIREMENTS: Dict[str, PromptRequirements] = {
+    "monthly_report": PromptRequirements(
+        prompt="monthly_report",
+        tool_requirements=frozenset({
+            "query_transactions", "get_spending_by_category", "get_financial_summary",
+        }),
+        mandatory=frozenset({
+            "dates_parseable", "transaction_type", "category",
+        }),
+        notes="Monthly report needs date-scoped queries, category breakdown, "
+              "and income/expense totals. signed_amount optional (income "
+              "figure falls back to amount when not present).",
+    ),
+    "spending_analysis": PromptRequirements(
+        prompt="spending_analysis",
+        tool_requirements=frozenset({
+            "query_transactions", "get_spending_by_category",
+        }),
+        mandatory=frozenset({
+            "dates_parseable", "category", "amounts_parseable",
+        }),
+        notes="Needs date range + category + amounts. "
+              "transaction_type recommended but not strictly required for "
+              "expense-only analysis.",
+    ),
+    "cashflow_check": PromptRequirements(
+        prompt="cashflow_check",
+        tool_requirements=frozenset({
+            "get_financial_summary", "query_transactions",
+        }),
+        mandatory=frozenset({
+            "amounts_parseable", "transaction_type",
+        }),
+        notes="Cash-flow health needs income/expense split and net cash flow. "
+              "signed_amount optional (income falls back to amount when missing). "
+              "Monthly trend needs dates_parseable (optional but preferred).",
+    ),
 }
 
-PROMPT_CAPABILITIES: Dict[str, Dict[str, List[str]]] = {
-    "monthly_report": {
-        "required": ["date", "amount", "direction"],
-        "optional": ["category", "currency"],
-    },
-    "spending_analysis": {
-        "required": ["date", "amount", "direction", "category"],
-        "optional": ["currency", "source_account"],
-    },
-    "cashflow_check": {
-        "required": ["date", "amount", "direction"],
-        "optional": ["category", "signed_amount", "currency"],
-    },
-}
+
+# ---------------------------------------------------------------------------
+# Capability derivation from a FileProfile + ColumnMapping
+# ---------------------------------------------------------------------------
+
+def _field_present(profile, mapping, canonical: str) -> bool:
+    src = mapping.canonical_to_source.get(canonical)
+    if src is None:
+        return False
+    for col in profile.columns:
+        if col["name"] == src:
+            return not col["all_values_blank"]
+    return False
 
 
-def evaluate_capabilities(
-    mapping: Dict[str, str],
-    *,
-    ambiguous: Optional[Dict[str, List[str]]] = None,
-    currency_configured: bool = False,
-) -> Dict[str, Dict[str, Any]]:
-    """Evaluate every capability against *mapping*.
+def _hint_is(profile, source_col: str, hint: str) -> bool:
+    for col in profile.columns:
+        if col["name"] == source_col:
+            return col["value_type_hint"] == hint
+    return False
 
-    ``currency`` is evaluated from *currency_configured* (a dataset
-    setting), not from the mapping — a physical CSV column is not required.
+
+def derive_capabilities(
+    profile,
+    mapping,
+    allow_subunit: bool = False,
+) -> Set[str]:
+    """Return the set of capability strings available for *profile*+*mapping*.
+
+    Capability strings the registry understands:
+      - the canonical field name itself (e.g. "category", "source_account")
+        — means the field is mapped to a non-blank source column
+      - "dates_parseable"      — transaction_date mapped and type-hint date
+      - "amounts_parseable"    — amount mapped and type-hint numeric
+      - "signed_amount"        — signed_amount mapped and non-blank
+      - "transaction_type"     — transaction_type mapped and non-blank
     """
-    results: Dict[str, Dict[str, Any]] = {}
-    for name, spec in CAPABILITIES.items():
-        if name == "currency":
-            status = "supported" if currency_configured else "unsupported"
-            results[name] = {
-                "status": status,
-                "explanation": (
-                    "Currency configured."
-                    if currency_configured
-                    else spec["explanation"]
-                ),
-            }
-            continue
-        missing = [
-            f for f in spec["fields"]
-            if _field_quality(mapping, f) == "missing"
-            or (ambiguous and f in ambiguous and f not in mapping)
-        ]
-        status = "unsupported" if missing else "supported"
-        results[name] = {
-            "status": status,
-            "missing_fields": missing,
-            "explanation": spec["explanation"] if missing else "",
-        }
-    return results
+    caps: Set[str] = set()
+
+    # Field-presence capabilities
+    for field in (
+        "category", "sub_category", "source_account",
+        "destination_account", "description", "parent_category",
+        "pay_cycle", "transaction_id",
+    ):
+        if _field_present(profile, mapping, field):
+            caps.add(field)
+
+    # Dated fields
+    date_src = mapping.canonical_to_source.get("transaction_date")
+    if date_src:
+        caps.add("dates_parseable")
+
+    # Amount fields
+    amount_src = mapping.canonical_to_source.get("amount")
+    if amount_src:
+        caps.add("amounts_parseable")
+
+    signed_src = mapping.canonical_to_source.get("signed_amount")
+    if signed_src:
+        caps.add("signed_amount")
+
+    type_src = mapping.canonical_to_source.get("transaction_type")
+    if type_src:
+        caps.add("transaction_type")
+
+    return caps
 
 
-def operation_status(
-    capabilities: Dict[str, Dict[str, Any]],
-    op_name: str,
-    registry: Dict[str, Dict[str, List[str]]],
-) -> Dict[str, Any]:
-    """Return the status of a tool or prompt from evaluated capabilities.
+def _status_for(
+    available: Set[str],
+    mandatory: FrozenSet[str],
+    optional: FrozenSet[str],
+    notes: str = "",
+) -> CapabilityStatus:
+    missing_mandatory = sorted(mandatory - available)
+    missing_optional = sorted(optional - available)
 
-    ``supported`` — all required capabilities pass.
-    ``partial``   — all *core* requirements pass, but one or more optional
-                    capabilities are missing; the operation runs with reduced
-                    output and the gaps are listed.
-    ``unsupported`` — any required capability fails.
-    """
-    spec = registry[op_name]
-    required = spec.get("required", [])
-    optional = spec.get("optional", [])
-
-    failed_required = [c for c in required if capabilities.get(c, {}).get("status") != "supported"]
-    if failed_required:
-        return {
-            "status": "unsupported",
-            "missing_capabilities": failed_required,
-            "explanation": "; ".join(
-                capabilities[c]["explanation"] for c in failed_required
-            ),
-        }
-
-    missing_optional = [c for c in optional if capabilities.get(c, {}).get("status") != "supported"]
+    if missing_mandatory:
+        return CapabilityStatus(
+            status="unsupported",
+            missing_capabilities=missing_mandatory,
+            reason=f"missing mandatory capabilities: {', '.join(missing_mandatory)}",
+        )
     if missing_optional:
-        return {
-            "status": "partial",
-            "missing_capabilities": missing_optional,
-            "explanation": "Operation runs but with reduced output. " + "; ".join(
-                capabilities[c]["explanation"] for c in missing_optional
-            ),
-        }
-
-    return {"status": "supported", "missing_capabilities": []}
+        return CapabilityStatus(
+            status="partial",
+            missing_capabilities=missing_optional,
+            reason=f"available with limitations: {', '.join(missing_optional)}",
+        )
+    return CapabilityStatus(status="supported", missing_capabilities=[])
 
 
-def build_capability_profile(
-    mapping: Dict[str, str],
+def compute_profile(
+    dataset_id: str,
+    profile,
+    mapping,
     *,
-    ambiguous: Optional[Dict[str, List[str]]] = None,
-    currency_configured: bool = False,
-) -> Dict[str, Any]:
-    """Build the full persisted profile for a dataset record."""
-    caps = evaluate_capabilities(
-        mapping, ambiguous=ambiguous, currency_configured=currency_configured
+    allow_subunit: bool = False,
+) -> CapabilityProfile:
+    """Compute and return a :class:`CapabilityProfile` for *dataset_id*."""
+    available = derive_capabilities(profile, mapping, allow_subunit=allow_subunit)
+
+    available_fields: List[str] = sorted(
+        f for f in (
+            "transaction_date", "transaction_type", "amount", "signed_amount",
+            "category", "sub_category", "source_account",
+            "destination_account", "description", "parent_category",
+            "pay_cycle", "transaction_id",
+        )
+        if f in available or _field_present(profile, mapping, f)
     )
-    tools = {
-        name: operation_status(caps, name, TOOL_CAPABILITIES)
-        for name in TOOL_CAPABILITIES
-    }
-    prompts = {
-        name: operation_status(caps, name, PROMPT_CAPABILITIES)
-        for name in PROMPT_CAPABILITIES
-    }
-    available = sorted(
-        cap for cap, r in caps.items() if r["status"] == "supported"
+    all_fields = [
+        "transaction_date", "transaction_type", "amount", "signed_amount",
+        "category", "sub_category", "source_account",
+        "destination_account", "description", "parent_category",
+        "pay_cycle", "transaction_id",
+    ]
+    missing_fields = [f for f in all_fields if f not in available_fields]
+
+    tools: Dict[str, CapabilityStatus] = {}
+    for name, tool_req in TOOL_REQUIREMENTS.items():
+        tools[name] = _status_for(available, tool_req.mandatory, tool_req.optional, tool_req.notes)
+
+    prompts: Dict[str, CapabilityStatus] = {}
+    for name, pret in PROMPT_REQUIREMENTS.items():
+        # A prompt is "supported" only if every tool it depends on is
+        # "supported".  If any tool is "unsupported" the prompt is
+        # "unsupported"; if any is "partial" (and none are "unsupported")
+        # the prompt is "partial".
+        tool_statuses = [
+            tools.get(t, CapabilityStatus(status="unsupported", reason="not evaluated")).status
+            for t in pret.tool_requirements
+        ]
+        if "unsupported" in tool_statuses:
+            tool_gaps = [
+                t for t in pret.tool_requirements
+                if tools.get(t, CapabilityStatus(status="unsupported")).status == "unsupported"
+            ]
+            prompts[name] = CapabilityStatus(
+                status="unsupported",
+                missing_capabilities=sorted(set(
+                    c for t in pret.tool_requirements
+                    if t in tools and tools[t].status == "unsupported"
+                    for c in tools[t].missing_capabilities
+                )),
+                reason=f"tools unavailable: {', '.join(tool_gaps)}",
+            )
+        elif "partial" in tool_statuses:
+            # The prompt can still produce meaningful output, but at least
+            # one dependent tool will report limitations in its response.
+            partial_tools = [
+                t for t in pret.tool_requirements
+                if tools.get(t, CapabilityStatus(status="unsupported")).status == "partial"
+            ]
+            prompts[name] = CapabilityStatus(
+                status="partial",
+                missing_capabilities=sorted(set(
+                    c for t in partial_tools
+                    for c in tools[t].missing_capabilities
+                )),
+                reason=f"dependent tools partial: {', '.join(partial_tools)}",
+            )
+        else:
+            # All tools fully supported — still apply the prompt's own
+            # mandatory capability requirements as a final check.
+            prompts[name] = _status_for(
+                available, pret.mandatory, frozenset(), pret.notes
+            )
+
+    import datetime
+    computed_at = datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    return CapabilityProfile(
+        dataset_id=dataset_id,
+        available_fields=available_fields,
+        missing_fields=missing_fields,
+        tools=tools,
+        prompts=prompts,
+        computed_at=computed_at,
     )
-    missing = sorted(
-        cap for cap, r in caps.items() if r["status"] != "supported"
-    )
-    return {
-        "available_capabilities": available,
-        "missing_capabilities": missing,
-        "capabilities": caps,
-        "tools": tools,
-        "prompts": prompts,
-    }

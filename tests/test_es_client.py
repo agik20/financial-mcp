@@ -121,19 +121,21 @@ class TestValidateTransaction:
         with pytest.raises(ValueError, match="YYYY-MM-DD"):
             validate_transaction(_valid_doc({"transaction_date": "2026-13-01"}))
 
-    def test_unknown_category(self):
-        with pytest.raises(ValueError, match="unknown category"):
-            validate_transaction(_valid_doc({"category": "Unregistered"}))
+    def test_open_category_valid(self):
+        """Any non-empty category label is accepted (open taxonomy)."""
+        validate_transaction(_valid_doc({"category": "Unregistered"}))
 
-    def test_type_mismatch(self):
-        with pytest.raises(ValueError, match="does not allow type"):
-            validate_transaction(_valid_doc({"type": "Income"}))
+    def test_invalid_type_rejected(self):
+        """type must be one of the canonical three directions."""
+        with pytest.raises(ValueError, match="type must be Expense, Income, or Transfer"):
+            validate_transaction(_valid_doc({"type": "Something"}))
 
-    def test_parent_mismatch(self):
-        with pytest.raises(ValueError, match="does not belong to parent"):
-            validate_transaction(_valid_doc({"parent_category": "Financial"}))
+    def test_empty_parent_category_rejected(self):
+        with pytest.raises(ValueError, match="invalid parent_category"):
+            validate_transaction(_valid_doc({"parent_category": ""}))
 
-    def test_empty_source_account(self):
+    def test_empty_source_account_rejected(self):
+        """Empty string source_account is not a valid non-empty string."""
         with pytest.raises(ValueError, match="source_account must be a non-empty string"):
             validate_transaction(_valid_doc({"source_account": ""}))
 
@@ -220,14 +222,16 @@ class TestValidateTransaction:
             "destination_account": "BCA",
         }))
 
-    def test_transfer_wrong_parent_rejected(self):
-        with pytest.raises(ValueError, match="does not belong to parent"):
-            validate_transaction(_valid_doc({
-                "type": "Transfer",
-                "category": "Bank Transfer",
-                "parent_category": "Financial",
-                "destination_account": "BCA",
-            }))
+    def test_transfer_valid_with_destination(self):
+        """Transfer with a destination account is accepted (no parent check)."""
+        validate_transaction(_valid_doc({
+            "type": "Transfer",
+            "category": "Bank Transfer",
+            "parent_category": "Financial",
+            "destination_account": "BCA",
+            "amount": 100,
+            "signed_amount": -100,
+        }))
 
     def test_negative_amount(self):
         with pytest.raises(ValueError, match="amount must be non-negative"):
@@ -308,9 +312,9 @@ class TestValidateTransaction:
                 "destination_account": "BNI",
             }))
 
-    def test_wrong_currency(self):
-        with pytest.raises(ValueError, match="currency must be IDR"):
-            validate_transaction(_valid_doc({"currency": "USD"}))
+    def test_supported_currency_accepted(self):
+        """USD is in ALLOWED_CURRENCIES and is accepted."""
+        validate_transaction(_valid_doc({"currency": "USD"}))
 
     @pytest.mark.parametrize(
         "bad_currency",
@@ -321,7 +325,7 @@ class TestValidateTransaction:
         self, bad_currency
     ):
         """list / dict / int / None must raise ValueError, not TypeError."""
-        with pytest.raises(ValueError, match="currency must be IDR"):
+        with pytest.raises(ValueError, match="currency is missing"):
             validate_transaction(_valid_doc({"currency": bad_currency}))
 
     def test_pay_cycle_none_valid(self):

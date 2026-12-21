@@ -7,22 +7,21 @@ All monetary calculations use the canonical transaction schema:
 * **Income** totals use :data:`signed_amount` (positive or zero for income
   documents).
 * **Transfer transactions are excluded entirely** from consolidated income,
-  expense, and net cash flow.  They represent money moving between the
-  owner's own accounts and must not be counted as gains or losses.
+  expense, and net cash flow.
 * **Net cash flow** = total_income − total_expense (Transfers excluded).
-* No account balances are returned.  The canonical data model does not
-  carry balance snapshots, and inventing one would be a data-integrity
-  failure -- the source CSV has no balance column.
+* No account balances are returned.
 * **Category percentages** use :class:`decimal.Decimal` with
-  ``ROUND_HALF_EVEN``, rounded to one decimal place.  Monetary values
-  remain integers throughout; the JSON response serializes the percentage
-  as a numeric value.  Example: 23 / 80 → 28.75 % → 28.8 (exact), not
-  28.7 (float64 rounding error).
+  ``ROUND_HALF_EVEN``, rounded to one decimal place.
+
+Every analytics tool accepts an optional ``dataset_id`` to scope the query
+to a dataset-specific ES alias.  When ``dataset_id`` is empty or ``None``
+the global ``financial-transactions-active`` alias is used (single-dataset
+deployments).
 """
 
 import json
 from decimal import Decimal, ROUND_HALF_EVEN
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from mcp.server.fastmcp import FastMCP
 
@@ -30,8 +29,10 @@ from financial_mcp.es_client import (
     ElasticsearchQueryError,
     es_error_payload,
     query_elasticsearch,
+    dataset_alias,
 )
 from financial_mcp.models import QueryTransactionParams
+from financial_mcp.tools.capability_guard import check_tool_capability, guard_response
 from financial_mcp.tools.money import (
     MonetaryCoercionError,
     coerce_count,
@@ -42,38 +43,37 @@ from financial_mcp.tools.money import (
 
 
 def _monetary_tool_error(field: str) -> str:
-    """Build the tool-level JSON error envelope for a monetary validation failure."""
     return json.dumps(monetary_error(field), indent=2, ensure_ascii=False)
 
 
-def register_analytics_tools(mcp: FastMCP) -> None:
-    """Register analytics-related tools on *mcp*.
+def _resolve_alias(dataset_id: Optional[str]) -> str:
+    return dataset_alias(dataset_id) if dataset_id else "financial-transactions-active"
 
-    Args:
-        mcp: The FastMCP server instance to attach tools to.
-    """
+
+def register_analytics_tools(mcp: FastMCP) -> None:
+    """Register analytics-related tools on *mcp*."""
 
     @mcp.tool()
-    async def get_spending_by_category(
-        params: QueryTransactionParams,
-    ) -> str:
-        """Get total spending grouped by category.
+    async def get_spending_by_category(params: QueryTransactionParams) -> str:
+        """Get total spending grouped by category for a dataset.
 
         The transaction type defaults to ``"Expense"`` when not supplied.
-        The result uses :data:`amount` for expense magnitudes and returns,
-        for each category: total spending, percentage of grand total,
-        transaction count, and average per-transaction amount.
 
         Args:
-            params: Filter parameters.  ``type`` defaults to
-                ``"Expense"`` when not specified; ``start_date`` /
-                ``end_date`` filter on ``transaction_date``.
+            params: Filter parameters.  ``dataset_id`` scopes to a specific
+                dataset's alias.  ``type`` defaults to ``"Expense"`` when
+                not specified; ``start_date`` / ``end_date`` filter on
+                ``transaction_date``.
 
         Returns:
             A JSON string with the grand total, per-category breakdown
             (total, percentage, transaction count, average), and the
             type filter that was applied.
         """
+        guard = check_tool_capability(params.dataset_id or "", "get_spending_by_category")
+        if guard is not None and guard.get("status") == "unsupported":
+            return guard_response(guard, params.dataset_id or "") or ""
+        alias = _resolve_alias(params.dataset_id)
         tx_type = params.type or "Expense"
         must_clauses: list[Dict[str, Any]] = [
             {"term": {"type": tx_type}}
@@ -97,11 +97,6 @@ def register_analytics_tools(mcp: FastMCP) -> None:
                 {"term": {"source_account": params.effective_source_account}}
             )
 
-        # Sum ``amount`` (positive magnitude) for the requested type.  For
-        # expenses this is the spending total; for income it would be the
-        # total received.  The tool name says "spending" but the filter is
-        # the caller's responsibility -- the aggregation itself is always
-        # magnitude-based.
         es_query: Dict[str, Any] = {
             "size": 0,
             "query": {"bool": {"must": must_clauses}},
@@ -118,15 +113,11 @@ def register_analytics_tools(mcp: FastMCP) -> None:
         }
 
         try:
-            data = await query_elasticsearch(es_query)
+            data = await query_elasticsearch(es_query, alias=alias)
         except ElasticsearchQueryError as e:
             return json.dumps(es_error_payload(e.reason), indent=2)
 
         try:
-            # F-003: fail-closed coercion.  ES returns sum/value_count as
-            # float64, which silently loses precision above 2**53 - 1; a bad
-            # value is rejected instead of emitted as a plausible-but-wrong
-            # integer.
             grand_total = coerce_monetary(
                 data["aggregations"]["grand_total"]["value"], "grand_total"
             )
@@ -135,14 +126,9 @@ def register_analytics_tools(mcp: FastMCP) -> None:
             result: list[Dict[str, Any]] = []
             for b in buckets:
                 total = coerce_monetary(b["total"]["value"], "categories.total")
-                # F-003: count uses dedicated validator — count semantics are
-                # exact non-negative integers, not subject to the monetary
-                # 2**53 precision guard.
                 tx_count = coerce_count(
                     b["tx_count"]["value"], "categories.tx_count"
                 )
-                # Compute avg_per_tx client-side with exact integer
-                # half-to-even division instead of the ES float avg sub-agg.
                 avg_per_tx = (
                     half_even_div(total, tx_count) if tx_count > 0 else 0
                 )
@@ -167,6 +153,7 @@ def register_analytics_tools(mcp: FastMCP) -> None:
 
             return json.dumps(
                 {
+                    "dataset_id": params.dataset_id,
                     "type": tx_type,
                     "grand_total": grand_total,
                     "categories": result,
@@ -180,32 +167,24 @@ def register_analytics_tools(mcp: FastMCP) -> None:
             )
 
     @mcp.tool()
-    async def get_financial_summary() -> str:
-        """Get an overall financial summary across all transactions.
+    async def get_financial_summary(dataset_id: str = "") -> str:
+        """Get an overall financial summary for a dataset.
 
         Consolidated cash-flow figures **exclude Transfer transactions
-        entirely**.  Transfers represent money moving between the owner's
-        own accounts and must not be counted as gains or losses.
+        entirely**.
 
-        The response contains:
-
-        * ``total_income``  -- sum of ``signed_amount`` for income
-          documents.
-        * ``total_expense`` -- sum of ``amount`` for expense documents.
-        * ``net_cash_flow`` -- ``total_income - total_expense``
-          (Transfers excluded).
-        * ``top_categories``-- the 10 highest-magnitude categories by
-          ``amount`` (Income + Expense only; Transfers excluded).
-        * ``total_documents``-- the total number of transaction documents
-          (including Transfers, which are still stored and queryable).
-
-        This tool deliberately does **not** report a ``latest_balance``:
-        the canonical schema has no balance column, and inventing one
-        would be a data-integrity failure.
+        Args:
+            dataset_id: The dataset to summarise.  Empty string uses the
+                global alias.
 
         Returns:
-            A JSON string with the figures above.
+            A JSON string with total income, total expense, net cash flow,
+            top categories, and total document count.
         """
+        guard = check_tool_capability(dataset_id, "get_financial_summary")
+        if guard is not None and guard.get("status") == "unsupported":
+            return guard_response(guard, dataset_id) or ""
+        alias = _resolve_alias(dataset_id or None)
         es_query: Dict[str, Any] = {
             "size": 0,
             "query": {"match_all": {}},
@@ -219,9 +198,6 @@ def register_analytics_tools(mcp: FastMCP) -> None:
                     "filter": {"term": {"type": "Expense"}},
                     "aggs": {"sum": {"sum": {"field": "amount"}}},
                 },
-                # net_cash_flow is computed client-side as
-                # total_income - total_expense so Transfers are excluded
-                # by construction.
                 "by_category": {
                     "filter": {
                         "bool": {
@@ -248,15 +224,11 @@ def register_analytics_tools(mcp: FastMCP) -> None:
         }
 
         try:
-            data = await query_elasticsearch(es_query)
+            data = await query_elasticsearch(es_query, alias=alias)
         except ElasticsearchQueryError as e:
             return json.dumps(es_error_payload(e.reason), indent=2)
 
         try:
-            # F-003: fail-closed coercion.  ES returns sum/value_count as
-            # float64, which silently loses precision above 2**53 - 1; a bad
-            # value is rejected instead of emitted as a plausible-but-wrong
-            # integer.
             aggs = data["aggregations"]
             total_income = coerce_monetary(
                 aggs["total_income"]["sum"]["value"], "total_income"
@@ -277,12 +249,11 @@ def register_analytics_tools(mcp: FastMCP) -> None:
                 )
             top_categories.sort(key=lambda c: (-c["total"], c["category"]))
 
-            # total_documents is a non-monetary count; preserved as-is from
-            # ES without monetary coercion (F-003 correction).
             total_documents = data["hits"]["total"]["value"]
 
             return json.dumps(
                 {
+                    "dataset_id": dataset_id or None,
                     "total_income": total_income,
                     "total_expense": total_expense,
                     "net_cash_flow": net_cash_flow,

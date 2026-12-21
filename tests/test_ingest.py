@@ -1076,7 +1076,7 @@ class TestAliasTransitionLock:
         the lock."""
         import financial_mcp.ingest as mod
         lock_file = str(tmp_path / "alias.lock")
-        monkeypatch.setattr(mod, "_alias_lock_path", lambda: lock_file)
+        monkeypatch.setattr(mod, "_alias_lock_path", lambda alias="financial-transactions-active": lock_file)
 
         with mod._alias_transition_lock():
             pass
@@ -1093,7 +1093,7 @@ class TestAliasTransitionLock:
         acquire must succeed."""
         import financial_mcp.ingest as mod
         lock_file = str(tmp_path / "alias.lock")
-        monkeypatch.setattr(mod, "_alias_lock_path", lambda: lock_file)
+        monkeypatch.setattr(mod, "_alias_lock_path", lambda alias="financial-transactions-active": lock_file)
 
         try:
             with mod._alias_transition_lock():
@@ -1187,7 +1187,7 @@ class TestAliasTransitionLock:
         from contextlib import contextmanager
         lock_calls = []
         @contextmanager
-        def _tracking_lock():
+        def _tracking_lock(alias="financial-transactions-active"):
             lock_calls.append("acquired")
             yield
             lock_calls.append("released")
@@ -1208,7 +1208,7 @@ class TestAliasTransitionLock:
         from contextlib import contextmanager
         lock_calls = []
         @contextmanager
-        def _tracking_lock():
+        def _tracking_lock(alias="financial-transactions-active"):
             lock_calls.append("acquired")
             yield
             lock_calls.append("released")
@@ -1265,7 +1265,7 @@ class TestSwitchOutcomePostconditionSafety:
             previous_active="stg-old",
             detail=detail,
         )
-        monkeypatch.setattr(mod, "_atomic_alias_switch", lambda c, s: outcome)
+        monkeypatch.setattr(mod, "_atomic_alias_switch", lambda c, s, alias="financial-transactions-active": outcome)
         _patch_client(monkeypatch, fake)
 
         result = mod.run_ingest(data_path)
@@ -1342,7 +1342,7 @@ class TestSwitchOutcomePostconditionSafety:
             previous_active=None,   # read failed → no value
             detail="get_alias raised ConnectionError",
         )
-        monkeypatch.setattr(mod, "_atomic_alias_switch", lambda c, s: outcome)
+        monkeypatch.setattr(mod, "_atomic_alias_switch", lambda c, s, alias="financial-transactions-active": outcome)
         _patch_client(monkeypatch, fake)
 
         result = mod.run_ingest(data_path)
@@ -1377,7 +1377,7 @@ class TestSwitchOutcomePostconditionSafety:
             previous_active=None,
             detail="postcondition read returned None (transient)",
         )
-        monkeypatch.setattr(mod, "_atomic_alias_switch", lambda c, s: outcome)
+        monkeypatch.setattr(mod, "_atomic_alias_switch", lambda c, s, alias="financial-transactions-active": outcome)
         _patch_client(monkeypatch, fake)
 
         result = mod.run_ingest(data_path)
@@ -1889,7 +1889,7 @@ class TestCrossProcessLockSerialization:
         import financial_mcp.ingest as mod
 
         # Point the production lock at the test's lock file
-        mod._alias_lock_path = lambda: lock_path
+        mod._alias_lock_path = lambda alias="financial-transactions-active": lock_path
 
         # Both workers must be ready before either enters the lock
         barrier.wait(timeout=30)

@@ -15,26 +15,115 @@ Personal financial transaction exports are often easy to store but cumbersome to
 - Compare income and expenses between two months.
 - Show my recent transactions.
 
-The project currently uses a single sample financial transaction dataset and a local Elasticsearch instance.
+The project supports **multiple independent datasets** in a single instance. Each dataset has its own Elasticsearch alias, schema mapping, and capability profile. The three bundled reference datasets illustrate three distinct source formats: a semicolon-delimited household ledger, a 6-month finance export with decimal amounts, and the original Financ reference format with stable transaction IDs.
 
 ## Features
 
-- Convert bank/fintech CSV transaction exports to normalized JSON
-- Normalize Indonesian Rupiah currency values
-- Validate every record against a strict 12-field schema before indexing
-- Safe staging-index ingestion: a new versioned physical index is created, fully loaded, and verified before the live alias is switched atomically — the currently-active index is never deleted during ingestion
-- Query transactions by:
-  - Date range
-  - Transaction type
-  - Category
-  - Source account
+- Convert CSV transaction exports to normalized canonical JSON (multiple source schemas supported)
+- Multi-dataset: each dataset has a permanent `dataset_id`, its own ES alias, schema mapping, and capability profile
+- Safe staging-index ingestion per dataset: a new versioned physical index is created, fully loaded, and verified before the dataset's live alias is switched atomically — other datasets are never affected
+- Flexible schema profiling: CSV headers are profiled and mapped to canonical fields automatically; ambiguous mappings raise a `MappingRequired` error
+- Capability-aware analytics: tools and prompts check the dataset's capability profile before executing; unsupported operations return a structured explanation instead of fabricated results
+- Query transactions by date range, type, category, source account — scoped to a specific dataset
 - Perform daily, weekly, and monthly time-series aggregations
-- Calculate spending by category
-- Generate financial summaries
-- Expose financial operations through MCP tools
-- Provide MCP prompts for common financial analysis workflows
+- Calculate spending by category; generate financial summaries
+- Expose dataset management as MCP tools (`create_dataset`, `list_datasets`, `get_dataset_info`, `get_dataset_capabilities`, `get_dataset_ingestion_history`, `delete_dataset`)
+- Provide MCP prompts (`monthly_report`, `spending_analysis`, `cashflow_check`) that are date-scoped and dataset-aware
+- 722 automated tests covering ingestion, query, validation, schema mapping, capability profiles, and dataset lifecycle
 - Default deployment runs against a local Elasticsearch instance (`ES_HOST` is configurable for remote setups)
-- 579 automated tests covering ingestion, query, and validation logic
+
+## Multi-Dataset Architecture
+
+Each dataset is an independent, permanent entity with its own:
+
+| Artifact | Format | Example |
+|---|---|---|
+| Dataset ID | `ds_<8 hex chars>` | `ds_a1b2c3d4` |
+| ES active alias | `financial-<dataset_id>-active` | `financial-ds_a1b2c3d4-active` |
+| ES index prefix | `financial-<dataset_id>` | `financial-ds_a1b2c3d4` |
+| Staging index | `financial-<dataset_id>-YYYYMMDD-HHMMSS` | `financial-ds_a1b2c3d4-20261221-104000` |
+| Schema mapping | persisted in SQLite | `{"Date": "transaction_date", ...}` |
+| Capability profile | persisted in SQLite | `{"tools": {...}, "prompts": {...}}` |
+
+Datasets are stored in a SQLite metadata database (`datasets.sqlite3` at the repo root by default). No dataset can read another dataset's transactions: every query is scoped to the dataset's alias.
+
+### Dataset lifecycle
+
+```
+created → profiling → mapping_required → validated → ingesting → active
+              ↓            ↓                   ↓           ↓
+           failed       failed             failed       failed
+```
+
+Invalid transitions are rejected by the lifecycle state machine. Deleting an `ingesting` dataset is refused.
+
+### Ingestion safety
+
+Each ingestion run is a full snapshot replacement: the new CSV replaces the dataset's entire transaction set. The staging index is verified before the alias switch; on failure the previous index remains active and the staging index is cleaned up. Other datasets' aliases are never touched.
+
+## Reference Datasets
+
+| Dataset | File | Delimiter | Key characteristics |
+|---|---|---|---|
+| A — Daily Household | `data/Daily Household Transactions.csv` | `;` | No transaction IDs; `Mode` maps to `source_account`; mixed date/datetime; `#VALUE!` rows skipped |
+| B — Data Finance 6 Bulan | `data/Data_Finance_6_Bulan.csv` | `,` | No transaction IDs; decimal amounts (`allow_subunit=True`); `Title` → `description`; `Account` → `source_account` |
+| C — Financ Reference | `data/Financ - Transactions.csv` | `,` | Stable source transaction IDs; `Rp`-formatted amounts; full 12-field schema; regression baseline |
+
+Dataset C serves as the compatibility baseline: all existing ingestion and analytics tests target this dataset.
+
+### Capability profiles (measured from actual profiling)
+
+| Dataset | `get_all_transactions` | `query_transactions` | `get_spending_by_category` | `get_financial_summary` |
+|---|---|---|---|---|
+| A — Daily Household | supported | partial* | supported | partial* |
+| B — Data Finance 6 Bulan | supported | partial* | supported | partial* |
+| C — Financ Reference | supported | supported | supported | supported |
+
+\* Partial because these datasets lack a `signed_amount` column: `query_transactions`'s
+aggregation (income figures use `signed_amount`) and `get_financial_summary`'s
+`total_income` fall back to the `amount` field, so income totals are approximate.
+All three prompts (`monthly_report`, `spending_analysis`, `cashflow_check`) are
+supported on all three datasets; `monthly_report` on A and B uses the fallback
+income figure.
+
+Missing fields per dataset:
+
+| Dataset | Missing canonical fields |
+|---|---|
+| A | `signed_amount`, `destination_account`, `parent_category`, `pay_cycle`, `transaction_id` (generated) |
+| B | `signed_amount`, `sub_category`, `destination_account`, `parent_category`, `pay_cycle`, `transaction_id` (generated) |
+| C | `sub_category` |
+
+## Quick Start
+
+```bash
+# Start Elasticsearch locally
+docker compose up -d es
+
+# Ingest the reference dataset into the global alias
+python -m financial_mcp.ingest
+
+# Or ingest a specific dataset
+python -m financial_mcp.ingest --dataset-id ds_a1b2c3d4 --data-path path/to/converted.json
+
+# Register and ingest a new CSV end-to-end (profiles, maps, converts, ingests)
+python register_reference_datasets.py --db-path datasets.sqlite3
+
+# Start the MCP server
+python -m financial_mcp.server
+```
+
+## Running Tests
+
+```bash
+pytest                      # full suite (722 tests)
+pytest tests/test_schema.py # schema profiler / mapper / normalizer / converter
+pytest tests/test_multi_dataset.py  # dataset lifecycle + capability profiles
+pytest tests/test_ingest.py # staging, alias switching, rollback
+mypy financial_mcp/         # type checking
+```
+
+Tests that require a live Elasticsearch connection are marked `@pytest.mark.es_integration` and are skipped by default.
 
 ## Architecture
 
