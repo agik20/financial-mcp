@@ -201,22 +201,22 @@ def generate_transaction_id(
     row_content: Dict[str, Any],
     row_index: int,
 ) -> str:
-    """Generate a stable, content-addressed transaction ID.
+    """Generate a deterministic transaction ID for a row without a source ID.
 
-    The ID is a SHA-256 of the dataset ID, the sorted row content values
-    (canonical key order), and the row index within the file.  The same
-    row in the same dataset always produces the same ID, so re-ingestion
-    of an identical file does not create duplicate documents.
+    The ID is the first 16 hex chars of SHA-256 over:
+    ``dataset_id | row_index | k=v …`` (canonical key order, ``None``
+    values excluded).
 
-    Row reordering changes row_index and therefore the ID — this is the
-    documented limitation: the ID is stable for *identical file contents*,
-    not for reordered rows.  Datasets that carry a source transaction ID
-    should always prefer that over generated IDs.
+    ``row_index`` is the 0-based position in the **current file**, so a
+    given row content at a given position always produces the same ID.
+    If the file is reordered the IDs change — this is the documented
+    trade-off.  Datasets that carry a source transaction ID always use
+    that ID instead and are unaffected by this strategy.
 
     Format: ``{dataset_id}_{sha256[:16]}``
     """
-    # Canonical serialization: sort by key, use str() of values to avoid
-    # type-sensitivity (int 30000 vs "30000" should produce same hash).
-    payload_parts = [dataset_id] + [f"{k}={v}" for k, v in sorted(row_content.items()) if v is not None] + [str(row_index)]
+    payload_parts = [dataset_id, str(row_index)] + [
+        f"{k}={v}" for k, v in sorted(row_content.items()) if v is not None
+    ]
     digest = hashlib.sha256("|".join(payload_parts).encode("utf-8")).hexdigest()[:16]
     return f"{dataset_id}_{digest}"

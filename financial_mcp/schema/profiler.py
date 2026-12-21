@@ -121,6 +121,10 @@ def profile_file(
     with open(path, encoding="utf-8-sig", newline="") as f:
         reader = csv.reader(f, delimiter=delimiter)
         header = next(reader)
+        # Strip BOM from first header cell: utf-8-sig removes the BOM byte
+        # but a stray \ufeff can still appear when the file has no BOM.
+        if header and header[0].startswith("\ufeff"):
+            header[0] = header[0].lstrip("\ufeff")
         header = [h.strip() for h in header]
 
         col_values: Dict[str, List[str]] = {h: [] for h in header}

@@ -86,6 +86,11 @@ class Dataset(BaseModel):
 
     # Per-dataset configuration (persisted as JSON in DB)
     currency: str = ""
+    #: When True, the dataset's currency supports subunit precision
+    #: (e.g. USD cents, IDR with decimals).  The capability system
+    #: gates "amounts_parseable" on the amount column's type hint:
+    #: "decimal" hints are rejected unless this flag is set.
+    allow_subunit: bool = False
     column_mapping: Dict[str, Any] = Field(default_factory=dict)
     capability_profile: Optional[CapabilityProfile] = None
 

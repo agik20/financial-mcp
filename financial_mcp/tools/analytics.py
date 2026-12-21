@@ -171,7 +171,10 @@ def register_analytics_tools(mcp: FastMCP) -> None:
         """Get an overall financial summary for a dataset.
 
         Consolidated cash-flow figures **exclude Transfer transactions
-        entirely**.
+        entirely**.  ``total_income`` uses ``signed_amount`` when the
+        dataset's capability profile includes it; otherwise it falls back
+        to ``amount`` and the response includes ``"income_source"`` to
+        make the fallback visible.
 
         Args:
             dataset_id: The dataset to summarise.  Empty string uses the
@@ -179,8 +182,21 @@ def register_analytics_tools(mcp: FastMCP) -> None:
 
         Returns:
             A JSON string with total income, total expense, net cash flow,
-            top categories, and total document count.
+            the income source field used, top categories, and total
+            document count.
         """
+        # P-007: explicitly reject empty dataset_id so the tool cannot
+        # silently query the global alias and mix data across datasets.
+        if not dataset_id:
+            return json.dumps(
+                {
+                    "error": "dataset_id_required",
+                    "message": "dataset_id must be a non-empty string to prevent "
+                               "cross-dataset data mixing via the global alias.",
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
         guard = check_tool_capability(dataset_id, "get_financial_summary")
         if guard is not None and guard.get("status") == "unsupported":
             return guard_response(guard, dataset_id) or ""
@@ -192,7 +208,10 @@ def register_analytics_tools(mcp: FastMCP) -> None:
             "aggs": {
                 "total_income": {
                     "filter": {"term": {"type": "Income"}},
-                    "aggs": {"sum": {"sum": {"field": "signed_amount"}}},
+                    "aggs": {
+                        "sum": {"sum": {"field": "signed_amount"}},
+                        "amount_sum": {"sum": {"field": "amount"}},
+                    },
                 },
                 "total_expense": {
                     "filter": {"term": {"type": "Expense"}},
@@ -230,9 +249,18 @@ def register_analytics_tools(mcp: FastMCP) -> None:
 
         try:
             aggs = data["aggregations"]
-            total_income = coerce_monetary(
-                aggs["total_income"]["sum"]["value"], "total_income"
-            )
+            income_agg = aggs["total_income"]
+            # P-002: signed_amount value is None when the field is absent
+            # from all docs in the dataset → fall back to amount sum.
+            raw_income = income_agg["sum"]["value"]
+            if raw_income is not None:
+                total_income = coerce_monetary(raw_income, "total_income")
+                income_source = "signed_amount"
+            else:
+                total_income = coerce_monetary(
+                    income_agg["amount_sum"]["value"], "total_income"
+                )
+                income_source = "amount (signed_amount unavailable)"
             total_expense = coerce_monetary(
                 aggs["total_expense"]["sum"]["value"], "total_expense"
             )
@@ -257,6 +285,7 @@ def register_analytics_tools(mcp: FastMCP) -> None:
                     "total_income": total_income,
                     "total_expense": total_expense,
                     "net_cash_flow": net_cash_flow,
+                    "income_source": income_source,
                     "top_categories": top_categories,
                     "total_documents": total_documents,
                 },

@@ -297,7 +297,10 @@ class DatasetManager:
                 "profile the source file first"
             )
         dataset = self.get_dataset(dataset_id)
-        cap_profile = compute_profile(dataset.dataset_id, profile, mapping)
+        cap_profile = compute_profile(
+            dataset.dataset_id, profile, mapping,
+            allow_subunit=dataset.allow_subunit,
+        )
         dataset.capability_profile = cap_profile
         self.repo.update_dataset(dataset)
         return cap_profile

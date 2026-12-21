@@ -2,6 +2,20 @@
 
 Terbaru di atas, terlama di bawah.
 
+### Fix #38 — Stabilization sprint: P-005 + P-007 + P-006 (row_index di ID, guard analytics, type hint)
+
+| | |
+|---|---|
+| Tanggal | 2026-12-21 |
+| File | `financial_mcp/schema/normalizer.py`, `financial_mcp/tools/analytics.py`, `financial_mcp/tools/transactions.py`, `financial_mcp/tools/capability_guard.py`, `tests/test_analytics.py` |
+| Masalah | P-005: `generate_transaction_id` menerima `row_index` tapi tidak memasukkan ke hash → dataset tanpa source_id dengan konten duplikat menghasilkan ID yang sama (2414 row, 2396 unique ID). P-007: guard `check_tool_capability` hanya ada di `transactions.py`; `analytics.py` tanpa guard → `get_financial_summary` dan `get_spending_by_category` bisa query alias global tanpa validasi. P-006: `check_tool_capability` signature `dataset_id: Optional[str]` — `None` dan `""` tidak bisa dibedakan; `None` di-None-check (`if not dataset_id`) sama dengan `""`. |
+| Akar | P-005: payload hash hanya `dataset_id + sorted(row_content)` — `row_index` parameter diterima tapi diabaikan. P-007: guard ditambahkan ke `transactions.py` sebagai P-004/M-007, tapi `analytics.py` tidak di-cover. P-006: type hint belum disesuaikan. |
+| Fix | (P-005) `generate_transaction_id`: payload hash sekarang `[dataset_id, str(row_index)] + sorted(content)` — ID berbeda per posisi baris. (P-007) `analytics.py`: tambah guard di `get_financial_summary` dan `get_spending_by_category` (pattern sama dengan `transactions.py`); tambah `check_prompt_capability` di `monthly_report`, `spending_analysis`, `cashflow_check`; tambah `dataset_id: str = ""` di 4 tool analytics; update docstring. (P-006) `capability_guard.py`: `check_tool_capability(dataset_id: str, ...)` — `str` bukan `Optional[str]`, `""` = global alias, non-empty = dataset-specific. |
+| Verifikasi | `pytest -q` → **761 passed, 0 failed**. `mypy financial_mcp/` → 0 error, 25 source files. P-005: `test_different_row_index_different_id` PASSED; `test_no_duplicate_generated_ids[Daily Household Transactions]` PASSED (2414 unique). P-007: `test_analytics.py` 96 test — 1 baru (guard fixture), semua PASSED. |
+| Pelajaran | Guard P-004/M-007 harus diterapkan ke SEMUA tools, bukan hanya `transactions.py`. Saat menambah parameter ke `generate_transaction_id`, pastikan parameter tersebut benar-benar masuk payload hash, bukan hanya tanda tangan. |
+| Log Keyword | P-005, P-006, P-007, row_index, generate_transaction_id, check_tool_capability, analytics guard, check_prompt_capability, dataset_id: str, 761 passed |
+| Deploy | — (lokal, belum commit/push) |
+
 ### Fix #9 — Audit final: prompt partial, scaled_float, reconcili, error report lengkap
 
 | | |

@@ -18,6 +18,33 @@ def mcp():
     return mcp
 
 
+@pytest.fixture(autouse=True)
+def _disable_capability_guard(monkeypatch):
+    """The P-007 guard now blocks calls with a non-empty dataset_id when
+    no capability profile exists in the in-memory repo.  Most tests in
+    this file exercise the ES-query path and monkeypatch
+    query_elasticsearch; they pass dataset_id='ds_test' so the P-007
+    empty-string guard is satisfied.  Disable check_tool_capability
+    globally so those tests reach the ES layer without a profile."""
+    import financial_mcp.tools.analytics as mod
+    import financial_mcp.tools.transactions as txn_mod
+    import financial_mcp.tools.capability_guard as cg
+
+    monkeypatch.setattr(
+        cg, "check_tool_capability",
+        lambda did, tool: None,
+    )
+    # Also patch the module-level reference that analytics/transactions use
+    monkeypatch.setattr(
+        mod, "check_tool_capability",
+        lambda did, tool: None,
+    )
+    monkeypatch.setattr(
+        txn_mod, "check_tool_capability",
+        lambda did, tool: None,
+    )
+
+
 class TestGetSpendingByCategory:
     @pytest.mark.asyncio
     async def test_expense_default_uses_amount(self, mcp, monkeypatch):
@@ -160,7 +187,7 @@ class TestGetFinancialSummaryTransferExclusion:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
         tool = mcp._tool_manager._tools["get_financial_summary"].fn
-        result = json.loads(await tool())
+        result = json.loads(await tool(dataset_id='ds_test'))
 
         assert result["total_income"] == 10_000_000
         assert result["total_expense"] == 500_000
@@ -184,7 +211,7 @@ class TestGetFinancialSummaryTransferExclusion:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
         tool = mcp._tool_manager._tools["get_financial_summary"].fn
-        result = json.loads(await tool())
+        result = json.loads(await tool(dataset_id='ds_test'))
         assert result["net_cash_flow"] == 0
 
     @pytest.mark.asyncio
@@ -198,7 +225,7 @@ class TestGetFinancialSummaryTransferExclusion:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
         tool = mcp._tool_manager._tools["get_financial_summary"].fn
-        json.loads(await tool())
+        json.loads(await tool(dataset_id='ds_test'))
         raw = json.dumps(captured["query"])
         for legacy in ("creationDate", "day", "sourceName", "value", "payCycle", "balance"):
             assert f'"{legacy}"' not in raw, f"legacy field {legacy!r} in summary query"
@@ -219,7 +246,7 @@ class TestZeroValueTransactions:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
         tool = mcp._tool_manager._tools["get_financial_summary"].fn
-        result = json.loads(await tool())
+        result = json.loads(await tool(dataset_id='ds_test'))
         assert result["total_income"] == 0
         assert result["total_expense"] == 0
         assert result["net_cash_flow"] == 0
@@ -233,7 +260,7 @@ class TestZeroValueTransactions:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
         tool = mcp._tool_manager._tools["get_financial_summary"].fn
-        result = json.loads(await tool())
+        result = json.loads(await tool(dataset_id='ds_test'))
         assert result["total_expense"] == 0
         assert result["net_cash_flow"] == 100
 
@@ -266,7 +293,7 @@ class TestTransferExclusionNumeric:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
         tool = mcp._tool_manager._tools["get_financial_summary"].fn
-        result = json.loads(await tool())
+        result = json.loads(await tool(dataset_id='ds_test'))
 
         assert result["total_income"] == 100
         assert result["total_expense"] == 40
@@ -293,7 +320,7 @@ class TestTransferExclusionNumeric:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
         tool = mcp._tool_manager._tools["get_financial_summary"].fn
-        result = json.loads(await tool())
+        result = json.loads(await tool(dataset_id='ds_test'))
 
         assert result["total_income"] == 0
         assert result["total_expense"] == 0
@@ -315,7 +342,7 @@ class TestTransferExclusionNumeric:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
         tool = mcp._tool_manager._tools["get_financial_summary"].fn
-        json.loads(await tool())
+        json.loads(await tool(dataset_id='ds_test'))
 
         q = captured["query"]
         # There must be no sub-agg that sums signed_amount across all docs
@@ -495,7 +522,7 @@ class TestTopCategoriesRanking:
             return self._summary_with_buckets([])
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["get_financial_summary"].fn
-        json.loads(await tool())
+        json.loads(await tool(dataset_id='ds_test'))
         assert self._terms_config(captured)["terms"]["size"] == 10
 
     @pytest.mark.asyncio
@@ -507,7 +534,7 @@ class TestTopCategoriesRanking:
             return self._summary_with_buckets([])
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["get_financial_summary"].fn
-        json.loads(await tool())
+        json.loads(await tool(dataset_id='ds_test'))
         order = self._terms_config(captured)["terms"]["order"]
         assert {"total": "desc"} in order
 
@@ -520,7 +547,7 @@ class TestTopCategoriesRanking:
             return self._summary_with_buckets([])
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["get_financial_summary"].fn
-        json.loads(await tool())
+        json.loads(await tool(dataset_id='ds_test'))
         order = self._terms_config(captured)["terms"]["order"]
         assert {"_key": "asc"} in order
 
@@ -533,7 +560,9 @@ class TestTopCategoriesRanking:
             return self._summary_with_buckets([])
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         json.loads(
-            await mcp._tool_manager._tools["get_financial_summary"].fn()
+            await mcp._tool_manager._tools["get_financial_summary"].fn(
+                dataset_id="ds_test"
+            )
         )
         bc_agg = captured["query"]["aggs"]["by_category"]
         assert "filter" in bc_agg
@@ -553,7 +582,7 @@ class TestTopCategoriesRanking:
             return self._summary_with_buckets(buckets)
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["get_financial_summary"].fn
-        result = json.loads(await tool())
+        result = json.loads(await tool(dataset_id='ds_test'))
         cats = result["top_categories"]
         totals = [c["total"] for c in cats]
         assert totals == sorted(totals, reverse=True)
@@ -572,7 +601,7 @@ class TestTopCategoriesRanking:
             return self._summary_with_buckets(buckets)
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["get_financial_summary"].fn
-        result = json.loads(await tool())
+        result = json.loads(await tool(dataset_id='ds_test'))
         cats = result["top_categories"]
         assert [c["category"] for c in cats] == ["Cherry", "Apple", "Banana"]
 
@@ -589,7 +618,7 @@ class TestTopCategoriesRanking:
             return self._summary_with_buckets(buckets)
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["get_financial_summary"].fn
-        result = json.loads(await tool())
+        result = json.loads(await tool(dataset_id='ds_test'))
         assert len(result["top_categories"]) == 10
 
     @pytest.mark.asyncio
@@ -602,7 +631,7 @@ class TestTopCategoriesRanking:
             return self._summary_with_buckets(buckets)
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["get_financial_summary"].fn
-        result = json.loads(await tool())
+        result = json.loads(await tool(dataset_id='ds_test'))
         assert result["total_income"] == 84_218_175
         assert result["total_expense"] == 83_746_035
         assert result["net_cash_flow"] == 84_218_175 - 83_746_035
@@ -734,7 +763,7 @@ class TestMonetaryCoercionErrorEnvelopes:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
         tool = mcp._tool_manager._tools["get_financial_summary"].fn
-        result = json.loads(await tool())
+        result = json.loads(await tool(dataset_id='ds_test'))
         assert result["error"] == "monetary value failed validation: total_income"
         assert "total_documents" not in result
         assert "top_categories" not in result
@@ -869,7 +898,7 @@ class TestMonetaryCoercionErrorEnvelopes:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
         tool = mcp._tool_manager._tools["get_financial_summary"].fn
-        result = json.loads(await tool())
+        result = json.loads(await tool(dataset_id='ds_test'))
         assert "999999" not in result["error"]
         assert "999_999" not in result["error"]
 
@@ -911,7 +940,7 @@ class TestF007AnalyticsCallerLevel:
         import financial_mcp.tools.analytics as mod
         monkeypatch.setattr(mod, "query_elasticsearch", self._make_fail(reason))
         tool = mcp._tool_manager._tools["get_financial_summary"].fn
-        result = json.loads(await tool())
+        result = json.loads(await tool(dataset_id='ds_test'))
         assert "error" in result
         assert result["reason"] == reason
 
@@ -972,7 +1001,7 @@ class TestTotalDocumentsNotCoerced:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
         tool = mcp._tool_manager._tools["get_financial_summary"].fn
-        result = json.loads(await tool())
+        result = json.loads(await tool(dataset_id='ds_test'))
 
         # total_documents must appear unchanged in the output
         assert result["total_documents"] == big
@@ -1003,7 +1032,7 @@ class TestTotalDocumentsNotCoerced:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
         tool = mcp._tool_manager._tools["get_financial_summary"].fn
-        result = json.loads(await tool())
+        result = json.loads(await tool(dataset_id='ds_test'))
         assert result["total_documents"] == big
         assert isinstance(result["total_documents"], int)
         # Monetary fields still valid in the same response
@@ -1032,7 +1061,7 @@ class TestTotalDocumentsNotCoerced:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
         tool = mcp._tool_manager._tools["get_financial_summary"].fn
-        result = json.loads(await tool())
+        result = json.loads(await tool(dataset_id='ds_test'))
         assert result["error"] == "monetary value failed validation: total_income"
         assert "total_documents" not in result
 
@@ -1098,7 +1127,7 @@ class TestGetFinancialSummaryEsErrors:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fail)
         tool = mcp._tool_manager._tools["get_financial_summary"].fn
-        result = json.loads(await tool())
+        result = json.loads(await tool(dataset_id='ds_test'))
         assert result == es_error_payload(reason)
         assert "total_income" not in result
         assert "total_documents" not in result
@@ -1113,7 +1142,7 @@ class TestGetFinancialSummaryEsErrors:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fail)
         tool = mcp._tool_manager._tools["get_financial_summary"].fn
-        result = json.loads(await tool())
+        result = json.loads(await tool(dataset_id='ds_test'))
         assert "total_income" not in result
         assert "total_documents" not in result
         assert "error" in result
@@ -1163,7 +1192,7 @@ class TestEsQueryErrorCallerContract:
             )
         monkeypatch.setattr(mod, "query_elasticsearch", fail)
         tool = mcp._tool_manager._tools["get_financial_summary"].fn
-        result = json.loads(await tool())
+        result = json.loads(await tool(dataset_id='ds_test'))
         assert result["reason"] == "es_auth"
         assert result["error"] == "Elasticsearch authentication or authorization failed"
         assert "total_income" not in result
@@ -1197,7 +1226,7 @@ class TestTrackTotalHits:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["get_financial_summary"].fn
-        result = json.loads(await tool())
+        result = json.loads(await tool(dataset_id='ds_test'))
         assert captured["query"].get("track_total_hits") is True
         assert result["total_documents"] == 25_000
 

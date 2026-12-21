@@ -20,7 +20,7 @@ def _manager() -> DatasetManager:
 
 
 def check_tool_capability(
-    dataset_id: Optional[str],
+    dataset_id: str,
     tool_name: str,
 ) -> Optional[Dict[str, Any]]:
     """Return a structured guard dict, or ``None`` when the tool may run.

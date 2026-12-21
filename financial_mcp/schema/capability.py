@@ -157,6 +157,13 @@ def derive_capabilities(
       - "amounts_parseable"    — amount mapped and type-hint numeric
       - "signed_amount"        — signed_amount mapped and non-blank
       - "transaction_type"     — transaction_type mapped and non-blank
+
+    When *allow_subunit* is False (default), "amounts_parseable" requires
+    the amount column's type hint to be "numeric" or "unknown".  When the
+    type hint is "decimal", the capability is NOT granted unless
+    ``allow_subunit=True`` is explicitly passed — the dataset must declare
+    subunit support to opt in.  This prevents a dataset with whole-unit
+    amounts from being implicitly marked as supporting subunit analytics.
     """
     caps: Set[str] = set()
 
@@ -174,10 +181,12 @@ def derive_capabilities(
     if date_src:
         caps.add("dates_parseable")
 
-    # Amount fields
+    # Amount fields — gate on type hint
     amount_src = mapping.canonical_to_source.get("amount")
     if amount_src:
-        caps.add("amounts_parseable")
+        has_decimal_hint = _hint_is(profile, amount_src, "decimal")
+        if allow_subunit or not has_decimal_hint:
+            caps.add("amounts_parseable")
 
     signed_src = mapping.canonical_to_source.get("signed_amount")
     if signed_src:
