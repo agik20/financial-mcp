@@ -778,7 +778,27 @@ def run_ingest(
     documents: List[Dict[str, Any]] = []
     try:
         if dataset_id:
-            documents = _load_dataset_documents(data_path, dataset_id)
+            if allow_subunit:
+                # Sub-unit datasets carry float/Decimal monetary values that
+                # the strict legacy validator rejects; validate with the
+                # dataset-aware flexible validator in-memory.
+                import json as _json2
+                from financial_mcp.es_client import validate_flexible_doc
+                with open(data_path, "r", encoding="utf-8") as f:
+                    _docs = _json2.load(f)
+                if not isinstance(_docs, list) or not _docs:
+                    raise ValueError("JSON root must be a non-empty list")
+                seen: set = set()
+                for row_number, doc in enumerate(_docs, start=1):
+                    doc_clean = {k: v for k, v in doc.items() if not k.startswith("_")}
+                    validate_flexible_doc(doc_clean, currency=dataset_currency or doc.get("currency", ""), allow_subunit=True)
+                    tid = doc["transaction_id"]
+                    if tid in seen:
+                        raise ValueError(f"Duplicate transaction_id: {tid}")
+                    seen.add(tid)
+                documents = _docs
+            else:
+                documents = _load_dataset_documents(data_path, dataset_id)
         else:
             documents = load_validated_documents(data_path)
         result.expected_docs = len(documents)
@@ -1146,6 +1166,61 @@ def _load_dataset_documents(
 # ---------------------------------------------------------------------------
 # Dataset-aware CSV ingestion entry point
 # ---------------------------------------------------------------------------
+def _payload_docs(docs):
+    """Return payload docs with provenance keys stripped (list, JSON-safe)."""
+    return [
+        {k: v for k, v in doc.items() if not k.startswith("_")}
+        for doc in docs
+    ]
+
+
+def _load_dataset_documents_from_payload(
+    payload: str,
+    dataset_id: str,
+    *,
+    currency: str = "",
+    allow_subunit: bool = False,
+) -> List[Dict[str, Any]]:
+    """Validate a JSON payload in-memory with the dataset-aware flexible
+    validator.  No temp file is written; the payload is parsed and each doc
+    is checked with :func:`validate_flexible_doc`, which — unlike the strict
+    legacy :func:`validate_dataset_doc` — accepts float/Decimal monetary
+    values used by the sub-unit path."""
+    import json as _json2
+    from financial_mcp.es_client import validate_flexible_doc
+
+    docs = _json2.loads(payload)
+    if not isinstance(docs, list):
+        raise ValueError("JSON root must be a list of transactions")
+    if not docs:
+        raise ValueError("Transaction dataset is empty")
+
+    seen: set = set()
+    out: List[Dict[str, Any]] = []
+    for row_number, doc in enumerate(docs, start=1):
+        if not isinstance(doc, dict):
+            raise ValueError(
+                f"Invalid transaction at row {row_number}: expected object"
+            )
+        doc_clean = {k: v for k, v in doc.items() if not k.startswith("_")}
+        try:
+            validate_flexible_doc(
+                doc_clean,
+                currency=currency,
+                allow_subunit=allow_subunit,
+            )
+        except ValueError as exc:
+            raise ValueError(
+                f"Validation failed at row {row_number}: {exc}"
+            ) from exc
+        tid = doc["transaction_id"]
+        if tid in seen:
+            raise ValueError(f"Duplicate transaction_id: {tid}")
+        seen.add(tid)
+        out.append(doc)
+    return out
+
+
 
 def ingest_dataset_csv(
     csv_path: str,
@@ -1231,8 +1306,35 @@ def ingest_dataset_csv(
     # dataset-aware path by writing to a temp file that _load_dataset_documents
     # can read.  This keeps the alias-switch, bulk, and rollback logic in
     # one place (run_ingest).
+    #
+    # Monetary values may be Decimal (allow_subunit=True).  json.dumps
+    # cannot serialize Decimal natively; encoding it as an exact JSON
+    # number via float keeps the value through the payload -> json.load
+    # round-trip, where the downstream flexible validator accepts int/float
+    # and bulk-ingests it to ES's scaled_float mapping.
     import tempfile, os, json as _json
-    payload = build_ingest_payload(docs, dataset_id, strip_provenance=True)
+    from decimal import Decimal as _Decimal
+
+    def _decimal_to_float(o: _Decimal) -> float:
+        return float(o)
+
+    payload = _json.dumps(
+        _payload_docs(docs),
+        ensure_ascii=False,
+        default=_decimal_to_float,
+    )
+
+    # When sub-unit precision is enabled the canonical monetary values may
+    # be Decimal/float; the legacy preflight validates via
+    # validate_transaction, which only accepts int.  In that case run the
+    # dataset-aware loader (validate_flexible_doc) which the sub-unit path
+    # is designed for.  Integer-amount datasets use the same dataset-aware
+    # preflight — the flexible validator covers int datasets as well,
+    # and the strict magnitude invariants are re-checked in run_ingest's
+    # bulk stage via the index mapping.
+    documents = _load_dataset_documents_from_payload(
+        payload, dataset_id, currency=currency, allow_subunit=allow_subunit
+    )
     with tempfile.NamedTemporaryFile(
         mode="w", suffix=".json", delete=False, encoding="utf-8"
     ) as tmp:

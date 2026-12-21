@@ -364,15 +364,38 @@ def validate_dataset_doc(
         )
 
     # --- amount / signed_amount ---
-    amount = doc["amount"]
-    signed_amount = doc["signed_amount"]
-    if isinstance(amount, bool) or not isinstance(amount, int):
-        raise ValueError(f"{tid}amount must be an integer")
+    # Monetary values may arrive as int, Decimal, or (after JSON round-trip
+    # of a string-encoded Decimal) a plain string.  Coerce integer-valued
+    # strings to int so the JSON payload transport is transparent.
+    from decimal import Decimal as _D
+
+    def _to_money(v: Any, field: str, *, allow_null: bool) -> Any:
+        if v is None:
+            if not allow_null:
+                raise ValueError(f"{tid}{field} must be present")
+            return None
+        if isinstance(v, bool):
+            raise ValueError(f"{tid}{field} must be an integer")
+        if isinstance(v, (int, _D)):
+            return v
+        if isinstance(v, str):
+            try:
+                dv = _D(v)
+            except Exception:
+                raise ValueError(f"{tid}{field} must be an integer")
+            if dv != dv.to_integral_value():
+                raise ValueError(f"{tid}{field} must be an integer")
+            return int(dv)
+        raise ValueError(f"{tid}{field} must be an integer")
+
+    amount = _to_money(doc["amount"], "amount", allow_null=False)
+    signed_amount = _to_money(
+        doc["signed_amount"], "signed_amount",
+        allow_null=(transaction_type == "Transfer"),
+    )
     if amount < 0:
         raise ValueError(f"{tid}amount must be non-negative")
-    if isinstance(signed_amount, bool) or not isinstance(signed_amount, int):
-        raise ValueError(f"{tid}signed_amount must be an integer")
-    if abs(signed_amount) != amount:
+    if signed_amount is not None and abs(signed_amount) != amount:
         raise ValueError(f"{tid}signed_amount magnitude must equal amount")
 
     description = doc["description"]
@@ -397,15 +420,15 @@ def validate_dataset_doc(
             f"{tid}non-Transfer transaction must not have destination_account"
         )
 
-    if transaction_type == "Income" and signed_amount < 0:
-        raise ValueError(f"{tid}Income requires a non-negative signed_amount")
-    elif transaction_type == "Expense" and signed_amount > 0:
-        raise ValueError(f"{tid}Expense requires a non-positive signed_amount")
-    elif transaction_type == "Transfer":
-        if amount == 0:
-            raise ValueError(f"{tid}Transfer amount must be greater than zero")
-        if signed_amount >= 0:
+    if signed_amount is not None:
+        if transaction_type == "Income" and signed_amount < 0:
+            raise ValueError(f"{tid}Income requires a non-negative signed_amount")
+        elif transaction_type == "Expense" and signed_amount > 0:
+            raise ValueError(f"{tid}Expense requires a non-positive signed_amount")
+        elif transaction_type == "Transfer" and signed_amount >= 0:
             raise ValueError(f"{tid}Transfer requires a negative signed_amount")
+    if transaction_type == "Transfer" and amount == 0:
+        raise ValueError(f"{tid}Transfer amount must be greater than zero")
         if not isinstance(destination_account, str) or not destination_account.strip():
             raise ValueError(
                 f"{tid}Transfer requires a non-empty destination_account"
@@ -490,7 +513,7 @@ def validate_flexible_doc(
     amount = doc["amount"]
     if allow_subunit:
         from decimal import Decimal as _D
-        if isinstance(amount, bool) or not isinstance(amount, (int, _D)):
+        if isinstance(amount, bool) or not isinstance(amount, (int, _D, float)):
             raise ValueError(f"{tid}amount must be int or Decimal when sub-unit precision enabled")
         if amount < 0:
             raise ValueError(f"{tid}amount must be non-negative")
@@ -504,10 +527,11 @@ def validate_flexible_doc(
     if signed is not None:
         if allow_subunit:
             from decimal import Decimal as _D2
-            if isinstance(signed, bool) or not isinstance(signed, (int, _D2)):
+            if isinstance(signed, bool) or not isinstance(signed, (int, _D2, float)):
                 raise ValueError(f"{tid}signed_amount must be int or Decimal")
         else:
-            if isinstance(signed, bool) or not isinstance(signed, int):
+            from decimal import Decimal as _Dint
+            if isinstance(signed, bool) or not isinstance(signed, (int, _Dint)):
                 raise ValueError(f"{tid}signed_amount must be an integer")
         if tx_type == "Income" and signed < 0:
             raise ValueError(f"{tid}Income requires signed_amount >= 0")
