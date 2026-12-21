@@ -286,15 +286,15 @@ def validate_dataset_doc(
     ):
         raise ValueError(f"{tid}type must be Expense, Income, or Transfer")
 
-    # --- accounts ---
+    # --- accounts (same relaxed rule as validate_transaction) ---
     source_account = doc["source_account"]
     destination_account = doc["destination_account"]
-    if transaction_type != "Income":
-        if not isinstance(source_account, str) or not source_account.strip():
-            raise ValueError(
-                f"{tid}source_account is required for {transaction_type} "
-                "transactions"
-            )
+    if source_account is not None and not isinstance(source_account, str):
+        raise ValueError(f"{tid}source_account must be a string or null")
+    if source_account is None and transaction_type not in ("Income", "Transfer"):
+        raise ValueError(
+            f"{tid}source_account is required for {transaction_type}"
+        )
 
     # --- amount / signed_amount ---
     amount = doc["amount"]
@@ -427,10 +427,17 @@ def validate_transaction(doc: Dict[str, Any]) -> None:
     source_account = doc["source_account"]
     destination_account = doc["destination_account"]
 
-    if not isinstance(source_account, str) or not source_account.strip():
+    # source_account may be null for Income (a deposit with no identifiable
+    # source account) and for datasets that have no account column; every
+    # other type requires a non-empty source account.
+    if source_account is not None and not isinstance(source_account, str):
+        raise ValueError(f"{tid}source_account must be a string or null")
+    if source_account is None and transaction_type not in ("Income", "Transfer"):
         raise ValueError(
-            f"{tid}source_account must be a non-empty string"
+            f"{tid}source_account is required for {transaction_type}"
         )
+    if transaction_type == "Transfer" and not isinstance(source_account, str):
+        raise ValueError(f"{tid}Transfer requires a source_account")
 
     # --- amount / signed_amount ---
     amount = doc["amount"]
@@ -455,10 +462,12 @@ def validate_transaction(doc: Dict[str, Any]) -> None:
     if description is not None and not isinstance(description, str):
         raise ValueError(f"{tid}description must be a string or null")
 
-    # --- currency ---
+    # --- currency: dataset-level configuration, never inferred ---
     currency = doc["currency"]
-    if not isinstance(currency, str) or currency not in ALLOWED_CURRENCIES:
-        raise ValueError(f"{tid}currency must be IDR")
+    if not isinstance(currency, str) or not currency:
+        raise ValueError(f"{tid}currency is missing")
+    if currency not in ALLOWED_CURRENCIES:
+        raise ValueError(f"{tid}unsupported currency '{currency}'")
 
     # --- type-specific rules ---
     if transaction_type != "Transfer" and destination_account is not None:

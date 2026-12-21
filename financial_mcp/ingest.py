@@ -57,7 +57,10 @@ from financial_mcp.es_client import (
     INDEX_MAPPING,
     build_actions,
     create_es_client,
+    dataset_alias,
+    dataset_index_prefix,
     load_validated_documents,
+    validate_dataset_doc,
 )
 
 logger = logging.getLogger(__name__)
@@ -275,7 +278,9 @@ def preflight(data_path: str = DATA_FILE_PATH) -> int:
 # ---------------------------------------------------------------------------
 # Step 2 -- Connect + state probe
 # ---------------------------------------------------------------------------
-def _resolve_alias_target(client: Elasticsearch) -> Optional[str]:
+def _resolve_alias_target(
+    client: Elasticsearch, alias: str = ES_INDEX
+) -> Optional[str]:
     """Return the physical index currently targeted by *alias*, or ``None``.
 
     The alias may target at most one index in this architecture.  If it
@@ -283,7 +288,7 @@ def _resolve_alias_target(client: Elasticsearch) -> Optional[str]:
     so the operator can fix it manually -- we never silently merge.
     """
     try:
-        mapping = client.indices.get_alias(name=ES_INDEX)
+        mapping = client.indices.get_alias(name=alias)
     except es_exceptions.NotFoundError:
         return None
 
@@ -292,13 +297,13 @@ def _resolve_alias_target(client: Elasticsearch) -> Optional[str]:
     # mapping: {physical_index_name: {"<alias>": {...}}}
     if len(mapping) > 1:
         raise RuntimeError(
-            f"Alias {ES_INDEX!r} targets multiple indexes: {list(mapping)}; "
+            f"Alias {alias!r} targets multiple indexes: {list(mapping)}; "
             "manual resolution required before ingestion"
         )
     only_key = next(iter(mapping))
     # ES 8.x returns {'index': {'aliases': {'alias_name': {}}}}
     aliases = mapping[only_key].get("aliases", mapping[only_key])
-    if ES_INDEX in aliases:
+    if alias in aliases:
         return only_key
     return None
 
