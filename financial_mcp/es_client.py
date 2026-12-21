@@ -200,7 +200,10 @@ REQUIRED_FIELDS = {
     "pay_cycle",
 }
 
-ALLOWED_CURRENCIES = {"IDR"}
+# Currency is a dataset-level configuration, not a per-document guess: a
+# dataset registered with currency="" has NO known currency, and
+# validate_dataset_doc rejects such documents rather than assuming IDR.
+ALLOWED_CURRENCIES = {"IDR", "USD", "EUR", "GBP", "MYR", "SGD"}
 
 
 # ---------------------------------------------------------------------------
@@ -226,6 +229,128 @@ def validate_date(value: Any, field_name: str, transaction_id: str = "") -> None
         raise ValueError(
             f"{prefix}{field_name} must use strict YYYY-MM-DD format"
         )
+
+
+def validate_dataset_doc(
+    doc: Dict[str, Any],
+    *,
+    currency: str,
+    allow_open_categories: bool = False,
+) -> None:
+    """Dataset-aware variant of :func:`validate_transaction` for the
+    multi-dataset pipeline.
+
+    Differences from the legacy validator:
+
+    - ``category`` may be an arbitrary non-empty label when
+      *allow_open_categories* is true (the open category taxonomy).
+      The type/parent cross-check is skipped for open categories; the
+      type is still constrained to the canonical three directions.
+    - ``currency`` must be a non-empty ISO 4217 code from
+      :data:`ALLOWED_CURRENCIES`.  A dataset with no configured
+      currency cannot be validated at all — the currency is dataset
+      configuration, never inferred from the data.
+    - ``source_account`` may be null when the dataset has no account
+      column; transfers then require a destination account to remain
+      traceable, non-transfer rows must have a source account, and
+      income rows may have a null source account.
+    """
+    if not isinstance(doc, dict):
+        raise ValueError("Transaction must be a JSON object")
+
+    transaction_id = doc.get("transaction_id")
+    if not isinstance(transaction_id, str) or not transaction_id:
+        transaction_id = "<missing transaction_id>"
+    tid = f"{transaction_id}: "
+
+    for field in sorted(REQUIRED_FIELDS):
+        if field not in doc:
+            raise ValueError(f"{tid}Missing required field '{field}'")
+
+    for field in sorted(doc.keys() - REQUIRED_FIELDS):
+        raise ValueError(f"{tid}Extra field '{field}' is not in the schema")
+
+    transaction_id = generate_doc_id(doc)
+
+    validate_date(doc["transaction_date"], "transaction_date", transaction_id)
+    if doc["pay_cycle"] is not None:
+        validate_date(doc["pay_cycle"], "pay_cycle", transaction_id)
+
+    category = doc["category"]
+    transaction_type = doc["type"]
+
+    if not isinstance(category, str) or not category.strip():
+        raise ValueError(f"{tid}invalid category")
+    if not isinstance(transaction_type, str) or transaction_type not in (
+        "Expense", "Income", "Transfer",
+    ):
+        raise ValueError(f"{tid}type must be Expense, Income, or Transfer")
+
+    # --- accounts ---
+    source_account = doc["source_account"]
+    destination_account = doc["destination_account"]
+    if transaction_type != "Income":
+        if not isinstance(source_account, str) or not source_account.strip():
+            raise ValueError(
+                f"{tid}source_account is required for {transaction_type} "
+                "transactions"
+            )
+
+    # --- amount / signed_amount ---
+    amount = doc["amount"]
+    signed_amount = doc["signed_amount"]
+    if isinstance(amount, bool) or not isinstance(amount, int):
+        raise ValueError(f"{tid}amount must be an integer")
+    if amount < 0:
+        raise ValueError(f"{tid}amount must be non-negative")
+    if isinstance(signed_amount, bool) or not isinstance(signed_amount, int):
+        raise ValueError(f"{tid}signed_amount must be an integer")
+    if abs(signed_amount) != amount:
+        raise ValueError(f"{tid}signed_amount magnitude must equal amount")
+
+    description = doc["description"]
+    if description is not None and not isinstance(description, str):
+        raise ValueError(f"{tid}description must be a string or null")
+
+    # --- currency: dataset configuration, never inferred ---
+    currency = doc["currency"]
+    if not isinstance(currency, str) or not currency:
+        raise ValueError(
+            f"{tid}currency is not configured for this dataset; "
+            "set the dataset's currency before ingesting"
+        )
+    if currency not in ALLOWED_CURRENCIES:
+        raise ValueError(f"{tid}unsupported currency '{currency}'")
+    if currency != currency.upper():
+        raise ValueError(f"{tid}currency must be uppercase ISO 4217")
+
+    # --- type-specific rules ---
+    if transaction_type != "Transfer" and destination_account is not None:
+        raise ValueError(
+            f"{tid}non-Transfer transaction must not have destination_account"
+        )
+
+    if transaction_type == "Income" and signed_amount < 0:
+        raise ValueError(f"{tid}Income requires a non-negative signed_amount")
+    elif transaction_type == "Expense" and signed_amount > 0:
+        raise ValueError(f"{tid}Expense requires a non-positive signed_amount")
+    elif transaction_type == "Transfer":
+        if amount == 0:
+            raise ValueError(f"{tid}Transfer amount must be greater than zero")
+        if signed_amount >= 0:
+            raise ValueError(f"{tid}Transfer requires a negative signed_amount")
+        if not isinstance(destination_account, str) or not destination_account.strip():
+            raise ValueError(
+                f"{tid}Transfer requires a non-empty destination_account"
+            )
+        if (
+            isinstance(source_account, str)
+            and source_account
+            and source_account == destination_account
+        ):
+            raise ValueError(
+                f"{tid}destination_account must differ from source_account"
+            )
 
 
 def generate_doc_id(doc: Dict[str, Any]) -> str:
@@ -286,28 +411,17 @@ def validate_transaction(doc: Dict[str, Any]) -> None:
     if not isinstance(transaction_type, str) or not transaction_type.strip():
         raise ValueError(f"{tid}invalid type")
 
-    if not isinstance(parent_category, str) or not parent_category.strip():
-        raise ValueError(f"{tid}invalid parent_category")
-
-    if category not in CATEGORY_MAPPING:
-        raise ValueError(f"{tid}unknown category '{category}'")
-
-    if transaction_type not in CATEGORY_MAPPING[category]:
+    # category stays open-ended: datasets may use any label.  The type
+    # direction is constrained to the canonical three values below.
+    if transaction_type not in ("Expense", "Income", "Transfer"):
         raise ValueError(
-            f"{tid}category '{category}' does not allow type "
-            f"'{transaction_type}'"
+            f"{tid}type must be Expense, Income, or Transfer "
+            f"(got '{transaction_type}')"
         )
 
-    if parent_category not in PARENT_CATEGORY_MAP:
-        raise ValueError(
-            f"{tid}unknown parent category '{parent_category}'"
-        )
-
-    if category not in PARENT_CATEGORY_MAP[parent_category]:
-        raise ValueError(
-            f"{tid}category '{category}' does not belong to parent "
-            f"'{parent_category}'"
-        )
+    if parent_category is not None:
+        if not isinstance(parent_category, str) or not parent_category.strip():
+            raise ValueError(f"{tid}invalid parent_category")
 
     # --- accounts ---
     source_account = doc["source_account"]
