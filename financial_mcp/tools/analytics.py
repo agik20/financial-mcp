@@ -13,9 +13,15 @@ All monetary calculations use the canonical transaction schema:
 * No account balances are returned.  The canonical data model does not
   carry balance snapshots, and inventing one would be a data-integrity
   failure -- the source CSV has no balance column.
+* **Category percentages** use float64 arithmetic rounded to one decimal
+  place.  Monetary values remain integers throughout.  Percentage-of-
+  total is computed with decimal.Decimal (ROUND_HALF_EVEN) to avoid
+  float64 boundary-error (e.g. 23/80 → 28.75 % → exact 28.8 pp,
+  not float64's 28.7 pp).
 """
 
 import json
+from decimal import Decimal, ROUND_HALF_EVEN
 from typing import Any, Dict
 
 from mcp.server.fastmcp import FastMCP
@@ -145,7 +151,10 @@ def register_analytics_tools(mcp: FastMCP) -> None:
                         "category": b["key"],
                         "total": total,
                         "percentage": (
-                            round((total / grand_total * 100), 1)
+                            float(
+                                (Decimal(total) * 100 / Decimal(grand_total))
+                                .quantize(Decimal("0.1"), rounding=ROUND_HALF_EVEN)
+                            )
                             if grand_total
                             else 0
                         ),

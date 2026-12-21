@@ -33,8 +33,8 @@ The project currently uses a single sample financial transaction dataset and a l
 - Generate financial summaries
 - Expose financial operations through MCP tools
 - Provide MCP prompts for common financial analysis workflows
-- Run entirely against a local Elasticsearch instance
-- 551 automated tests covering ingestion, query, and validation logic
+- Default deployment runs against a local Elasticsearch instance (`ES_HOST` is configurable for remote setups)
+- 579 automated tests covering ingestion, query, and validation logic
 
 ## Architecture
 
@@ -153,7 +153,7 @@ Natural-language response
 | MCP Transport | stdio |
 | LLM | None on server; handled by MCP client |
 | Containerization | Docker Compose for Elasticsearch (`docker-compose.yml`) |
-| Testing | pytest + 551 tests (mocked ES client, no live cluster required) |
+| Testing | pytest + 579 tests (mocked ES client, no live cluster required) |
 | CI/CD | GitHub Actions (`.github/workflows/ci.yml`) — gitleaks secret scan + pytest + mypy on every push/PR |
 
 ## Project Structure
@@ -173,7 +173,7 @@ financial-mcp/
 │       ├── transactions.py
 │       └── analytics.py
 │
-├── tests/                 # 551 pytest tests (mocked, no live ES needed)
+├── tests/                 # 579 pytest tests (mocked, no live ES needed)
 ├── docs/
 └── USER_MANUAL.md
 ├── data/
@@ -288,7 +288,7 @@ GitHub Actions (`.github/workflows/ci.yml`) runs on every push to `main` and
 on every pull request, on Python 3.14:
 
 1. `uv sync --locked --group dev`
-2. `uv run python -m pytest tests/ -q` — full suite (551 tests, mocked ES client; no
+2. `uv run python -m pytest tests/ -q` — full suite (579 tests, mocked ES client; no
    live cluster required)
 3. `uv run python -m mypy financial_mcp/`
 
@@ -487,8 +487,9 @@ dataset is ingested:
 4. **Query** — ask Claude, e.g. `"Berapa total pengeluaran saya?"` and
    `"Tampilkan transaksi terakhir saya"`. The client calls
    `get_financial_summary` / `query_transactions` against the alias and
-   returns the synthetic results (5 documents: 1 salary, 2 expenses,
-   1 transfer, 1 utilities, 1 transport — transfer excluded from totals).
+   returns the synthetic results (5 documents: 1 income, 3 expenses —
+   Food & Drink, Utilities, and Transport — and 1 transfer;
+   transfer excluded from totals).
 5. **Rollback drill (optional)** — with both old and new indexes present,
    call `rollback_alias` to move the alias back; both indexes remain.
 
@@ -622,7 +623,8 @@ There are currently:
 
 This project is intended as a **personal/internal tool**.
 
-The intended deployment keeps financial data on the local machine:
+The default deployment uses a locally hosted Elasticsearch instance. The
+MCP server does not require an external LLM API.
 
 ```text
 Financial Data
@@ -637,9 +639,14 @@ Local MCP Server
 MCP Client
 ```
 
-The current architecture does not send financial transaction data to Elastic Cloud or another remote Elasticsearch service.
+Elasticsearch connectivity is configurable through `ES_HOST`. The default
+Docker Compose setup runs Elasticsearch locally. When `ES_HOST` is set to
+a remote instance, transaction data is transmitted to that configured
+server. Users are responsible for securing the remote infrastructure and
+ensuring compliance with their data-handling requirements.
 
-However, when using an external MCP client or LLM provider, users should understand how that client handles tool inputs and outputs.
+When using an external MCP client or LLM provider, users should understand
+how that client handles tool inputs and outputs.
 
 ### Important
 
@@ -658,8 +665,9 @@ The `data/` directory is intended to remain excluded from version control
 and has never been committed to this repository's history.
 
 `synthetic/transactions.json` is a small, clearly-labeled fake dataset
-(5 records) provided so the converter/ingestion pipeline can be
-exercised without real transaction data.
+(5 records: 1 income, 3 expenses, 1 transfer) provided so the
+converter/ingestion pipeline can be exercised without real transaction data.
+Expense categories: Food & Drink, Utilities, and Transport.
 
 ## Development Status
 
@@ -667,7 +675,7 @@ This project is currently in **development**.
 
 Current state:
 
-- 551 automated tests (pytest, mocked ES — no live cluster required)
+- 579 automated tests (pytest, mocked ES — no live cluster required)
 - mypy-clean type checking (`uv run mypy financial_mcp/` → 0 errors)
 - Staging-index ingestion with atomic alias switch
 - Canonical 12-field schema with strict validation
@@ -695,7 +703,7 @@ The current implementation supports:
 - Daily / weekly / monthly time-series aggregation
 - Category-level spending analysis
 - Financial summary generation
-- 551 automated tests (pytest)
+- 579 automated tests (pytest)
 
 ## Demo
 

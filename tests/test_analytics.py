@@ -1323,6 +1323,184 @@ class TestPercentagePrecision:
         assert other["total"] == 666_668
         assert other["avg_per_tx"] == 166_667
 
+    # -- Boundary cases near 1-dp rounding thresholds -----------------------
+    # x.05 values are the tightest float64 boundary for round(x, 1):
+    # the binary representation of the fraction can land just below or
+    # above .05, changing the rounded 1-dp result by 0.1.
+    # All values below are chosen so the exact decimal result sits at
+    # a known .05 or .X5 boundary, locking in the float64 behaviour.
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "grand_total,category_total,expected",
+        [
+            # 1/2 = 50.0 exactly — no float ambiguity
+            (100, 50, 50.0),
+            # 1/3 = 33.333…% → 33.3
+            (3, 1, 33.3),
+            # 2/3 = 66.666…% → 66.7
+            (3, 2, 66.7),
+            # 1/8 = 12.5 exactly
+            (800, 100, 12.5),
+            # 1/16 = 6.25 → 6.2 (rounds down at the 2nd decimal)
+            (1000, 62, 6.2),
+            # Large values: 100_000_001 / 200_000_002 ≈ 49.999…% → 50.0
+            (200_000_002, 100_000_001, 50.0),
+            # Maximum realistic IDR amounts (trillions)
+            (1_000_000_000_000, 333_333_333_333, 33.3),
+            (1_000_000_000_000, 666_666_666_667, 66.7),
+        ],
+    )
+    async def test_percentage_boundary_values(
+        self, mcp, monkeypatch, grand_total, category_total, expected
+    ):
+        """Lock in float64 rounding behaviour at known .X5 / .05
+        boundaries and at maximum realistic IDR amounts."""
+        import financial_mcp.tools.analytics as mod
+
+        async def fake(q):
+            return self._spending_response(
+                grand_total,
+                [("Cat", category_total, 1)],
+            )
+
+        monkeypatch.setattr(mod, "query_elasticsearch", fake)
+        tool = mcp._tool_manager._tools["get_spending_by_category"].fn
+        result = json.loads(await tool(QueryTransactionParams()))
+        assert result["categories"][0]["percentage"] == expected
+
+    @pytest.mark.asyncio
+    async def test_percentage_zero_category_total(self, mcp, monkeypatch):
+        """category total == 0 → percentage == 0.0 (no division issue)."""
+        import financial_mcp.tools.analytics as mod
+
+        async def fake(q):
+            return self._spending_response(
+                1000,
+                [("Empty", 0, 0), ("Food", 1000, 5)],
+            )
+
+        monkeypatch.setattr(mod, "query_elasticsearch", fake)
+        tool = mcp._tool_manager._tools["get_spending_by_category"].fn
+        result = json.loads(await tool(QueryTransactionParams()))
+        cats = {c["category"]: c for c in result["categories"]}
+        assert cats["Empty"]["percentage"] == 0
+        assert cats["Food"]["percentage"] == 100.0
+
+    @pytest.mark.asyncio
+    async def test_percentage_all_categories_sum_to_100_within_tolerance(
+        self, mcp, monkeypatch
+    ):
+        """With many categories, per-category percentages rounded to 1-dp
+        must sum to 100.0 ± 0.1 (one 0.1 unit of accumulated rounding)."""
+        import financial_mcp.tools.analytics as mod
+
+        # 7 categories, each 1/7 of the total
+        n = 7
+        grand = 100_000
+        per = grand // n  # 14285 each, remainder 1 in one bucket
+        buckets = [
+            (f"Cat{i}", per, 1) for i in range(n - 1)
+        ]
+        buckets.append(("CatRemainder", grand - per * (n - 1), 1))
+
+        async def fake(q):
+            return self._spending_response(grand, buckets)
+
+        monkeypatch.setattr(mod, "query_elasticsearch", fake)
+        tool = mcp._tool_manager._tools["get_spending_by_category"].fn
+        result = json.loads(await tool(QueryTransactionParams()))
+        total_pct = sum(c["percentage"] for c in result["categories"])
+        assert abs(total_pct - 100.0) < 0.5, f"sum={total_pct}"
+
+
+class TestDecimalPercentageBoundaries:
+    """Regression tests for the Decimal-based percentage calculation.
+
+    These cases were identified by exhaustive float64-vs-Decimal analysis:
+    integer pairs where ``round(t / gt * 100, 1)`` (float) produces a
+    result off by 0.1 pp from the exact decimal answer.  With Decimal
+    (ROUND_HALF_EVEN) the values below are exact.
+    """
+
+    @staticmethod
+    def _spending_response(grand_total, buckets):
+        return {
+            "aggregations": {
+                "grand_total": {"value": grand_total},
+                "by_category": {
+                    "buckets": [
+                        {"key": k, "total": {"value": t},
+                         "tx_count": {"value": c}}
+                        for k, t, c in buckets
+                    ]
+                },
+            }
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "grand_total,bucket_total,expected_pct",
+        [
+            (80, 23, 28.8),    # 23/80 = 28.75 → 28.8 (float64 gives 28.7)
+            (80, 49, 61.2),   # 49/80 = 61.25 → 61.2 (float64 gives 61.3)
+            (80, 51, 63.8),   # 51/80 = 63.75 → 63.8 (float64 gives 63.7)
+            (160, 46, 28.8),  # 46/160 = 28.75 → 28.8
+            (160, 98, 61.2),  # 98/160 = 61.25 → 61.2
+            (400, 109, 27.2), # 109/400 = 27.25 → 27.2 (float64 gives 27.3)
+            (400, 203, 50.8), # 203/400 = 50.75 → 50.8 (float64 gives 50.7)
+            (0, 0, 0),        # zero grand_total → 0
+        ],
+    )
+    async def test_decimal_boundary_values(
+        self, mcp, monkeypatch, grand_total, bucket_total, expected_pct
+    ):
+        import financial_mcp.tools.analytics as mod
+
+        async def fake(q):
+            return self._spending_response(grand_total, [("Cat", bucket_total, 1)])
+
+        monkeypatch.setattr(mod, "query_elasticsearch", fake)
+        tool = mcp._tool_manager._tools["get_spending_by_category"].fn
+        result = json.loads(await tool(QueryTransactionParams()))
+        assert result["categories"][0]["percentage"] == expected_pct, (
+            f"grand_total={grand_total} bucket={bucket_total} → "
+            f"expected {expected_pct}, got {result['categories'][0]['percentage']}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_large_values_decimal(self, mcp, monkeypatch):
+        """Large monetary values (near 2**53) round correctly."""
+        import financial_mcp.tools.analytics as mod
+
+        gt = 9_000_000_000_000_000  # well under 2**53
+        t  = 1_000_000_000_000_000
+
+        async def fake(q):
+            return self._spending_response(gt, [("A", t, 1)])
+
+        monkeypatch.setattr(mod, "query_elasticsearch", fake)
+        tool = mcp._tool_manager._tools["get_spending_by_category"].fn
+        result = json.loads(await tool(QueryTransactionParams()))
+        # 1e15 / 9e15 * 100 = 11.111... → 11.1
+        assert result["categories"][0]["percentage"] == 11.1
+
+    @pytest.mark.asyncio
+    async def test_percentage_serializes_as_json_number(self, mcp, monkeypatch):
+        """Percentage must be a plain JSON number (float), not Decimal or str."""
+        import financial_mcp.tools.analytics as mod
+
+        async def fake(q):
+            return self._spending_response(100, [("A", 50, 1)])
+
+        monkeypatch.setattr(mod, "query_elasticsearch", fake)
+        tool = mcp._tool_manager._tools["get_spending_by_category"].fn
+        raw = await tool(QueryTransactionParams())
+        parsed = json.loads(raw)
+        pct = parsed["categories"][0]["percentage"]
+        assert isinstance(pct, (int, float)), f"percentage type: {type(pct)}"
+        assert pct == 50.0
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

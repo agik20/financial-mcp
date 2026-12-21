@@ -2,18 +2,24 @@
 
 The .env file is loaded from ``_PROJECT_ROOT`` (derived from config.py's own
 location), not from the process cwd.  These tests verify the actual
-configuration-loading behaviour without relying on a developer's real .env.
+configuration-loading behaviour without relying on or mutating the
+developer's real .env file.
+
+All subprocess-based tests use a minimal config stub in a temporary
+directory tree, replicating the same ``load_dotenv`` derivation pattern
+as the real ``financial_mcp/config.py``.
 """
 
 import os
 import subprocess
 import sys
+import textwrap
 
 import pytest
 
 
 # ---------------------------------------------------------------------------
-# Static / structural checks (no subprocess)
+# Static / structural checks (no subprocess, no .env mutation)
 # ---------------------------------------------------------------------------
 
 class TestEnvFilePathDerivation:
@@ -36,8 +42,6 @@ class TestEnvFilePathDerivation:
         original_cwd = os.getcwd()
         try:
             monkeypatch.chdir(str(tmp_path))
-            # The constant was computed at import time from config.py's path;
-            # it must not be affected by a later cwd change.
             assert not cfg._ENV_FILE.startswith(str(tmp_path))
         finally:
             os.chdir(original_cwd)
@@ -55,100 +59,169 @@ class TestEnvFilePathDerivation:
 
         assert "load_dotenv(dotenv_path=" in src
         assert "override=False" in src
-        # Bare load_dotenv() with no args must NOT be present
         assert "load_dotenv()" not in src
 
 
 # ---------------------------------------------------------------------------
-# Behavioural checks via subprocess (import isolation)
+# Hermetic subprocess checks — no real .env is touched
 # ---------------------------------------------------------------------------
 
-class TestEnvLoadingSubprocess:
-    """Run import + load in a subprocess to test actual .env discovery
-    without polluting the test process environment."""
+# A minimal config stub that replicates the real config.py's
+# load_dotenv derivation so the subprocess tests exercise the same
+# pattern without importing the actual financial_mcp package.
+_CONFIG_STUB = textwrap.dedent("""\
+    import os
+    from dotenv import load_dotenv
 
-    @staticmethod
-    def _run_script(script: str, env: dict, cwd: str = None) -> subprocess.CompletedProcess:
-        return subprocess.run(
-            [sys.executable, "-c", script],
-            env=env,
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+    _PROJECT_ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
+    _ENV_FILE = os.path.join(_PROJECT_ROOT, ".env")
+
+    load_dotenv(dotenv_path=_ENV_FILE, override=False)
+
+    ES_HOST: str = os.getenv("ES_HOST", "http://localhost:9200")
+""")
+
+_INIT_STUB = ""
+
+
+def _write_stub(root: str) -> None:
+    """Create a minimal financial_mcp/ package stub under *root*."""
+    pkg_dir = os.path.join(root, "financial_mcp")
+    os.makedirs(pkg_dir, exist_ok=True)
+    with open(os.path.join(pkg_dir, "__init__.py"), "w", encoding="utf-8") as f:
+        f.write(_INIT_STUB)
+    with open(os.path.join(pkg_dir, "config.py"), "w", encoding="utf-8") as f:
+        f.write(_CONFIG_STUB)
+
+
+def _run_script(script: str, env: dict, cwd: str = None) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+class TestEnvLoadingHermetic:
+    """All .env loading tests run against a temp tree — never the real .env."""
 
     def test_missing_env_file_does_not_crash(self, tmp_path):
-        """Importing config when no .env exists must succeed silently."""
-        script = (
-            "import financial_mcp.config as c; "
-            "print('OK', c.ES_HOST)"
-        )
-        # Use a cwd with no .env file
+        """Importing the stub config when no .env exists must succeed silently."""
+        _write_stub(str(tmp_path))
+        script = "import financial_mcp.config as c; print('OK', c.ES_HOST)"
         env = {k: v for k, v in os.environ.items() if k not in ("ES_HOST", "ES_API_KEY")}
-        result = self._run_script(script, env, cwd=str(tmp_path))
+        env["PYTHONPATH"] = str(tmp_path)
+        result = _run_script(script, env, cwd=str(tmp_path))
         assert result.returncode == 0, result.stderr
         assert "OK" in result.stdout
 
     def test_env_file_values_loaded(self, tmp_path):
-        """Values from a .env file at the project root are picked up
-        when the corresponding shell env var is absent."""
-        # Write a .env next to the financial_mcp/ package
-        import financial_mcp.config as cfg
-        env_path = cfg._ENV_FILE
-        backup_content = None
-        had_file = os.path.exists(env_path)
-        if had_file:
-            with open(env_path, encoding="utf-8") as f:
-                backup_content = f.read()
-        try:
-            with open(env_path, "w", encoding="utf-8") as f:
-                f.write("ES_HOST=http://from-dotenv-test:9200\n")
-            script = "import financial_mcp.config as c; print(c.ES_HOST)"
-            env = {k: v for k, v in os.environ.items() if k not in ("ES_HOST", "ES_API_KEY")}
-            result = self._run_script(script, env)
-            assert result.returncode == 0, result.stderr
-            assert "http://from-dotenv-test:9200" in result.stdout
-        finally:
-            if had_file and backup_content is not None:
-                with open(env_path, "w", encoding="utf-8") as f:
-                    f.write(backup_content)
-            elif not had_file:
-                os.unlink(env_path)
+        """Values from a .env at the temp project root are picked up."""
+        _write_stub(str(tmp_path))
+        env_file = os.path.join(str(tmp_path), ".env")
+        with open(env_file, "w", encoding="utf-8") as f:
+            f.write("ES_HOST=http://from-dotenv-test:9200\n")
+        script = "import financial_mcp.config as c; print(c.ES_HOST)"
+        env = {k: v for k, v in os.environ.items() if k not in ("ES_HOST", "ES_API_KEY")}
+        env["PYTHONPATH"] = str(tmp_path)
+        result = _run_script(script, env, cwd=str(tmp_path))
+        assert result.returncode == 0, result.stderr
+        assert "http://from-dotenv-test:9200" in result.stdout
 
     def test_shell_env_overrides_dotenv(self, tmp_path):
         """An existing shell env var takes precedence over a .env value."""
-        import financial_mcp.config as cfg
-        env_path = cfg._ENV_FILE
-        backup_content = None
-        had_file = os.path.exists(env_path)
-        if had_file:
-            with open(env_path, encoding="utf-8") as f:
-                backup_content = f.read()
-        try:
-            with open(env_path, "w", encoding="utf-8") as f:
-                f.write("ES_HOST=http://from-dotenv:9200\n")
-            script = "import financial_mcp.config as c; print(c.ES_HOST)"
-            env = {k: v for k, v in os.environ.items() if k not in ("ES_HOST",)}
-            env["ES_HOST"] = "http://from-shell:9200"
-            result = self._run_script(script, env)
-            assert result.returncode == 0, result.stderr
-            assert "http://from-shell:9200" in result.stdout
-        finally:
-            if had_file and backup_content is not None:
-                with open(env_path, "w", encoding="utf-8") as f:
-                    f.write(backup_content)
-            elif not had_file:
-                os.unlink(env_path)
+        _write_stub(str(tmp_path))
+        env_file = os.path.join(str(tmp_path), ".env")
+        with open(env_file, "w", encoding="utf-8") as f:
+            f.write("ES_HOST=http://from-dotenv:9200\n")
+        script = "import financial_mcp.config as c; print(c.ES_HOST)"
+        env = {k: v for k, v in os.environ.items() if k not in ("ES_HOST",)}
+        env["ES_HOST"] = "http://from-shell:9200"
+        env["PYTHONPATH"] = str(tmp_path)
+        result = _run_script(script, env, cwd=str(tmp_path))
+        assert result.returncode == 0, result.stderr
+        assert "http://from-shell:9200" in result.stdout
+
+    def test_shell_env_var_takes_precedence(self, tmp_path):
+        """With no .env present, a shell-set ES_HOST overrides the default."""
+        _write_stub(str(tmp_path))
+        script = "import financial_mcp.config as c; print(c.ES_HOST)"
+        env = {k: v for k, v in os.environ.items() if k not in ("ES_HOST", "ES_API_KEY")}
+        env["ES_HOST"] = "http://shell-wins:9200"
+        env["PYTHONPATH"] = str(tmp_path)
+        result = _run_script(script, env, cwd=str(tmp_path))
+        assert result.returncode == 0, result.stderr
+        assert "http://shell-wins:9200" in result.stdout
+
+    def test_default_env_value_when_no_es_host(self, tmp_path):
+        """With no .env and no shell ES_HOST, the default is used."""
+        _write_stub(str(tmp_path))
+        script = "import financial_mcp.config as c; print(c.ES_HOST)"
+        env = {k: v for k, v in os.environ.items() if k not in ("ES_HOST", "ES_API_KEY")}
+        env["PYTHONPATH"] = str(tmp_path)
+        result = _run_script(script, env, cwd=str(tmp_path))
+        assert result.returncode == 0, result.stderr
+        assert "http://localhost:9200" in result.stdout
 
     def test_no_env_var_leakage_between_imports(self, tmp_path):
-        """A fresh subprocess must not inherit .env values from a
-        previous in-process import (no module-level state leakage)."""
-        script1 = "import financial_mcp.config as c; print(c.ES_HOST)"
+        """Two subprocess runs with the same temp tree produce the same result."""
+        _write_stub(str(tmp_path))
+        script = "import financial_mcp.config as c; print(c.ES_HOST)"
         env = {k: v for k, v in os.environ.items() if k not in ("ES_HOST", "ES_API_KEY")}
-        r1 = self._run_script(script1, env)
-        r2 = self._run_script(script1, env)
-        assert r1.returncode == 0
-        assert r2.returncode == 0
-        # Both runs must produce the same output (default or .env value)
+        env["PYTHONPATH"] = str(tmp_path)
+        r1 = _run_script(script, env, cwd=str(tmp_path))
+        r2 = _run_script(script, env, cwd=str(tmp_path))
+        assert r1.returncode == 0, r1.stderr
+        assert r2.returncode == 0, r2.stderr
         assert r1.stdout.strip() == r2.stdout.strip()
+
+    def test_cwd_independence(self, tmp_path):
+        """Subprocess launched from a different cwd still loads the
+        temp tree's .env, not the real project's."""
+        _write_stub(str(tmp_path))
+        env_file = os.path.join(str(tmp_path), ".env")
+        with open(env_file, "w", encoding="utf-8") as f:
+            f.write("ES_HOST=http://cwd-independent:9200\n")
+        script = "import financial_mcp.config as c; print(c.ES_HOST)"
+        env = {k: v for k, v in os.environ.items() if k not in ("ES_HOST", "ES_API_KEY")}
+        env["PYTHONPATH"] = str(tmp_path)
+        # Run from the system temp dir, not the project root
+        result = _run_script(script, env, cwd=os.path.dirname(tmp_path))
+        assert result.returncode == 0, result.stderr
+        assert "http://cwd-independent:9200" in result.stdout
+
+    def test_parent_env_not_loaded(self, tmp_path):
+        """A .env in a parent directory of the temp tree is NOT loaded."""
+        _write_stub(str(tmp_path))
+        # Write a decoy .env one level above the temp tree
+        parent_env = os.path.join(str(tmp_path.parent), ".env")
+        decoy_content = "ES_HOST=http://should-not-load:9200\n"
+        had_parent_env = os.path.exists(parent_env)
+        backup = None
+        if had_parent_env:
+            with open(parent_env, encoding="utf-8") as f:
+                backup = f.read()
+        try:
+            with open(parent_env, "w", encoding="utf-8") as f:
+                f.write(decoy_content)
+            # No .env in the temp tree itself
+            env_file = os.path.join(str(tmp_path), ".env")
+            if os.path.exists(env_file):
+                os.unlink(env_file)
+            script = "import financial_mcp.config as c; print(c.ES_HOST)"
+            env = {k: v for k, v in os.environ.items() if k not in ("ES_HOST", "ES_API_KEY")}
+            env["PYTHONPATH"] = str(tmp_path)
+            result = _run_script(script, env, cwd=str(tmp_path))
+            assert result.returncode == 0, result.stderr
+            # Must be the default, not the parent's decoy value
+            assert "http://should-not-load:9200" not in result.stdout
+            assert "http://localhost:9200" in result.stdout
+        finally:
+            if had_parent_env and backup is not None:
+                with open(parent_env, "w", encoding="utf-8") as f:
+                    f.write(backup)
+            elif not had_parent_env and os.path.exists(parent_env):
+                os.unlink(parent_env)
