@@ -4,19 +4,19 @@
 
 ---
 
-### Fix #35 — README: test count 555 stale (seharusnya 567)
+### Fix #35 — README: test count 567 stale (seharusnya 579)
 > Terverifikasi — 2026-12-21
 
 | | |
 |---|---|
 | Tanggal | 2026-12-21 |
 | File | `README.md` (6 lokasi) |
-| Masalah | README menyebut "555 automated tests" di 6 lokasi; suite aktual 567 test (12 test baru: 10 percentage boundary tests di `test_analytics.py`, 2 hermetic CWD/parent-env tests di `test_config.py`). |
-| Akar | Fix #34 memperbarui count ke 555; 12 test tambahan dari audit follow-up (float precision + hermetic .env) tidak ter-reflected. |
-| Fix | Semua 6 referensi `555` → `567` di README (line 37, 156, 176, 291, 678, 706). |
-| Verifikasi | `uv run python -m pytest tests/ -q --collect-only` → 567 collected; `uv run python -m pytest tests/ -q` → 567 passed. |
+| Masalah | README menyebut "567 automated tests" di 6 lokasi; suite aktual 579 test (12 test tambahan: 10 Decimal boundary tests di `test_analytics.py` — 8 parametrized cases + 2 additional — 4 hermetic .env tests di `test_config.py`). |
+| Akar | Fix #34 memperbarui count ke 555; 12 test tambahan dari audit follow-up (Decimal precision + hermetic .env) tidak ter-reflected. |
+| Fix | Semua 6 referensi `555` → `579` di README (line 37, 156, 176, 291, 678, 706). |
+| Verifikasi | `uv run python -m pytest tests/ -q --collect-only` → 579 collected; `uv run python -m pytest tests/ -q` → 579 passed. |
 | Pelajaran | Ulangi pelajaran Fix #34: sync count SETELAH semua test baru selesai ditulis, bukan saat commit pertama. |
-| Log Keyword | `555` `567` `test count` `README` |
+| Log Keyword | `555` `567` `579` `test count` `README` |
 | Deploy | n/a |
 
 ---

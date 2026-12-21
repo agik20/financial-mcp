@@ -13,11 +13,11 @@ All monetary calculations use the canonical transaction schema:
 * No account balances are returned.  The canonical data model does not
   carry balance snapshots, and inventing one would be a data-integrity
   failure -- the source CSV has no balance column.
-* **Category percentages** use float64 arithmetic rounded to one decimal
-  place.  Monetary values remain integers throughout.  Percentage-of-
-  total is computed with decimal.Decimal (ROUND_HALF_EVEN) to avoid
-  float64 boundary-error (e.g. 23/80 → 28.75 % → exact 28.8 pp,
-  not float64's 28.7 pp).
+* **Category percentages** use :class:`decimal.Decimal` with
+  ``ROUND_HALF_EVEN``, rounded to one decimal place.  Monetary values
+  remain integers throughout; the JSON response serializes the percentage
+  as a numeric value.  Example: 23 / 80 → 28.75 % → 28.8 (exact), not
+  28.7 (float64 rounding error).
 """
 
 import json
