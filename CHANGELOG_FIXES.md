@@ -2,6 +2,20 @@
 
 Terbaru di atas, terlama di bawah.
 
+### Fix #44 — D1/D3: `register_bc_only.py` dry-run read-only + ACTIVE skip + test suite
+
+| | |
+|---|---|
+| Tanggal | 2026-12-22 |
+| File | `scripts/register_bc_only.py`, `tests/test_register_bc_only.py` (baru) |
+| Masalah | (D1) `--dry-run` tidak benar-benar read-only: tetap memanggil `profile_file`, `compute_profile`, `create_dataset`, `mark_validated`, `update_dataset`, `mark_failed` — sehingga "dry-run" tetap menulis SQLite. (D3) Dataset ACTIVE selalu di-re-ingest secara diam-diam (tidak ada validasi metadata aktif) sehingga setiap re-run menambah ingestion-history record + staging index tanpa operator sadar. Dataset A terverifikasi byte-identik setelah `register()` di DB copy. |
+| Akar | (D1) Tidak ada early-return di `register()` untuk mode dry-run; semua jalur (create/refresh/validate) berjalan penuh. (D3) Tidak ada fungsi validasi metadata untuk dataset ACTIVE; `register()` tidak membedakan "sudah aktif & konsisten" dari "perlu re-ingest". |
+| Fix | (D1) `register(dry_run=True)` kini early-return di semua jalur: tidak memanggil `create_dataset`, `mark_validated`, `mark_failed`, `update_dataset`; hanya print laporan rencana. (D3) `_validate_active()` memeriksa `column_mapping` non-kosong, `capability_profile` ada, `allow_subunit` cocok spec, alias/index konsisten; jika tak valid → `RuntimeError` dengan diagnostic, tidak re-ingest. Dataset INGESTING tidak disentuh. |
+| Verifikasi | `pytest tests/test_register_bc_only.py -v` → **13 passed**. `pytest tests/ --ignore=tests/test_converter.py -q` → **804 passed, 0 failed**. `mypy financial_mcp/ scripts/register_bc_only.py` → 0 error. |
+| Pelajaran | Mock di level module sumber (`financial_mcp.schema.profiler`) tidak bekerja jika script mengimpor via `from ... import profile_file` (binding di waktu import). Fix: patch di level modul yang di-import (`rb.profile_file`), bukan di module sumber. |
+| Log Keyword | D1, D3, dry-run read-only, ACTIVE skip, _validate_active, register_bc_only, test_register_bc_only, 804 passed |
+| Deploy | PENDING: (1) approval user untuk menjalankan ingest live B/C, (2) `python scripts/register_bc_only.py` (register+ingest), Dataset A tidak tersentuh. Skrip idempotent: re-run reuse dataset ID yang ada. |
+
 ### Fix #43 — F-062/CLI-FLAG/§5: CLI `--allow-subunit` ambiguous default + B/C-only registration + ingestion-history backfill
 
 | | |

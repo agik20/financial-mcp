@@ -6,15 +6,22 @@ protected by analysis and its record/index/alias are never touched.
 
 Usage:
     python scripts/register_bc_only.py [--db-path PATH] [--dry-run]
+                                       [--skip-ingest]
 
 Step 1 (SQLite only): create the dataset record when missing, profile the
 CSV, auto-map, persist column_mapping + capability_profile, and print the
 dataset IDs.  Idempotent: re-running reuses existing records by source
-filename.
+filename; an ACTIVE dataset with valid metadata is skipped entirely
+(no new ingestion-history record, no staging index, no alias switch).
 
 Step 2 (Elasticsearch): ingest B, then C (sequential; C runs only after
 B succeeds).  begin_ingestion/complete_ingestion wrap each run so the
 ingestion history row carries the real staging_index and document_count.
+
+--dry-run is strictly read-only: it profiles the CSVs in memory, reports
+what would be created/changed/ingested, and never writes SQLite,
+Elasticsearch, or ingestion-history state — whether B/C records are
+absent, created, validated, failed, or active.
 
 No source files are modified and no global (dataset-less) alias is used.
 Run from the project root.
@@ -23,10 +30,10 @@ Run from the project root.
 import argparse
 import hashlib
 import logging
-import os
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
 logger = logging.getLogger("register_bc_only")
+
 
 class _Spec:
     path: str
@@ -65,6 +72,11 @@ _C = _Spec(
 DATASETS = {"Data_Finance_6_Bulan.csv": _B, "Financ - Transactions.csv": _C}
 
 
+class IngestSkip(Exception):
+    """Raised to abort the run without exit-code-1 when nothing needs
+    doing: every managed dataset is already ACTIVE with valid metadata."""
+
+
 def _find_dataset(mgr, source_filename: str):
     for d in mgr.list_datasets():
         if d.source_filename == source_filename:
@@ -77,20 +89,124 @@ def _file_hash(path: str) -> str:
         return hashlib.sha256(f.read()).hexdigest()
 
 
-def register(mgr, dry_run: bool) -> dict:
-    """Create or refresh metadata for the two datasets. Returns
-    {source_filename: dataset}."""
+def _validate_active(ds, spec) -> None:
+    """D3: an ACTIVE dataset is only skippable when its persisted
+    metadata is internally consistent.  Any inconsistency stops the run
+    with a diagnostic — no silent re-ingestion."""
+    from financial_mcp.datasets.models import DatasetStatus
+    from financial_mcp.es_client import dataset_alias
+
+    problems = []
+    if not ds.column_mapping:
+        problems.append("column_mapping is empty")
+    if ds.capability_profile is None:
+        problems.append("capability_profile is missing")
+    if ds.allow_subunit != spec.allow_subunit:
+        problems.append(
+            f"allow_subunit={ds.allow_subunit} but spec requires "
+            f"{spec.allow_subunit} — persisted config diverged from source "
+            "spec; re-register explicitly to reconcile"
+        )
+    if ds.active_alias and ds.active_alias != dataset_alias(ds.dataset_id):
+        problems.append(
+            f"active_alias={ds.active_alias!r} != expected "
+            f"{dataset_alias(ds.dataset_id)!r}"
+        )
+    if ds.active_index and not ds.active_index.startswith(
+            "financial-" + ds.dataset_id + "-"):
+        problems.append(
+            f"active_index={ds.active_index!r} is not under the dataset's "
+            "own index prefix"
+        )
+    if not ds.document_count:
+        problems.append("document_count is 0")
+    if ds.status != DatasetStatus.ACTIVE:
+        problems.append(f"status={ds.status!r} is not ACTIVE")
+    if problems:
+        raise RuntimeError(
+            f"dataset {ds.dataset_id} ({ds.source_filename}) is ACTIVE "
+            f"but inconsistent; stopping without re-ingesting: "
+            + "; ".join(problems)
+        )
+
+
+def _refresh_metadata(ds, fname: str, spec, dry_run: bool,
+                      mgr) -> "object":
+    """Re-profile *fname* in memory and, unless *dry_run*, persist the
+    refreshed mapping + capability on *ds*.  Returns the (possibly
+    updated) dataset object.  For FAILED/CREATED datasets the status is
+    transitioned to VALIDATED before persistence; a dry-run performs no
+    writes at all."""
     from financial_mcp.schema.profiler import profile_file
     from financial_mcp.schema.mapper import auto_map
     from financial_mcp.schema.capability import compute_profile
     from financial_mcp.datasets.models import DatasetStatus
 
-    out = {}
+    profile = profile_file(spec.path)
+    mapping = auto_map(profile)
+    if not mapping.auto:
+        issues = "; ".join(f"[{i.issue}] {i.detail}" for i in mapping.issues)
+        print(f"  AMBIGUOUS mapping for {fname}: {issues}")
+        if dry_run:
+            return ds
+        # F-061 guard: only states that may legally transition to FAILED.
+        if ds.status in (DatasetStatus.CREATED, DatasetStatus.FAILED):
+            mgr.mark_failed(ds.dataset_id, f"ambiguous mapping for {fname}")
+        return ds
+
+    cap = compute_profile(
+        ds.dataset_id, profile, mapping,
+        allow_subunit=spec.allow_subunit,
+        signed_coverage=None,
+    )
+    if dry_run:
+        print(f"  [dry-run] would persist mapping + capability for "
+              f"{ds.dataset_id} (status {ds.status}; no writes made)")
+        return ds
+
+    ds.column_mapping = mapping.to_dict()
+    ds.capability_profile = cap
+    if ds.status in (DatasetStatus.CREATED, DatasetStatus.FAILED):
+        mgr.mark_validated(ds.dataset_id)
+        ds = mgr.get_dataset(ds.dataset_id)
+    if ds.status != DatasetStatus.ACTIVE:
+        mgr.update_dataset(ds)
+    print(f"  mapping+capability persisted for {ds.dataset_id}")
+    return ds
+
+
+def register(mgr, dry_run: bool = False) -> dict:
+    """Create or refresh metadata for the two datasets. Returns
+    {source_filename: dataset-or-None (None = skipped ACTIVE, or
+    record absent under dry-run)}.
+
+    With *dry_run* the function performs zero writes: no dataset
+    creation, no status transition, no metadata update.  It reports
+    the planned actions.  For ACTIVE datasets the validation is
+    purely on persisted state (no CSV profiling).
+    """
+    from financial_mcp.datasets.models import DatasetStatus
+
+    out: dict = {}
     for fname, spec in DATASETS.items():
         ds = _find_dataset(mgr, fname)
+
+        # D3: already ACTIVE -> validate, then skip all mutation paths.
+        if ds is not None and ds.status == DatasetStatus.ACTIVE:
+            if dry_run:
+                print(f"  [dry-run] {ds.dataset_id} ({fname}) is ACTIVE; "
+                      f"would skip ingestion")
+            else:
+                _validate_active(ds, spec)
+                print(f"  {ds.dataset_id} ({fname}) is ACTIVE with valid "
+                      f"metadata; skipping ingestion")
+            out[fname] = None
+            continue
+
         if ds is None:
             if dry_run:
                 print(f"  [dry-run] would create dataset for {fname}")
+                out[fname] = None
                 continue
             ds = mgr.create_dataset(
                 name=spec.name,
@@ -104,31 +220,7 @@ def register(mgr, dry_run: bool) -> dict:
         else:
             print(f"  reusing {ds.dataset_id} ({fname}) status={ds.status}")
 
-        # Re-profiling + re-persisting the mapping/capability is safe and
-        # idempotent: the source file is unchanged, and an ACTIVE dataset
-        # only has its metadata touched, never its index or alias.
-        profile = profile_file(spec.path)
-        mapping = auto_map(profile)
-        if not mapping.auto:
-            print(f"  AMBIGUOUS mapping for {fname}: "
-                  + "; ".join(f"[{i.issue}] {i.detail}" for i in mapping.issues))
-            if not dry_run:
-                mgr.mark_failed(ds.dataset_id, f"ambiguous mapping for {fname}")
-            out[fname] = ds
-            continue
-        cap = compute_profile(
-            ds.dataset_id, profile, mapping,
-            allow_subunit=spec.allow_subunit,
-        )
-        ds.column_mapping = mapping.to_dict()
-        ds.capability_profile = cap
-        if ds.status in (DatasetStatus.CREATED, DatasetStatus.FAILED):
-            mgr.mark_validated(ds.dataset_id)
-            ds = mgr.get_dataset(ds.dataset_id)
-        if ds.status != DatasetStatus.ACTIVE:
-            mgr.update_dataset(ds)
-        out[fname] = ds
-        print(f"  mapping+capability persisted for {ds.dataset_id}")
+        out[fname] = _refresh_metadata(ds, fname, spec, dry_run, mgr)
     return out
 
 
@@ -180,9 +272,10 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--db-path", default="")
     parser.add_argument("--dry-run", action="store_true",
-                        help="Register metadata only; skip Elasticsearch")
+                        help="Strictly read-only: report planned actions, "
+                             "write nothing (SQLite, ES, history)")
     parser.add_argument("--skip-ingest", action="store_true",
-                        help="Do not ingest (registration only)")
+                        help="Register metadata only; do not ingest")
     args = parser.parse_args()
 
     from financial_mcp.datasets.manager import DatasetManager
@@ -194,23 +287,40 @@ def main() -> None:
         for fname, ds in ids.items():
             if ds is not None:
                 print(f"  {ds.dataset_id}  ({fname})")
+            else:
+                print(f"  [skipped/absent] {fname}")
         return
 
     print(f"\n{'='*60}\nINGESTION (sequential, stop on first failure)\n{'='*60}")
     b = ids.get("Data_Finance_6_Bulan.csv")
     c = ids.get("Financ - Transactions.csv")
-    ok_b = ok_c = False
-    if b is not None:
+    b_ing = b is not None
+    c_ing = c is not None
+    if b_ing:
         ok_b = ingest_one(mgr, "Data_Finance_6_Bulan.csv", b,
                           DATASETS["Data_Finance_6_Bulan.csv"])
-    if ok_b and c is not None:
+    else:
+        ok_b = True
+    if c_ing:
         ok_c = ingest_one(mgr, "Financ - Transactions.csv", c,
                           DATASETS["Financ - Transactions.csv"])
-    print(f"\nRESULT: B={'OK' if ok_b else 'FAILED/SKIPPED'} "
-          f"C={'OK' if ok_c else 'FAILED/SKIPPED'}")
+    else:
+        ok_c = True
+    if not (b_ing or c_ing):
+        raise IngestSkip("all datasets already ACTIVE and valid; nothing to do")
+
+    labels = []
+    if b_ing:
+        labels.append(f"B={'OK' if ok_b else 'FAILED'}")
+    if c_ing:
+        labels.append(f"C={'OK' if ok_c else 'FAILED'}")
+    print(f"\nRESULT: " + " ".join(labels))
     if not (ok_b and ok_c):
         raise SystemExit(1)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except IngestSkip as exc:
+        print(f"SKIP: {exc}")
