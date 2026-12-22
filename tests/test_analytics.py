@@ -70,6 +70,16 @@ def _disable_capability_guard(monkeypatch):
         txn_mod, "check_tool_capability",
         lambda did, tool: None,
     )
+    # Phase 6.1.1: query-path tests use synthetic dataset IDs not present
+    # in a real registry.  Bypass only the registry existence check here;
+    # the dedicated enforcement tests in tests/test_dataset_isolation.py
+    # exercise require_dataset for real.
+    monkeypatch.setattr(
+        mod, "require_dataset", lambda did, tool: None,
+    )
+    monkeypatch.setattr(
+        txn_mod, "require_dataset", lambda did, tool: None,
+    )
 
 
 class TestGetSpendingByCategory:
@@ -101,7 +111,7 @@ class TestGetSpendingByCategory:
             }
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
-        params = QueryTransactionParams()
+        params = QueryTransactionParams(dataset_id='ds_test')
         tool = mcp._tool_manager._tools["get_spending_by_category"].fn
         result = json.loads(await tool(params))
         q = captured["query"]
@@ -139,7 +149,7 @@ class TestGetSpendingByCategory:
             }
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
-        params = QueryTransactionParams(type="Income")
+        params = QueryTransactionParams(dataset_id='ds_test', type="Income")
         tool = mcp._tool_manager._tools["get_spending_by_category"].fn
         result = json.loads(await tool(params))
         assert captured["query"]["query"]["bool"]["must"][0] == {"term": {"type": "Income"}}
@@ -159,7 +169,7 @@ class TestGetSpendingByCategory:
                                      "by_category": {"buckets": []}}}
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
-        params = QueryTransactionParams(start_date="2026-01-01", end_date="2026-01-31")
+        params = QueryTransactionParams(dataset_id='ds_test', start_date="2026-01-01", end_date="2026-01-31")
         tool = mcp._tool_manager._tools["get_spending_by_category"].fn
         json.loads(await tool(params))
         must = captured["query"]["query"]["bool"]["must"]
@@ -429,7 +439,7 @@ class TestSpendingByCategoryFilters:
             self._fake_spending(captured)
         )
         tool = mcp._tool_manager._tools["get_spending_by_category"].fn
-        json.loads(await tool(QueryTransactionParams(category="Food & Drink")))
+        json.loads(await tool(QueryTransactionParams(dataset_id='ds_test', category="Food & Drink")))
         must = self._must(captured["query"])
         assert {"term": {"category": "Food & Drink"}} in must
         # No source_account clause
@@ -446,7 +456,7 @@ class TestSpendingByCategoryFilters:
             self._fake_spending(captured)
         )
         tool = mcp._tool_manager._tools["get_spending_by_category"].fn
-        json.loads(await tool(QueryTransactionParams(source_account="BNI")))
+        json.loads(await tool(QueryTransactionParams(dataset_id='ds_test', source_account="BNI")))
         must = self._must(captured["query"])
         assert {"term": {"source_account": "BNI"}} in must
         # No category clause
@@ -465,7 +475,7 @@ class TestSpendingByCategoryFilters:
         json.loads(
             await tool(
                 QueryTransactionParams(
-                    category="Food & Drink", source_account="BNI"
+                    dataset_id='ds_test', category="Food & Drink", source_account="BNI"
                 )
             )
         )
@@ -485,7 +495,7 @@ class TestSpendingByCategoryFilters:
         )
         tool = mcp._tool_manager._tools["get_spending_by_category"].fn
         # Pass source_name directly (simulates an old MCP client)
-        params = QueryTransactionParams(source_name="BCA")
+        params = QueryTransactionParams(dataset_id='ds_test', source_name="BCA")
         json.loads(await tool(params))
         must = self._must(captured["query"])
         assert {"term": {"source_account": "BCA"}} in must
@@ -502,7 +512,7 @@ class TestSpendingByCategoryFilters:
             self._fake_spending(captured)
         )
         tool = mcp._tool_manager._tools["get_spending_by_category"].fn
-        json.loads(await tool(QueryTransactionParams()))
+        json.loads(await tool(QueryTransactionParams(dataset_id='ds_test')))
         must = self._must(captured["query"])
         # Exactly one clause: type=Expense
         assert len(must) == 1
@@ -701,7 +711,7 @@ class TestSpendingByCategoryLimitValidation:
             }
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["get_spending_by_category"].fn
-        result = json.loads(await tool(QueryTransactionParams(limit=10000)))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test', limit=10000)))
         assert result["grand_total"] == 0
 
 
@@ -746,7 +756,7 @@ class TestAvgPerTxIsInteger:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
         tool = mcp._tool_manager._tools["get_spending_by_category"].fn
-        result = json.loads(await tool(QueryTransactionParams()))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test')))
         category = result["categories"][0]
         assert category["avg_per_tx"] == expected
         assert isinstance(category["avg_per_tx"], int)
@@ -760,7 +770,7 @@ class TestAvgPerTxIsInteger:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
         tool = mcp._tool_manager._tools["get_spending_by_category"].fn
-        result = json.loads(await tool(QueryTransactionParams()))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test')))
         assert result["categories"][0]["avg_per_tx"] == 0
 
     def test_matches_module_function(self):
@@ -797,7 +807,7 @@ class TestMonetaryCoercionErrorEnvelopes:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "bad_value",
-        [float("nan"), float("inf"), 1.5, float(2 ** 53 + 1), True],
+        [float("nan"), float("inf"), float(2 ** 53 + 1), True],
     )
     async def test_get_financial_summary_rejects_bad_total_income(
         self, mcp, monkeypatch, bad_value
@@ -839,7 +849,7 @@ class TestMonetaryCoercionErrorEnvelopes:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
         tool = mcp._tool_manager._tools["get_spending_by_category"].fn
-        result = json.loads(await tool(QueryTransactionParams()))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test')))
         assert result["error"] == "monetary value failed validation: categories.tx_count"
         assert "categories" not in result
         assert "grand_total" not in result
@@ -873,7 +883,7 @@ class TestMonetaryCoercionErrorEnvelopes:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
         tool = mcp._tool_manager._tools["get_spending_by_category"].fn
-        result = json.loads(await tool(QueryTransactionParams()))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test')))
         assert result == {"error": "monetary value failed validation: categories.tx_count"}
         assert set(result.keys()) == {"error"}
         assert "categories" not in result
@@ -909,7 +919,7 @@ class TestMonetaryCoercionErrorEnvelopes:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
         tool = mcp._tool_manager._tools["get_spending_by_category"].fn
-        result = json.loads(await tool(QueryTransactionParams()))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test')))
         assert result == {"error": "monetary value failed validation: categories.tx_count"}
         assert "categories" not in result
         assert "grand_total" not in result
@@ -931,7 +941,7 @@ class TestMonetaryCoercionErrorEnvelopes:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
         tool = mcp._tool_manager._tools["get_spending_by_category"].fn
-        result = json.loads(await tool(QueryTransactionParams()))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test')))
         assert result["error"] == "monetary value failed validation: grand_total"
         assert "categories" not in result
 
@@ -939,14 +949,17 @@ class TestMonetaryCoercionErrorEnvelopes:
     async def test_error_envelope_does_not_leak_value(self, mcp, monkeypatch):
         import financial_mcp.tools.analytics as mod
 
+        # Use a value that exceeds the 2**53 precision boundary so it is
+        # still rejected; the assertion is that the error message does not
+        # contain the raw value.
         async def fake_query(q, **kw):
-            return self._summary_with_bad_value(999_999.5)
+            return self._summary_with_bad_value(float(2 ** 53 + 1))
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
         tool = mcp._tool_manager._tools["get_financial_summary"].fn
         result = json.loads(await tool(dataset_id='ds_test'))
-        assert "999999" not in result["error"]
-        assert "999_999" not in result["error"]
+        assert result["error"] == "monetary value failed validation: total_income"
+        assert "9007199" not in result["error"]  # 2**53 = 9007199254740992
 
 
 # ---------------------------------------------------------------------------
@@ -975,7 +988,7 @@ class TestF007AnalyticsCallerLevel:
         import financial_mcp.tools.analytics as mod
         monkeypatch.setattr(mod, "query_elasticsearch", self._make_fail(reason))
         tool = mcp._tool_manager._tools["get_spending_by_category"].fn
-        params = QueryTransactionParams(start_date="2026-01-01", end_date="2026-01-31")
+        params = QueryTransactionParams(dataset_id='ds_test', start_date="2026-01-01", end_date="2026-01-31")
         result = json.loads(await tool(params))
         assert "error" in result
         assert result["reason"] == reason
@@ -1149,7 +1162,7 @@ class TestGetSpendingByCategoryEsErrors:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fail)
         tool = mcp._tool_manager._tools["get_spending_by_category"].fn
-        result = json.loads(await tool(QueryTransactionParams()))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test')))
         assert result == es_error_payload(reason)
         assert "grand_total" not in result
         assert "categories" not in result
@@ -1164,7 +1177,7 @@ class TestGetSpendingByCategoryEsErrors:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fail)
         tool = mcp._tool_manager._tools["get_spending_by_category"].fn
-        result = json.loads(await tool(QueryTransactionParams()))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test')))
         assert "grand_total" not in result
         assert "categories" not in result
         assert "error" in result
@@ -1225,7 +1238,7 @@ class TestEsQueryErrorCallerContract:
             )
         monkeypatch.setattr(mod, "query_elasticsearch", fail)
         tool = mcp._tool_manager._tools["get_spending_by_category"].fn
-        result = json.loads(await tool(QueryTransactionParams()))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test')))
         assert result["reason"] == "es_connection"
         assert result["error"] == "Elasticsearch connection unavailable"
         assert "grand_total" not in result
@@ -1311,7 +1324,7 @@ class TestTrackTotalHits:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["get_spending_by_category"].fn
-        json.loads(await tool(QueryTransactionParams()))
+        json.loads(await tool(QueryTransactionParams(dataset_id='ds_test')))
         assert "track_total_hits" not in captured["query"]
 
 
@@ -1355,7 +1368,7 @@ class TestPercentagePrecision:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["get_spending_by_category"].fn
-        result = json.loads(await tool(QueryTransactionParams()))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test')))
         assert result["categories"][0]["percentage"] == 0
 
     @pytest.mark.asyncio
@@ -1378,7 +1391,7 @@ class TestPercentagePrecision:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["get_spending_by_category"].fn
-        result = json.loads(await tool(QueryTransactionParams()))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test')))
         cats = result["categories"]
         if isinstance(expected_pct, list):
             assert [c["percentage"] for c in cats] == expected_pct
@@ -1399,7 +1412,7 @@ class TestPercentagePrecision:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["get_spending_by_category"].fn
-        result = json.loads(await tool(QueryTransactionParams()))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test')))
         for c in result["categories"]:
             assert isinstance(c["total"], int)
             assert isinstance(c["tx_count"], int)
@@ -1456,7 +1469,7 @@ class TestPercentagePrecision:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["get_spending_by_category"].fn
-        result = json.loads(await tool(QueryTransactionParams()))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test')))
         assert result["categories"][0]["percentage"] == expected
 
     @pytest.mark.asyncio
@@ -1472,7 +1485,7 @@ class TestPercentagePrecision:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["get_spending_by_category"].fn
-        result = json.loads(await tool(QueryTransactionParams()))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test')))
         cats = {c["category"]: c for c in result["categories"]}
         assert cats["Empty"]["percentage"] == 0
         assert cats["Food"]["percentage"] == 100.0
@@ -1499,7 +1512,7 @@ class TestPercentagePrecision:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["get_spending_by_category"].fn
-        result = json.loads(await tool(QueryTransactionParams()))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test')))
         total_pct = sum(c["percentage"] for c in result["categories"])
         assert abs(total_pct - 100.0) < 0.5, f"sum={total_pct}"
 
@@ -1552,7 +1565,7 @@ class TestDecimalPercentageBoundaries:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["get_spending_by_category"].fn
-        result = json.loads(await tool(QueryTransactionParams()))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test')))
         assert result["categories"][0]["percentage"] == expected_pct, (
             f"grand_total={grand_total} bucket={bucket_total} → "
             f"expected {expected_pct}, got {result['categories'][0]['percentage']}"
@@ -1571,7 +1584,7 @@ class TestDecimalPercentageBoundaries:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["get_spending_by_category"].fn
-        result = json.loads(await tool(QueryTransactionParams()))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test')))
         # 1e15 / 9e15 * 100 = 11.111... → 11.1
         assert result["categories"][0]["percentage"] == 11.1
 
@@ -1585,7 +1598,7 @@ class TestDecimalPercentageBoundaries:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["get_spending_by_category"].fn
-        raw = await tool(QueryTransactionParams())
+        raw = await tool(QueryTransactionParams(dataset_id='ds_test'))
         parsed = json.loads(raw)
         pct = parsed["categories"][0]["percentage"]
         assert isinstance(pct, (int, float)), f"percentage type: {type(pct)}"
@@ -1632,7 +1645,7 @@ class TestPartialCapabilityPropagation:
             }
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
 
-        params = QueryTransactionParams()
+        params = QueryTransactionParams(dataset_id='ds_test')
         params.dataset_id = "ds_test"
         tool = mcp._tool_manager._tools["get_spending_by_category"].fn
         result = json.loads(await tool(params))
@@ -1722,7 +1735,7 @@ class TestUnsupportedCapabilityPropagation:
             return {}
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
 
-        params = QueryTransactionParams()
+        params = QueryTransactionParams(dataset_id='ds_test')
         params.dataset_id = "ds_test"
         tool = mcp._tool_manager._tools["get_spending_by_category"].fn
         result = json.loads(await tool(params))

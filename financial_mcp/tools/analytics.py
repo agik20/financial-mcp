@@ -13,10 +13,11 @@ All monetary calculations use the canonical transaction schema:
 * **Category percentages** use :class:`decimal.Decimal` with
   ``ROUND_HALF_EVEN``, rounded to one decimal place.
 
-Every analytics tool accepts an optional ``dataset_id`` to scope the query
-to a dataset-specific ES alias.  When ``dataset_id`` is empty or ``None``
-the global ``financial-transactions-active`` alias is used (single-dataset
-deployments).
+Every analytics tool requires an explicit, valid ``dataset_id`` scoping
+the query to a dataset-specific ES alias (Phase 6.1.1).  Empty,
+malformed, unknown, or ineligible dataset IDs are rejected before any
+Elasticsearch call; the global ``financial-transactions-active`` alias
+is never used as an implicit fallback.
 """
 
 import json
@@ -32,7 +33,11 @@ from financial_mcp.es_client import (
     dataset_alias,
 )
 from financial_mcp.models import QueryTransactionParams
-from financial_mcp.tools.capability_guard import check_tool_capability, guard_response
+from financial_mcp.tools.capability_guard import (
+    check_tool_capability,
+    guard_response,
+    require_dataset,
+)
 from financial_mcp.tools.money import (
     MonetaryCoercionError,
     coerce_count,
@@ -47,7 +52,13 @@ def _monetary_tool_error(field: str) -> str:
 
 
 def _resolve_alias(dataset_id: Optional[str]) -> str:
-    return dataset_alias(dataset_id) if dataset_id else "financial-transactions-active"
+    """Return the ES alias to query for *dataset_id*.
+
+    Phase 6.1.1: there is no global-alias fallback.
+    """
+    if not dataset_id:
+        raise ValueError("dataset_id is required (no global alias fallback)")
+    return dataset_alias(dataset_id)
 
 
 def register_analytics_tools(mcp: FastMCP) -> None:
@@ -70,6 +81,9 @@ def register_analytics_tools(mcp: FastMCP) -> None:
             (total, percentage, transaction count, average), and the
             type filter that was applied.
         """
+        required = require_dataset(params.dataset_id, "get_spending_by_category")
+        if required is not None:
+            return json.dumps(required, indent=2, ensure_ascii=False)
         guard = check_tool_capability(params.dataset_id or "", "get_spending_by_category")
         if guard is not None and guard.get("status") == "unsupported":
             return guard_response(guard, params.dataset_id or "") or ""
@@ -139,7 +153,7 @@ def register_analytics_tools(mcp: FastMCP) -> None:
                         "total": total,
                         "percentage": (
                             float(
-                                (Decimal(total) * 100 / Decimal(grand_total))
+                                (Decimal(str(total)) * 100 / Decimal(str(grand_total)))
                                 .quantize(Decimal("0.1"), rounding=ROUND_HALF_EVEN)
                             )
                             if grand_total
@@ -209,23 +223,17 @@ def register_analytics_tools(mcp: FastMCP) -> None:
             count.  When the capability guard reports a partial status,
             a ``capability_warnings`` block is included.
         """
-        # P-007: explicitly reject empty dataset_id so the tool cannot
-        # silently query the global alias and mix data across datasets.
-        if not dataset_id:
-            return json.dumps(
-                {
-                    "error": "dataset_id_required",
-                    "message": "dataset_id must be a non-empty string to prevent "
-                               "cross-dataset data mixing via the global alias.",
-                },
-                indent=2,
-                ensure_ascii=False,
-            )
+        # P-007 (extended in Phase 6.1.1): require an explicit, valid,
+        # registry-verified dataset so the tool can never query the
+        # global alias or another dataset.
+        required = require_dataset(dataset_id, "get_financial_summary")
+        if required is not None:
+            return json.dumps(required, indent=2, ensure_ascii=False)
         guard = check_tool_capability(dataset_id, "get_financial_summary")
         if guard is not None and guard.get("status") == "unsupported":
             return guard_response(guard, dataset_id) or ""
         partial_guard = guard  # non-None and partial → merge into response
-        alias = _resolve_alias(dataset_id or None)
+        alias = _resolve_alias(dataset_id)
         es_query: Dict[str, Any] = {
             "size": 0,
             "query": {"match_all": {}},

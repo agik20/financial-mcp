@@ -32,6 +32,9 @@ def _disable_capability_guard(monkeypatch):
 
     monkeypatch.setattr(cg, "check_tool_capability", lambda did, tool: None)
     monkeypatch.setattr(txn_mod, "check_tool_capability", lambda did, tool: None)
+    # Phase 6.1.1: bypass registry existence check for synthetic IDs;
+    # see tests/test_dataset_isolation.py for the real enforcement tests.
+    monkeypatch.setattr(txn_mod, "require_dataset", lambda did, tool: None)
 
 
 # ---------------------------------------------------------------------------
@@ -549,7 +552,7 @@ class TestTxCountVsCashflowTxCount:
         )]
         result, _ = await self._run(
             mcp, monkeypatch, buckets,
-            QueryTransactionParams(aggregation="daily"),
+            QueryTransactionParams(dataset_id='ds_test', aggregation="daily"),
         )
         row = result["data"][0]
         assert row["tx_count"] == 12
@@ -568,7 +571,7 @@ class TestTxCountVsCashflowTxCount:
         )]
         result, _ = await self._run(
             mcp, monkeypatch, buckets,
-            QueryTransactionParams(aggregation="daily", type="Transfer"),
+            QueryTransactionParams(dataset_id='ds_test', aggregation="daily", type="Transfer"),
         )
         row = result["data"][0]
         assert row["tx_count"] == 7, (
@@ -589,7 +592,7 @@ class TestTxCountVsCashflowTxCount:
         )]
         result, _ = await self._run(
             mcp, monkeypatch, buckets,
-            QueryTransactionParams(aggregation="daily", type="Income"),
+            QueryTransactionParams(dataset_id='ds_test', aggregation="daily", type="Income"),
         )
         row = result["data"][0]
         assert row["tx_count"] == 5
@@ -607,7 +610,7 @@ class TestTxCountVsCashflowTxCount:
         )]
         result, _ = await self._run(
             mcp, monkeypatch, buckets,
-            QueryTransactionParams(aggregation="daily", type="Expense"),
+            QueryTransactionParams(dataset_id='ds_test', aggregation="daily", type="Expense"),
         )
         row = result["data"][0]
         assert row["tx_count"] == 4
@@ -627,7 +630,7 @@ class TestTxCountVsCashflowTxCount:
         )]
         result, _ = await self._run(
             mcp, monkeypatch, buckets,
-            QueryTransactionParams(aggregation="daily"),
+            QueryTransactionParams(dataset_id='ds_test', aggregation="daily"),
         )
         row = result["data"][0]
         assert row["total_income"] == 500
@@ -649,7 +652,7 @@ class TestTxCountVsCashflowTxCount:
         )]
         result, _ = await self._run(
             mcp, monkeypatch, buckets,
-            QueryTransactionParams(aggregation="daily"),
+            QueryTransactionParams(dataset_id='ds_test', aggregation="daily"),
         )
         row = result["data"][0]
         assert row["tx_count"] == 9
@@ -678,7 +681,7 @@ class TestTxCountVsCashflowTxCount:
             )]
             result, _ = await self._run(
                 mcp, monkeypatch, buckets,
-                QueryTransactionParams(aggregation="daily"),
+                QueryTransactionParams(dataset_id='ds_test', aggregation="daily"),
             )
             row = result["data"][0]
             assert row["tx_count"] == 9, label
@@ -701,7 +704,7 @@ class TestTxCountVsCashflowTxCount:
         )]
         result, _ = await self._run(
             mcp, monkeypatch, buckets,
-            QueryTransactionParams(aggregation="daily"),
+            QueryTransactionParams(dataset_id='ds_test', aggregation="daily"),
         )
         row = result["data"][0]
         assert row["tx_count"] == 9

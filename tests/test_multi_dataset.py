@@ -1111,7 +1111,12 @@ class TestToolExecution:
 
     def test_unknown_dataset_id_returns_structured_error(self, tmp_path, monkeypatch):
         """A dataset_id that does not exist in the DB must produce a
-        structured error, not a silent fallback to the global alias."""
+        structured error, not a silent fallback to the global alias.
+
+        Phase 6.1.1: unknown IDs are rejected up-front by
+        require_dataset with a dataset_not_found error before the
+        capability guard runs.
+        """
         import json
         import financial_mcp.tools.capability_guard as cg
         from financial_mcp.datasets.manager import DatasetManager
@@ -1130,10 +1135,9 @@ class TestToolExecution:
             fn = self._get_tool_fn(mcp, "get_all_transactions")
             result = _run_async(fn(dataset_id="ds_nonexistent999"))
             parsed = json.loads(result)
-            assert parsed.get("status") == "unsupported", (
+            assert parsed.get("error") == "dataset_not_found", (
                 f"unknown dataset must be blocked, got: {parsed}"
             )
-            assert "unknown dataset_id" in parsed.get("message", "")
         finally:
             cg._manager = orig_manager
 

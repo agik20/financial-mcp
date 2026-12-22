@@ -11,11 +11,11 @@ class QueryTransactionParams(BaseModel):
     :func:`get_spending_by_category`.
 
     Attributes:
-        dataset_id: Optional dataset ID to scope the query to a specific
-            dataset's ES alias.  When ``None``, the query targets the
-            global ``financial-transactions-active`` alias (single-dataset
-            deployments).  Multi-dataset deployments should always pass
-            an explicit dataset_id.
+        dataset_id: Dataset ID scoping the query to a specific dataset's
+            ES alias.  An explicit, valid dataset ID is required
+            (Phase 6.1.1); financial query tools reject empty or
+            unknown values instead of falling back to the global
+            ``financial-transactions-active`` alias.
         start_date: Inclusive start date in ``YYYY-MM-DD`` format.
         end_date: Inclusive end date in ``YYYY-MM-DD`` format.
         type: Transaction type -- ``"Expense"``, ``"Income"``, or

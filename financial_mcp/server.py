@@ -1,7 +1,8 @@
 """FastMCP server entry-point for the financial-transactions MCP.
 
-Registers all four MCP tools and three prompts, then runs the server
-over stdio when executed directly::
+Registers twelve MCP tools (four financial query tools and eight
+dataset-management tools) and three prompts, then runs the server over
+stdio when executed directly::
 
     python -m financial_mcp.server
 """
@@ -125,7 +126,9 @@ def spending_analysis(
     Args:
         start_date: Start date in ``YYYY-MM-DD`` format.
         end_date: End date in ``YYYY-MM-DD`` format.
-        dataset_id: The dataset to analyze.  Empty uses the global alias.
+        dataset_id: The dataset to analyze.  An explicit, valid dataset
+            ID is required (Phase 6.1.1); empty values are rejected —
+            no global alias fallback.
 
     Returns:
         A prompt string for the LLM to call weekly-aggregation and
@@ -171,7 +174,9 @@ def cashflow_check(dataset_id: str = "") -> str:
     """Quick cashflow health check for a specific dataset.
 
     Args:
-        dataset_id: The dataset to check.  Empty uses the global alias.
+        dataset_id: The dataset to check.  An explicit, valid dataset
+            ID is required (Phase 6.1.1); empty values are rejected —
+            no global alias fallback.
 
     Returns:
         A prompt string instructing the LLM to call summary and
