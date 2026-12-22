@@ -39,6 +39,7 @@ class DatasetManager:
         file_path: Optional[str] = None,
         currency: str = "IDR",
         column_mapping: Optional[dict] = None,
+        allow_subunit: bool = False,
     ) -> Dataset:
         if not name.strip():
             raise ValueError("dataset name must not be empty")
@@ -49,6 +50,7 @@ class DatasetManager:
             file_path=file_path,
             currency=currency,
             column_mapping=column_mapping,
+            allow_subunit=allow_subunit,
         )
 
     def list_datasets(self, include_deleted: bool = False) -> List[Dataset]:
@@ -280,7 +282,13 @@ class DatasetManager:
 
     # -- capabilities ---------------------------------------------------
 
-    def audit_capabilities(self, dataset_id: str, profile=None, mapping=None) -> "CapabilityProfile":
+    def audit_capabilities(
+        self,
+        dataset_id: str,
+        profile=None,
+        mapping=None,
+        signed_coverage=None,
+    ) -> "CapabilityProfile":
         """Evaluate and persist the capability profile for a dataset.
 
         *mapping* (a :class:`ColumnMapping`) and *profile* (a
@@ -288,6 +296,13 @@ class DatasetManager:
         the actual source-file structure, not from a bare column dict.
         The resulting :class:`CapabilityProfile` is stored on the record
         so MCP tools can read it without re-profiling the source file.
+
+        *signed_coverage* (F-054): post-conversion ``signed_amount``
+        value coverage per transaction type (output of
+        :func:`financial_mcp.schema.coverage.
+        compute_post_conversion_coverage`).  Pass it when converted
+        documents are available so the "signed_amount" capability
+        reflects canonical coverage rather than source-column presence.
         """
         from financial_mcp.schema.capability import compute_profile
 
@@ -300,6 +315,77 @@ class DatasetManager:
         cap_profile = compute_profile(
             dataset.dataset_id, profile, mapping,
             allow_subunit=dataset.allow_subunit,
+            signed_coverage=signed_coverage,
+        )
+        dataset.capability_profile = cap_profile
+        self.repo.update_dataset(dataset)
+        return cap_profile
+
+    def recompute_capabilities(
+        self,
+        dataset_id: str,
+        signed_coverage: Optional[Dict[str, str]] = None,
+    ) -> "CapabilityProfile":
+        """Recompute and persist the capability profile for an ingested
+        dataset using live post-conversion coverage (F-054 supported flow).
+
+        Rebuilds a minimal :class:`FileProfile` from the stored
+        ``column_mapping`` (the source structure has not changed since
+        ingest) and passes *signed_coverage* — post-conversion
+        ``signed_amount`` value coverage per transaction type — to
+        :func:`~financial_mcp.schema.capability.compute_profile`, so the
+        canonical capability reflects the actual indexed documents, not
+        source-column presence.
+
+        Args:
+            dataset_id: The dataset to recompute.
+            signed_coverage: Post-conversion coverage dict as produced by
+                :func:`financial_mcp.schema.coverage.
+                compute_post_conversion_coverage`, or a live-ES coverage
+                measurement.  ``None`` falls back to source-mapping
+                presence (legacy path).
+
+        Returns:
+            The updated :class:`CapabilityProfile`.
+
+        Raises:
+            ValueError: if the dataset has no stored ``column_mapping``.
+            LookupError: if the dataset does not exist.
+        """
+        from financial_mcp.datasets.models import CapabilityProfile
+        dataset = self.get_dataset(dataset_id)
+        mapping_dict = dataset.column_mapping or {}
+        if not mapping_dict:
+            raise ValueError(
+                f"dataset {dataset_id!r} has no stored column_mapping; "
+                "cannot recompute capabilities without re-ingesting"
+            )
+        from financial_mcp.schema.mapper import ColumnMapping
+        from financial_mcp.schema.profiler import FileProfile
+        from financial_mcp.schema.capability import compute_profile
+
+        mapping = ColumnMapping.from_dict(mapping_dict)
+        source_cols = list(mapping.source_to_canonical.keys())
+        synthetic_profile = FileProfile(
+            delimiter=mapping_dict.get("delimiter", ","),
+            encoding="utf-8-sig",
+            header=source_cols,
+            row_count=dataset.document_count,
+            columns=[
+                {
+                    "name": src,
+                    "value_type_hint": "unknown",
+                    "all_values_blank": False,
+                }
+                for src in source_cols
+            ],
+        )
+        cap_profile: CapabilityProfile = compute_profile(
+            dataset.dataset_id,
+            synthetic_profile,
+            mapping,
+            allow_subunit=dataset.allow_subunit,
+            signed_coverage=signed_coverage,
         )
         dataset.capability_profile = cap_profile
         self.repo.update_dataset(dataset)

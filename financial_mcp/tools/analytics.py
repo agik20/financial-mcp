@@ -175,19 +175,39 @@ def register_analytics_tools(mcp: FastMCP) -> None:
         """Get an overall financial summary for a dataset.
 
         Consolidated cash-flow figures **exclude Transfer transactions
-        entirely**.  ``total_income`` uses ``signed_amount`` when the
-        dataset's capability profile includes it; otherwise it falls back
-        to ``amount`` and the response includes ``"income_source"`` to
-        make the fallback visible.
+        entirely** (invariant: Transfer must never contribute to income,
+        expense, or net cashflow).
+
+        ``total_income`` source selection (F-056, coverage-aware):
+        - When the Income population has full ``signed_amount`` coverage
+          (``signed_count == income_doc_count``, vacuously true when
+          there are no Income rows), the ``signed_amount`` sum is used.
+          A zero total with complete coverage is a real zero, not
+          missing data.
+        - When coverage is incomplete (``signed_count < income_doc_count``),
+          the ``amount`` total for the ENTIRE Income population is used;
+          a partial signed sum is never mixed with amount.  The response
+          discloses this via ``income_source = "amount (partial
+          signed_amount coverage)"``.
+
+        ``total_expense`` uses ``amount`` (always complete when
+        amounts_parseable).  ``net_cash_flow = total_income -
+        total_expense``.
+
+        ``top_expense_categories`` (F-057): a ranking of **Expense-only**
+        category totals.  ``top_categories`` is a backward-compatible
+        alias carrying the same data.
 
         Args:
-            dataset_id: The dataset to summarise.  Empty string uses the
-                global alias.
+            dataset_id: The dataset to summarise.  Empty string is
+                rejected (cross-dataset mixing guard).
 
         Returns:
             A JSON string with total income, total expense, net cash flow,
-            the income source field used, top categories, and total
-            document count.
+            ``income_source``, ``top_expense_categories`` (Expense-only
+            ranking), the ``top_categories`` alias, and total document
+            count.  When the capability guard reports a partial status,
+            a ``capability_warnings`` block is included.
         """
         # P-007: explicitly reject empty dataset_id so the tool cannot
         # silently query the global alias and mix data across datasets.
@@ -214,20 +234,35 @@ def register_analytics_tools(mcp: FastMCP) -> None:
                 "total_income": {
                     "filter": {"term": {"type": "Income"}},
                     "aggs": {
+                        # F-056: coverage-aware income source.
+                        # signed_count vs doc_count decides which total is
+                        # complete for the dataset's Income population:
+                        #   signed_count == doc_count -> signed_amount sum
+                        #       is complete (a zero here is a real zero,
+                        #       not missing data)
+                        #   signed_count <  doc_count -> fall back to
+                        #       amount for the ENTIRE population; never
+                        #       mix a partial signed sum with amount.
                         "sum": {"sum": {"field": "signed_amount"}},
                         "amount_sum": {"sum": {"field": "amount"}},
+                        "signed_count": {
+                            "value_count": {"field": "signed_amount"}
+                        },
                     },
+                },
+                "income_doc_count": {
+                    "filter": {"term": {"type": "Income"}},
                 },
                 "total_expense": {
                     "filter": {"term": {"type": "Expense"}},
                     "aggs": {"sum": {"sum": {"field": "amount"}}},
                 },
-                "by_category": {
-                    "filter": {
-                        "bool": {
-                            "must_not": [{"term": {"type": "Transfer"}}]
-                        }
-                    },
+                # F-057: top spending categories rank Expense documents
+                # only.  The legacy must_not(Transfer) filter mixed
+                # Income and Expense amounts into one ranking, so a large
+                # Income category would outrank real spending.
+                "top_expense_categories": {
+                    "filter": {"term": {"type": "Expense"}},
                     "aggs": {
                         "terms": {
                             "terms": {
@@ -255,30 +290,43 @@ def register_analytics_tools(mcp: FastMCP) -> None:
         try:
             aggs = data["aggregations"]
             income_agg = aggs["total_income"]
-            # P-002: signed_amount value is None when the field is absent
-            # from all docs in the dataset → fall back to amount sum.
-            raw_income = income_agg["sum"]["value"]
-            if raw_income is not None:
-                total_income = coerce_monetary(raw_income, "total_income")
-                income_source = "signed_amount"
-            else:
+            income_doc_count = coerce_count(
+                aggs["income_doc_count"]["doc_count"], "income_doc_count"
+            )
+            # F-056: a coverage check, not a None-check.  ES returns 0 (not
+            # None) for sum(signed_amount) when no document in the
+            # dataset has the field, and a partial sum when only some
+            # Income rows do — both would previously masquerade as a
+            # complete total.  The only complete source is
+            # signed_count == income_doc_count (vacuously true at 0/0).
+            income_signed_count = coerce_count(
+                income_agg["signed_count"]["value"], "income_signed_count"
+            )
+            if income_doc_count > 0 and income_signed_count < income_doc_count:
                 total_income = coerce_monetary(
                     income_agg["amount_sum"]["value"], "total_income"
                 )
-                income_source = "amount (signed_amount unavailable)"
+                income_source = "amount (partial signed_amount coverage)"
+            else:
+                total_income = coerce_monetary(
+                    income_agg["sum"]["value"], "total_income"
+                )
+                income_source = "signed_amount"
             total_expense = coerce_monetary(
                 aggs["total_expense"]["sum"]["value"], "total_expense"
             )
             net_cash_flow = total_income - total_expense
 
-            by_cat_terms = aggs["by_category"]["terms"]
+            # F-057: Expense-only ranking; top_categories kept as a
+            # backward-compatible alias of the same data.
+            exp_terms = aggs["top_expense_categories"]["terms"]
             top_categories = []
-            for b in by_cat_terms["buckets"]:
+            for b in exp_terms["buckets"]:
                 cat_total = coerce_monetary(
                     b["total"]["value"], "top_categories.total"
                 )
                 top_categories.append(
-                    {"category": b["key"], "total": cat_total}
+                    {"category": b["key"], "total": cat_total, "type": "Expense"}
                 )
             top_categories.sort(key=lambda c: (-c["total"], c["category"]))
 
@@ -289,7 +337,13 @@ def register_analytics_tools(mcp: FastMCP) -> None:
                 "total_income": total_income,
                 "total_expense": total_expense,
                 "net_cash_flow": net_cash_flow,
+                # "signed_amount" or "amount (partial signed_amount
+                # coverage)" — the latter is disclosure, not error: the
+                # amount total for the whole Income population is used
+                # and is complete.  Zero income is never reported as
+                # missing.
                 "income_source": income_source,
+                "top_expense_categories": top_categories,
                 "top_categories": top_categories,
                 "total_documents": total_documents,
             }

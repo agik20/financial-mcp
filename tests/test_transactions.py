@@ -155,8 +155,13 @@ class TestQueryTransactions:
                             {
                                 "key_as_string": "2026-01-01",
                                 "total_expense": {"sum": {"value": 100}},
-                                "total_income": {"sum": {"value": 5000}},
-                                "tx_count": {"value": 2},
+                            "total_income": {
+                                "sum": {"value": 5000},
+                                "amount_sum": {"value": 5000},
+                            },
+                            "income_tx_count": {"doc_count": 2},
+                            "expense_tx_count": {"doc_count": 0},
+                            "income_signed_count": {"count": {"value": 2}},
                             }
                         ]
                     }
@@ -177,8 +182,11 @@ class TestQueryTransactions:
         # No net sub-agg -- computed client-side as total_income - total_expense
         # so Transfers are excluded by construction.
         assert "net" not in agg["aggs"], "net sub-agg present -- Transfers would be included"
-        # Count uses signed_amount as a stand-in for "all rows have a value".
-        assert agg["aggs"]["tx_count"]["value_count"]["field"] == "signed_amount"
+        # F-053: tx_count is now bucket doc_count (income+expense filter aggs).
+        assert "income_tx_count" in agg["aggs"]
+        assert "expense_tx_count" in agg["aggs"]
+        # The old value_count(signed_amount) proxy is gone.
+        assert "tx_count" not in agg["aggs"]
         assert result["data"][0]["total_expense"] == 100
         assert result["data"][0]["total_income"] == 5000
         # net = 5000 - 100 = 4900 (transfers excluded)
@@ -201,8 +209,13 @@ class TestQueryTransactions:
                             {
                                 "key_as_string": "2026-03-01",
                                 "total_expense": {"sum": {"value": 500_000}},
-                                "total_income": {"sum": {"value": 10_000_000}},
-                                "tx_count": {"value": 3},
+                            "total_income": {
+                                "sum": {"value": 10_000_000},
+                                "amount_sum": {"value": 10_000_000},
+                            },
+                            "income_tx_count": {"doc_count": 3},
+                            "expense_tx_count": {"doc_count": 0},
+                            "income_signed_count": {"count": {"value": 3}},
                             }
                         ]
                     }
@@ -471,8 +484,13 @@ class TestBackwardCompatibility:
                             {
                                 "key_as_string": "2026-01-01",
                                 "total_expense": {"sum": {"value": 100}},
-                                "total_income": {"sum": {"value": 50}},
-                                "tx_count": {"value": 2},
+                            "total_income": {
+                                "sum": {"value": 50},
+                                "amount_sum": {"value": 50},
+                            },
+                            "income_tx_count": {"doc_count": 2},
+                            "expense_tx_count": {"doc_count": 0},
+                            "income_signed_count": {"count": {"value": 2}},
                             }
                         ]
                     }
@@ -702,6 +720,8 @@ class TestMonetaryCoercionErrorEnvelopes:
 
     @staticmethod
     def _aggregation_with_bad_value(key, bad_value, total_expense=0, total_income=0):
+        # F-053: the bad value is now injected into income_tx_count.doc_count
+        # (the count the tool coerces via coerce_count).
         return {
             "aggregations": {
                 "time_series": {
@@ -709,8 +729,13 @@ class TestMonetaryCoercionErrorEnvelopes:
                         {
                             "key_as_string": key,
                             "total_expense": {"sum": {"value": total_expense}},
-                            "total_income": {"sum": {"value": total_income}},
-                            "tx_count": {"value": bad_value},
+                            "total_income": {
+                                "sum": {"value": total_income},
+                                "amount_sum": {"value": total_income},
+                            },
+                            "income_tx_count": {"doc_count": bad_value},
+                            "expense_tx_count": {"doc_count": 0},
+                            "income_signed_count": {"count": {"value": 0}},
                         }
                     ]
                 }
@@ -736,7 +761,7 @@ class TestMonetaryCoercionErrorEnvelopes:
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
         tool = mcp._tool_manager._tools["query_transactions"].fn
         result = json.loads(await tool(QueryTransactionParams(aggregation="daily")))
-        assert result["error"] == "monetary value failed validation: tx_count"
+        assert result["error"] == "monetary value failed validation: income_doc_count"
         assert "data" not in result
         assert "total_periods" not in result
 
@@ -753,7 +778,7 @@ class TestMonetaryCoercionErrorEnvelopes:
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
         tool = mcp._tool_manager._tools["query_transactions"].fn
         result = json.loads(await tool(QueryTransactionParams(aggregation="daily")))
-        assert result == {"error": "monetary value failed validation: tx_count"}
+        assert result == {"error": "monetary value failed validation: income_doc_count"}
         assert set(result.keys()) == {"error"}
         assert "data" not in result
         assert "total_periods" not in result
@@ -774,14 +799,24 @@ class TestMonetaryCoercionErrorEnvelopes:
                             {
                                 "key_as_string": "2026-01-01",
                                 "total_expense": {"sum": {"value": 100}},
-                                "total_income": {"sum": {"value": 5000}},
-                                "tx_count": {"value": 2},
+                            "total_income": {
+                                "sum": {"value": 5000},
+                                "amount_sum": {"value": 5000},
+                            },
+                            "income_tx_count": {"doc_count": 2},
+                            "expense_tx_count": {"doc_count": 0},
+                            "income_signed_count": {"count": {"value": 2}},
                             },
                             {
                                 "key_as_string": "2026-01-02",
                                 "total_expense": {"sum": {"value": 200}},
-                                "total_income": {"sum": {"value": 6000}},
-                                "tx_count": {"value": 0.5},
+                                "total_income": {
+                                    "sum": {"value": 6000},
+                                    "amount_sum": {"value": 6000},
+                                },
+                                "income_tx_count": {"doc_count": 0.5},
+                                "expense_tx_count": {"doc_count": 0},
+                                "income_signed_count": {"count": {"value": 0}},
                             },
                         ]
                     }
@@ -791,7 +826,7 @@ class TestMonetaryCoercionErrorEnvelopes:
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
         tool = mcp._tool_manager._tools["query_transactions"].fn
         result = json.loads(await tool(QueryTransactionParams(aggregation="daily")))
-        assert result == {"error": "monetary value failed validation: tx_count"}
+        assert result == {"error": "monetary value failed validation: income_doc_count"}
         assert "data" not in result
         assert "total_periods" not in result
         assert "aggregation" not in result
@@ -857,8 +892,13 @@ class TestMonetaryCoercionErrorEnvelopes:
                             {
                                 "key_as_string": "2026-01-01",
                                 "total_expense": {"sum": {"value": 100}},
-                                "total_income": {"sum": {"value": 5000}},
-                                "tx_count": {"value": 2},
+                            "total_income": {
+                                "sum": {"value": 5000},
+                                "amount_sum": {"value": 5000},
+                            },
+                            "income_tx_count": {"doc_count": 2},
+                            "expense_tx_count": {"doc_count": 0},
+                            "income_signed_count": {"count": {"value": 2}},
                             }
                         ]
                     }
@@ -882,7 +922,7 @@ class TestMonetaryCoercionErrorEnvelopes:
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
         tool = mcp._tool_manager._tools["query_transactions"].fn
         result = json.loads(await tool(QueryTransactionParams(aggregation="daily")))
-        assert result["error"] == "monetary value failed validation: tx_count"
+        assert result["error"] == "monetary value failed validation: income_doc_count"
 
     @pytest.mark.asyncio
     async def test_tx_count_above_2_pow_53_passes(self, mcp, monkeypatch):
@@ -910,8 +950,13 @@ class TestMonetaryCoercionErrorEnvelopes:
                             {
                                 "key_as_string": "2026-01-01",
                                 "total_expense": {"sum": {"value": 0}},
-                                "total_income": {"sum": {"value": 0}},
-                                "tx_count": {"value": big},
+                                "total_income": {
+                                    "sum": {"value": 0},
+                                    "amount_sum": {"value": 0},
+                                },
+                                "income_tx_count": {"doc_count": big},
+                                "expense_tx_count": {"doc_count": 0},
+                                "income_signed_count": {"count": {"value": 0}},
                             }
                         ]
                     }

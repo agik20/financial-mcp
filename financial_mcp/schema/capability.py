@@ -46,12 +46,19 @@ TOOL_REQUIREMENTS: Dict[str, ToolRequirements] = {
     "query_transactions": ToolRequirements(
         tool="query_transactions",
         mandatory=frozenset({"dates_parseable", "amounts_parseable"}),
+        # F-055: pay_cycle was removed — no tool or prompt reads or
+        # filters pay_cycle, so requiring it only produced a "partial"
+        # status with zero functional effect.  signed_amount stays
+        # optional: the time-series income aggregation uses it when the
+        # dataset has full coverage and falls back to amount otherwise.
         optional=frozenset({
             "category", "source_account", "transaction_type",
-            "signed_amount", "pay_cycle",
+            "signed_amount",
         }),
         notes="Aggregation (time-series) needs dates_parseable; "
-              "income/expense split needs transaction_type.",
+              "income/expense split needs transaction_type. "
+              "signed_amount optional: income uses amount fallback when "
+              "coverage is incomplete.",
     ),
     "get_spending_by_category": ToolRequirements(
         tool="get_spending_by_category",
@@ -147,6 +154,7 @@ def derive_capabilities(
     profile,
     mapping,
     allow_subunit: bool = False,
+    signed_coverage: Optional[Dict[str, str]] = None,
 ) -> Set[str]:
     """Return the set of capability strings available for *profile*+*mapping*.
 
@@ -155,7 +163,8 @@ def derive_capabilities(
         — means the field is mapped to a non-blank source column
       - "dates_parseable"      — transaction_date mapped and type-hint date
       - "amounts_parseable"    — amount mapped and type-hint numeric
-      - "signed_amount"        — signed_amount mapped and non-blank
+      - "signed_amount"        — canonical post-conversion signed_amount
+        coverage for Income + Expense rows (see *signed_coverage*)
       - "transaction_type"     — transaction_type mapped and non-blank
 
     When *allow_subunit* is False (default), "amounts_parseable" requires
@@ -164,6 +173,18 @@ def derive_capabilities(
     ``allow_subunit=True`` is explicitly passed — the dataset must declare
     subunit support to opt in.  This prevents a dataset with whole-unit
     amounts from being implicitly marked as supporting subunit analytics.
+
+    *signed_coverage* (F-054): a dict of post-conversion value coverage
+    per transaction type, keys ``"Income"`` / ``"Expense"`` /
+    ``"Transfer"``, each one of ``"all"`` | ``"partial"`` | ``"none"``
+    (see :func:`financial_mcp.schema.coverage.compute_post_conversion_coverage`).
+    The "signed_amount" capability is granted only when BOTH the Income
+    and Expense populations have full coverage.  Transfer coverage is
+    deliberately ignored: Transfer rows must not invalidate Income/Expense
+    signed-amount capability, and a populated Transfer signed_amount must
+    not improve it either.  When *signed_coverage* is ``None`` (legacy
+    call path with no post-conversion data), source-mapping presence is
+    used as a fallback.
     """
     caps: Set[str] = set()
 
@@ -188,9 +209,19 @@ def derive_capabilities(
         if allow_subunit or not has_decimal_hint:
             caps.add("amounts_parseable")
 
-    signed_src = mapping.canonical_to_source.get("signed_amount")
-    if signed_src:
-        caps.add("signed_amount")
+    # signed_amount — canonical post-conversion coverage (F-054).  The
+    # converter derives signed_amount for Income (+amount) and Expense
+    # (-amount) rows even when the source has no signed-amount column, so
+    # source-column presence alone is the wrong capability signal.
+    if signed_coverage is not None:
+        inc_ok = signed_coverage.get("Income") == "all"
+        exp_ok = signed_coverage.get("Expense") == "all"
+        if inc_ok and exp_ok:
+            caps.add("signed_amount")
+    else:
+        signed_src = mapping.canonical_to_source.get("signed_amount")
+        if signed_src:
+            caps.add("signed_amount")
 
     type_src = mapping.canonical_to_source.get("transaction_type")
     if type_src:
@@ -229,9 +260,20 @@ def compute_profile(
     mapping,
     *,
     allow_subunit: bool = False,
+    signed_coverage: Optional[Dict[str, str]] = None,
 ) -> CapabilityProfile:
-    """Compute and return a :class:`CapabilityProfile` for *dataset_id*."""
-    available = derive_capabilities(profile, mapping, allow_subunit=allow_subunit)
+    """Compute and return a :class:`CapabilityProfile` for *dataset_id*.
+
+    *signed_coverage* (F-054) carries the post-conversion
+    signed_amount value coverage per transaction type.  Pass it whenever
+    converted documents are available (the ingestion flow always has
+    them); the legacy source-only call path may omit it.
+    """
+    available = derive_capabilities(
+        profile, mapping,
+        allow_subunit=allow_subunit,
+        signed_coverage=signed_coverage,
+    )
 
     available_fields: List[str] = sorted(
         f for f in (

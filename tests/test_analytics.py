@@ -11,6 +11,33 @@ from financial_mcp.tools.money import half_even_div
 from mcp.server.fastmcp import FastMCP
 
 
+
+def _fs_agg_response(
+    total_income: int = 0,
+    total_expense: int = 0,
+    docs_total: int = 3,
+    income_doc_count: int = 1,
+    income_signed_count: int = 1,
+    income_amount_sum: int = 0,
+    top_expense_buckets: list | None = None,
+) -> dict:
+    """Build a realistic ES response for get_financial_summary matching
+    the F-056/F-057 aggregation shape."""
+    return {
+        "hits": {"total": {"value": docs_total}},
+        "aggregations": {
+            "total_income": {
+                "sum": {"value": total_income},
+                "amount_sum": {"value": income_amount_sum},
+                "signed_count": {"value": income_signed_count},
+            },
+            "income_doc_count": {"doc_count": income_doc_count},
+            "total_expense": {"sum": {"value": total_expense}},
+            "top_expense_categories": {
+                "terms": {"buckets": top_expense_buckets or []}
+            },
+        },
+    }
 @pytest.fixture
 def mcp():
     mcp = FastMCP("test-analytics")
@@ -155,16 +182,25 @@ class TestGetFinancialSummaryTransferExclusion:
     """
 
     @staticmethod
-    def _summary_response(total_income, total_expense, docs_total=3):
-        """Build a realistic ES 8.x response for get_financial_summary."""
+    def _summary_response(total_income, total_expense, docs_total=3,
+                         income_doc_count=1, income_signed_count=1,
+                         income_amount_sum=0, expense_buckets=None,
+                         top_expense_buckets=None):
+        """Build a realistic ES 8.x response for get_financial_summary
+        matching the F-056/F-057 aggregation shape."""
         return {
             "hits": {"total": {"value": docs_total}},
             "aggregations": {
-                "total_income": {"sum": {"value": total_income}},
+                "total_income": {
+                    "sum": {"value": total_income},
+                    "amount_sum": {"value": income_amount_sum},
+                    "signed_count": {"value": income_signed_count},
+                },
+                "income_doc_count": {"doc_count": income_doc_count},
                 "total_expense": {"sum": {"value": total_expense}},
-                "by_category": {
+                "top_expense_categories": {
                     "terms": {
-                        "buckets": []
+                        "buckets": top_expense_buckets or expense_buckets or []
                     }
                 },
             },
@@ -275,9 +311,9 @@ class TestTransferExclusionNumeric:
     """
 
     @staticmethod
-    def _summary_response(total_income, total_expense, docs_total=3):
+    def _summary_response(total_income, total_expense, docs_total=3, **kw):
         return TestGetFinancialSummaryTransferExclusion._summary_response(
-            total_income, total_expense, docs_total=docs_total
+            total_income, total_expense, docs_total=docs_total, **kw
         )
 
     @pytest.mark.asyncio
@@ -499,9 +535,14 @@ class TestTopCategoriesRanking:
         return {
             "hits": {"total": {"value": 1321}},
             "aggregations": {
-                "total_income": {"sum": {"value": 84_218_175}},
+                "total_income": {
+                    "sum": {"value": 84_218_175},
+                    "amount_sum": {"value": 84_218_175},
+                    "signed_count": {"value": 1},
+                },
+                "income_doc_count": {"doc_count": 1},
                 "total_expense": {"sum": {"value": 83_746_035}},
-                "by_category": {
+                "top_expense_categories": {
                     "terms": {
                         "buckets": es_buckets
                     }
@@ -511,7 +552,7 @@ class TestTopCategoriesRanking:
 
     @staticmethod
     def _terms_config(captured):
-        return captured["query"]["aggs"]["by_category"]["aggs"]["terms"]
+        return captured["query"]["aggs"]["top_expense_categories"]["aggs"]["terms"]
 
     @pytest.mark.asyncio
     async def test_terms_agg_size_is_10(self, mcp, monkeypatch):
@@ -564,10 +605,10 @@ class TestTopCategoriesRanking:
                 dataset_id="ds_test"
             )
         )
-        bc_agg = captured["query"]["aggs"]["by_category"]
-        assert "filter" in bc_agg
-        must_not = bc_agg["filter"]["bool"]["must_not"]
-        assert {"term": {"type": "Transfer"}} in must_not
+        bc_agg = captured["query"]["aggs"]["top_expense_categories"]
+        # F-057: Expense-only filter (Transfers excluded by selecting Expense,
+        # not by must_not(Transfer) which would have mixed Income+Expense).
+        assert bc_agg["filter"] == {"term": {"type": "Expense"}}
 
     @pytest.mark.asyncio
     async def test_returned_categories_sorted_by_total_desc(self, mcp, monkeypatch):
@@ -742,9 +783,14 @@ class TestMonetaryCoercionErrorEnvelopes:
         return {
             "hits": {"total": {"value": 3}},
             "aggregations": {
-                "total_income": {"sum": {"value": value}},
+                "total_income": {
+                    "sum": {"value": value},
+                    "amount_sum": {"value": 0},
+                    "signed_count": {"value": 0},
+                },
+                "income_doc_count": {"doc_count": 0},
                 "total_expense": {"sum": {"value": 0}},
-                "by_category": {"terms": {"buckets": []}},
+                "top_expense_categories": {"terms": {"buckets": []}},
             },
         }
 
@@ -964,9 +1010,14 @@ class TestTotalDocumentsNotCoerced:
         return {
             "hits": {"total": {"value": docs_total}},
             "aggregations": {
-                "total_income": {"sum": {"value": total_income}},
+                "total_income": {
+                    "sum": {"value": total_income},
+                    "amount_sum": {"value": 0},
+                    "signed_count": {"value": total_income or 1},
+                },
+                "income_doc_count": {"doc_count": 1},
                 "total_expense": {"sum": {"value": total_expense}},
-                "by_category": {"terms": {"buckets": []}},
+                "top_expense_categories": {"terms": {"buckets": []}},
             },
         }
 
@@ -1053,9 +1104,14 @@ class TestTotalDocumentsNotCoerced:
             return {
                 "hits": {"total": {"value": big_docs}},
                 "aggregations": {
-                    "total_income": {"sum": {"value": float("nan")}},
+                    "total_income": {
+                        "sum": {"value": float("nan")},
+                        "amount_sum": {"value": 0},
+                        "signed_count": {"value": 0},
+                    },
+                    "income_doc_count": {"doc_count": 0},
                     "total_expense": {"sum": {"value": 0}},
-                    "by_category": {"terms": {"buckets": []}},
+                    "top_expense_categories": {"terms": {"buckets": []}},
                 },
             }
 
@@ -1218,9 +1274,14 @@ class TestTrackTotalHits:
             return {
                 "hits": {"total": {"value": 25_000}},
                 "aggregations": {
-                    "total_income": {"sum": {"value": 0}},
+                    "total_income": {
+                        "sum": {"value": 0},
+                        "amount_sum": {"value": 0},
+                        "signed_count": {"value": 0},
+                    },
+                    "income_doc_count": {"doc_count": 0},
                     "total_expense": {"sum": {"value": 0}},
-                    "by_category": {"terms": {"buckets": []}},
+                    "top_expense_categories": {"terms": {"buckets": []}},
                 },
             }
 
@@ -1607,9 +1668,11 @@ class TestPartialCapabilityPropagation:
                     "total_income": {
                         "sum": {"value": 50000},
                         "amount_sum": {"value": 50000},
+                        "signed_count": {"value": 0},
                     },
+                    "income_doc_count": {"doc_count": 1},
                     "total_expense": {"sum": {"value": 30000}},
-                    "by_category": {
+                    "top_expense_categories": {
                         "terms": {
                             "buckets": [
                                 {"key": "Food", "total": {"value": 30000}},

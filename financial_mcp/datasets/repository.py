@@ -16,7 +16,18 @@ from typing import Any, Dict, List, Optional
 
 from financial_mcp.datasets.models import Dataset, IngestionRecord
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+
+#: Migration steps from version N-1 to N, keyed by the version being
+#: *reached*.  Each entry is a list of raw SQL statements executed in
+#: order inside the same transaction that bumps the version stamp.
+_SCHEMA_MIGRATIONS: Dict[int, List[str]] = {
+    2: [
+        # F-049: persist allow_subunit so a DB round-trip no longer
+        # silently resets it to False.
+        "ALTER TABLE datasets ADD COLUMN allow_subunit INTEGER NOT NULL DEFAULT 0",
+    ],
+}
 
 _DEFAULT_DB_PATH = os.path.normpath(
     os.path.join(os.path.dirname(__file__), "..", "..", "datasets.sqlite3")
@@ -40,6 +51,7 @@ CREATE TABLE IF NOT EXISTS datasets (
     active_index      TEXT,
     active_alias      TEXT,
     document_count    INTEGER NOT NULL DEFAULT 0,
+    allow_subunit     INTEGER NOT NULL DEFAULT 0,
     created_at        TEXT NOT NULL,
     updated_at        TEXT NOT NULL,
     last_ingested_at  TEXT
@@ -69,6 +81,7 @@ def _row_to_dataset(row: sqlite3.Row) -> Dataset:
     profile: Optional[Any] = None
     if profile_raw not in (None, "null", ""):
         profile = json.loads(profile_raw)
+    allow_subunit_raw = row["allow_subunit"] if "allow_subunit" in row.keys() else 0
     return Dataset(
         dataset_id=row["dataset_id"],
         dataset_name=row["dataset_name"],
@@ -77,6 +90,7 @@ def _row_to_dataset(row: sqlite3.Row) -> Dataset:
         source_filename=row["source_filename"],
         file_path=row["file_path"],
         currency=row["currency"],
+        allow_subunit=bool(int(allow_subunit_raw or 0)),
         column_mapping=json.loads(row["column_mapping"]) or {},
         capability_profile=profile,
         active_index=row["active_index"],
@@ -134,10 +148,21 @@ class DatasetRepository:
         )
         row = conn.execute("SELECT value FROM _meta WHERE key='schema_version'").fetchone()
         version = int(row[0]) if row else 0
+        # Forward-only migration: apply every pending step in order, then
+        # bump the stamp.  A DB at any older version is upgraded in place;
+        # a DB at a *newer* version than this code is still refused.
+        while version < SCHEMA_VERSION:
+            version += 1
+            for stmt in _SCHEMA_MIGRATIONS[version]:
+                conn.execute(stmt)
+            conn.execute(
+                "UPDATE _meta SET value=? WHERE key='schema_version'",
+                (str(version),),
+            )
         if version != SCHEMA_VERSION:
             raise RuntimeError(
                 f"Dataset DB schema version {version} != expected {SCHEMA_VERSION}; "
-                "refusing to open (upgrade required)"
+                "this database is newer than the code — refusing to open"
             )
         conn.commit()
 
@@ -162,15 +187,16 @@ class DatasetRepository:
         currency: str = "IDR",
         column_mapping: Optional[Dict[str, Any]] = None,
         capability_profile: Optional[str] = None,
+        allow_subunit: bool = False,
     ) -> Dataset:
         dataset_id = f"ds_{secrets.token_hex(4)}"
         now = _utcnow()
         self.conn.execute(
             """INSERT INTO datasets
                (dataset_id, dataset_name, description, status, source_filename,
-                file_path, currency, column_mapping, capability_profile,
+                file_path, currency, allow_subunit, column_mapping, capability_profile,
                 active_index, active_alias, document_count, created_at, updated_at, last_ingested_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 dataset_id,
                 dataset_name,
@@ -179,6 +205,7 @@ class DatasetRepository:
                 source_filename,
                 file_path,
                 currency,
+                int(allow_subunit),
                 json.dumps(column_mapping or {}),
                 capability_profile or "null",
                 None,
@@ -209,7 +236,8 @@ class DatasetRepository:
         self.conn.execute(
             """UPDATE datasets SET
                dataset_name=?, description=?, status=?, source_filename=?,
-               file_path=?, currency=?, column_mapping=?, capability_profile=?,
+               file_path=?, currency=?, allow_subunit=?,
+               column_mapping=?, capability_profile=?,
                active_index=?, active_alias=?, document_count=?,
                updated_at=?, last_ingested_at=?
                WHERE dataset_id=?""",
@@ -220,6 +248,7 @@ class DatasetRepository:
                 dataset.source_filename,
                 dataset.file_path,
                 dataset.currency,
+                int(dataset.allow_subunit),
                 json.dumps(dataset.column_mapping),
                 json.dumps(dataset.capability_profile.model_dump()) if dataset.capability_profile else "null",
                 dataset.active_index,

@@ -136,13 +136,32 @@ def register_transaction_tools(mcp: FastMCP) -> None:
           ``source_account`` by the model).
 
         When ``params.aggregation`` is set, the response contains
-        time-series buckets keyed on ``transaction_date`` with the correct
-        signed-amount semantics:
+        time-series buckets keyed on ``transaction_date`` with the
+        correct canonical semantics:
 
-        * ``total_expense``  -- sum of *amount* for expense documents
-        * ``total_income``   -- sum of *signed_amount* for income documents
-        * ``net``            -- ``total_income - total_expense``
-        * Transfer transactions are **excluded** from the net figure.
+        * ``total_expense``  -- sum of *amount* for Expense documents in
+          the bucket (amount is never double-negated; it is the
+          non-negative magnitude).
+        * ``total_income``   -- sum of *signed_amount* for Income
+          documents in the bucket.  When the dataset has no
+          ``signed_amount`` capability (or the period's Income
+          population has incomplete coverage), falls back to
+          *amount* for the whole Income population and discloses the
+          source in ``income_source`` (see response schema).  A zero
+          income total with complete coverage is a real zero, not
+          missing data.
+        * ``net``            -- ``total_income - total_expense``;
+          Transfer transactions are **excluded** from the net figure.
+        * ``tx_count``       -- number of *cashflow* transactions in the
+          bucket (F-053): Income + Expense documents without a type
+          filter, or that type when ``type`` is set.  ``type="Transfer"``
+          yields 0 — a Transfer is not a cashflow transaction.  Never a
+          proxy via ``value_count(signed_amount)``; consistent across
+          datasets where Transfer signed_amount is null or populated.
+        * ``income_source``  -- ``"signed_amount"`` when the period's
+          Income population is fully covered; ``"amount"`` when the
+          fallback is used.  Per-period, because coverage can vary
+          within a dataset.
 
         Args:
             params: Filter / aggregation parameters (see
@@ -218,11 +237,37 @@ def register_transaction_tools(mcp: FastMCP) -> None:
                         "total_income": {
                             "filter": {"term": {"type": "Income"}},
                             "aggs": {
-                                "sum": {"sum": {"field": "signed_amount"}}
+                                "sum": {"sum": {"field": "signed_amount"}},
+                                # F-056: coverage-aware income source.
+                                # amount_sum is the documented fallback
+                                # when signed_amount coverage for the
+                                # bucket's Income population is
+                                # incomplete (value_count < doc_count).
+                                # amount is present on every valid doc.
+                                "amount_sum": {"sum": {"field": "amount"}},
+                                "amount_count": {
+                                    "value_count": {"field": "amount"}
+                                },
                             },
                         },
-                        "tx_count": {
-                            "value_count": {"field": "signed_amount"}
+                        "income_signed_count": {
+                            "filter": {"term": {"type": "Income"}},
+                            "aggs": {
+                                "count": {
+                                    "value_count": {"field": "signed_amount"}
+                                }
+                            },
+                        },
+                        # F-053: per-type transaction counts.  The
+                        # filter agg's own doc_count is the number of
+                        # matching docs; value_count(amount) would give
+                        # the same result since amount is required, but
+                        # the filter doc_count is exact by definition.
+                        "income_tx_count": {
+                            "filter": {"term": {"type": "Income"}},
+                        },
+                        "expense_tx_count": {
+                            "filter": {"term": {"type": "Expense"}},
                         },
                     },
                 }
@@ -244,10 +289,55 @@ def register_transaction_tools(mcp: FastMCP) -> None:
                     te = coerce_monetary(
                         b["total_expense"]["sum"]["value"], "total_expense"
                     )
-                    ti = coerce_monetary(
-                        b["total_income"]["sum"]["value"], "total_income"
+                    # F-056: per-bucket coverage-aware income source.
+                    # A bucket with Income doc_count N and
+                    # income_signed_count C:
+                    #   C == N  -> signed_amount sum is complete -> use it
+                    #   C <  N  -> partial/zero coverage -> use amount_sum
+                    #             for the whole population (no mixing)
+                    # income doc_count N == 0 -> vacuously complete; the
+                    # income total is a real zero (zero != missing).
+                    income_doc_count = coerce_count(
+                        b["income_tx_count"]["doc_count"], "income_doc_count"
                     )
-                    tx_count = coerce_count(b["tx_count"]["value"], "tx_count")
+                    income_signed = coerce_count(
+                        b["income_signed_count"]["count"]["value"],
+                        "income_signed_count",
+                    )
+                    if income_doc_count > 0 and income_signed < income_doc_count:
+                        ti = coerce_monetary(
+                            b["total_income"]["amount_sum"]["value"],
+                            "total_income",
+                        )
+                        income_source = "amount"
+                    else:
+                        ti = coerce_monetary(
+                            b["total_income"]["sum"]["value"], "total_income"
+                        )
+                        income_source = "signed_amount"
+                    # F-053: tx_count = cashflow transaction count.
+                    #   type="Income"   -> Income documents only
+                    #   type="Expense"  -> Expense documents only
+                    #   type="Transfer" -> 0 (Transfer is not a cashflow
+                    #     transaction and never enters this count)
+                    #   no type filter   -> Income + Expense documents
+                    # The documented preferred behavior: "number of
+                    # cashflow transactions".  Equivalent logical
+                    # populations (same Income/Expense rows) produce
+                    # identical counts regardless of how Transfer
+                    # signed_amount is represented.
+                    if params.type == "Income":
+                        tx_count = income_doc_count
+                    elif params.type == "Expense":
+                        tx_count = coerce_count(
+                            b["expense_tx_count"]["doc_count"], "tx_count"
+                        )
+                    elif params.type == "Transfer":
+                        tx_count = 0
+                    else:
+                        tx_count = income_doc_count + coerce_count(
+                            b["expense_tx_count"]["doc_count"], "tx_count"
+                        )
                     result.append(
                         {
                             "period": b["key_as_string"],
@@ -255,6 +345,7 @@ def register_transaction_tools(mcp: FastMCP) -> None:
                             "total_income": ti,
                             "net": ti - te,
                             "tx_count": tx_count,
+                            "income_source": income_source,
                         }
                     )
 

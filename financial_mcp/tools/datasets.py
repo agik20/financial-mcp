@@ -12,6 +12,7 @@ from mcp.server.fastmcp import FastMCP
 
 from financial_mcp.datasets.manager import DatasetManager, DatasetNotFound
 from financial_mcp.datasets.models import Dataset, IngestionRecord
+from financial_mcp.es_client import dataset_alias, query_elasticsearch
 
 
 def _manager() -> DatasetManager:
@@ -257,6 +258,97 @@ def register_dataset_tools(mcp: FastMCP) -> None:
             "dataset_id": ds.dataset_id,
             "dataset_name": ds.dataset_name,
             "currency": ds.currency,
+        })
+
+    @mcp.tool()
+    async def recompute_capabilities(dataset_id: str) -> str:
+        """Recompute and persist the capability profile for an ingested
+        dataset using live post-conversion data (F-054 supported flow).
+
+        The stored capability profile is derived from the source file
+        structure at ingest time.  ``signed_amount`` coverage, however,
+        is a canonical property of the converted documents actually in
+        Elasticsearch: the converter derives signed_amount for Income and
+        Expense rows even when the source has no signed-amount column,
+        and Transfer rows may or may not carry one.  This tool queries
+        the dataset's live alias to measure actual value coverage and
+        updates the stored profile so tool/prompt guards reflect the
+        canonical data the tools will really see.
+
+        Safe to run repeatedly; idempotent.  Requires the dataset to
+        have a current alias target (a completed ingestion).
+
+        Args:
+            dataset_id: The dataset to recompute.
+
+        Returns:
+            JSON with the updated per-tool / per-prompt statuses.
+        """
+        mgr = _manager()
+        try:
+            ds = mgr.get_dataset(dataset_id)
+        except DatasetNotFound:
+            return _to_json({"error": f"dataset {dataset_id!r} not found"})
+
+        if not ds.active_alias:
+            return _to_json({
+                "error": "no active alias",
+                "message": (
+                    "Dataset has not been ingested (no active alias). "
+                    "Ingest it first, then recompute capabilities."
+                ),
+            })
+
+        # 1. Query live coverage from the indexed documents.
+        #    filter(doc_count) gives the per-type population;
+        #    value_count(signed_amount) gives how many rows actually
+        #    carry a value.  Coverage per type:
+        #      "all"     -> signed_count == pop (or pop == 0)
+        #      "partial" -> 0 < signed_count < pop
+        #      "none"    -> signed_count == 0 and pop > 0
+        from financial_mcp.es_client import ElasticsearchQueryError
+
+        coverage_query: dict = {
+            "size": 0,
+            "aggs": {
+                f"pop_{t}": {"filter": {"term": {"type": t}}}
+                for t in ("Income", "Expense", "Transfer")
+            } | {
+                f"sc_{t}": {
+                    "filter": {"term": {"type": t}},
+                    "aggs": {"count": {"value_count": {"field": "signed_amount"}}},
+                }
+                for t in ("Income", "Expense", "Transfer")
+            },
+        }
+        try:
+            data = await query_elasticsearch(coverage_query, alias=ds.active_alias)
+        except ElasticsearchQueryError as e:
+            return _to_json({"error": f"coverage query failed: {e.reason}"})
+
+        def _cov_for(t: str) -> str:
+            pop = data["aggregations"].get(f"pop_{t}", {}).get("doc_count", 0)
+            sc = data["aggregations"].get(f"sc_{t}", {}).get("count", {})
+            scv = sc.get("value", 0) or 0
+            if pop == 0:
+                return "all"  # vacuous: empty population
+            if scv == 0:
+                return "none"
+            return "all" if scv >= pop else "partial"
+
+        signed_coverage = {t: _cov_for(t) for t in ("Income", "Expense", "Transfer")}
+
+        # 2. Recompute the profile via the manager's supported flow,
+        #    passing the live-ES signed_amount coverage measured above.
+        try:
+            cap = mgr.recompute_capabilities(ds.dataset_id, signed_coverage=signed_coverage)
+        except ValueError as e:
+            return _to_json({"error": "no stored column_mapping", "message": str(e)})
+        return _to_json({
+            "dataset_id": ds.dataset_id,
+            "signed_coverage": signed_coverage,
+            "tools": {k: v.model_dump() for k, v in cap.tools.items()},
+            "prompts": {k: v.model_dump() for k, v in cap.prompts.items()},
         })
 
     @mcp.tool()

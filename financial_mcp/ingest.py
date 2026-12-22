@@ -225,6 +225,11 @@ class IngestResult:
     bulk_failed: int = 0
     error: Optional[str] = None
 
+    # F-054: post-conversion signed_amount coverage per transaction type
+    # ({"Income": "all", "Expense": "all", "Transfer": "none"} etc.).
+    # None when no converted documents were produced.
+    signed_coverage: Optional[Dict[str, str]] = None
+
     # Stages that ran cleanly.
     stages: List[str] = field(default_factory=list)
 
@@ -1302,6 +1307,13 @@ def ingest_dataset_csv(
             raise ValueError(f"Duplicate transaction_id in source data: {tid}")
         seen.add(tid)
 
+    # F-054: post-conversion signed_amount coverage — the canonical signal
+    # for the dataset's "signed_amount" capability.  Computed on the same
+    # document list that is validated and indexed, so it reflects exactly
+    # what the tools will see.
+    from financial_mcp.schema.coverage import compute_post_conversion_coverage
+    _signed_coverage = compute_post_conversion_coverage(docs)
+
     # Build a JSON payload and run the staging workflow via the existing
     # dataset-aware path by writing to a temp file that _load_dataset_documents
     # can read.  This keeps the alias-switch, bulk, and rollback logic in
@@ -1354,6 +1366,33 @@ def ingest_dataset_csv(
             "currency": stats["currency"],
             "allow_subunit": stats["allow_subunit"],
         }
+        result.signed_coverage = _signed_coverage
+        # F-054: persist the canonical post-conversion capability profile.
+        # The source-only profile computed before conversion can understate
+        # the signed_amount capability when the converter derives it.  The
+        # supported post-normalization step is recompute_capabilities; when
+        # a dataset_id is given, running it here keeps the stored profile
+        # accurate without requiring a separate re-ingest call.
+        if dataset_id:
+            try:
+                from financial_mcp.datasets.manager import DatasetManager
+                _mgr = DatasetManager()
+                _ds = _mgr.get_dataset(dataset_id)
+                if _ds.active_alias:
+                    _ds.capability_profile = _mgr.recompute_capabilities(
+                        dataset_id,
+                        signed_coverage=_signed_coverage,
+                    )
+                    _mgr.update_dataset(_ds)
+            except Exception:
+                # Capability persistence is best-effort: the ingest
+                # succeeded; the profile can be corrected later via
+                # the recompute_capabilities MCP tool.
+                logging.warning(
+                    "F-054: failed to persist post-conversion capability "
+                    "profile for dataset %s",
+                    dataset_id, exc_info=True,
+                )
         return result
     finally:
         os.unlink(tmp_path)
