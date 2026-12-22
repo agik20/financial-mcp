@@ -170,6 +170,8 @@ class DatasetManager:
             ingestion_id,
             "completed" if success else "failed",
             error,
+            staging_index=active_index if success else None,
+            document_count=doc_count if success else None,
         )
         ds = self.get_dataset(dataset_id)
         if success:

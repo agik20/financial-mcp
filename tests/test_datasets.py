@@ -395,3 +395,29 @@ class TestRegistrationLifecycleStates:
                                active_index="stg", active_alias="a", doc_count=5)
         assert mgr.get_dataset(ds.dataset_id).status == "active"
 
+
+class TestHistoryBackfill:
+    """§5 audit: complete_ingestion backfills the history row's
+    staging_index/document_count from its own arguments, so a CLI/
+    script ingest that began with empty values stays auditable."""
+
+    def test_success_backfills_history_row(self, mgr):
+        ds = mgr.create_dataset("H1", source_filename="f.csv")
+        mgr.mark_validated(ds.dataset_id)
+        ing = mgr.begin_ingestion(ds.dataset_id, "f.csv", "h", "", None, 0)
+        mgr.complete_ingestion(ds.dataset_id, ing, True,
+                               active_index="stg-real", active_alias="a", doc_count=1200)
+        rec = mgr.ingestion_history(ds.dataset_id)[0]
+        assert rec.staging_index == "stg-real"
+        assert rec.document_count == 1200
+
+    def test_failure_does_not_backfill(self, mgr):
+        ds = mgr.create_dataset("H2", source_filename="f.csv")
+        mgr.mark_validated(ds.dataset_id)
+        ing = mgr.begin_ingestion(ds.dataset_id, "f.csv", "h", "", None, 0)
+        mgr.complete_ingestion(ds.dataset_id, ing, False, error="boom")
+        rec = mgr.ingestion_history(ds.dataset_id)[0]
+        assert rec.staging_index == ""
+        assert rec.document_count == 0
+        assert rec.error_message == "boom"
+

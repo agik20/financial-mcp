@@ -316,12 +316,21 @@ class DatasetRepository:
         ingestion_id: str,
         status: str,
         error_message: Optional[str] = None,
+        staging_index: Optional[str] = None,
+        document_count: Optional[int] = None,
     ) -> None:
+        sets = ["status=?", "error_message=?", "completed_at=?"]
+        params: List[Any] = [status, error_message, _utcnow()]
+        if status == "completed" and staging_index:
+            sets.append("staging_index=?")
+            params.append(staging_index)
+        if status == "completed" and document_count is not None:
+            sets.append("document_count=?")
+            params.append(document_count)
+        params.append(ingestion_id)
         self.conn.execute(
-            """UPDATE ingestion_history
-               SET status=?, error_message=?, completed_at=?
-               WHERE ingestion_id=?""",
-            (status, error_message, _utcnow(), ingestion_id),
+            f"UPDATE ingestion_history SET {', '.join(sets)} WHERE ingestion_id=?",
+            tuple(params),
         )
         self.conn.commit()
 

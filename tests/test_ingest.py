@@ -2088,6 +2088,66 @@ def _bypass_worker(worker_id, alias_state_path, result_path, barrier):
                 "pid": os.getpid()}, open(result_path, "w"))
 
 
+
+class TestCliAllowSubunitFlag:
+    """F-058 CLI: --allow-subunit omitted must mean 'use persisted value'
+    (not 'explicit False'); --no-allow-subunit is the explicit False."""
+
+    def _patch_pipelines(self, monkeypatch, seen):
+        import financial_mcp.ingest as mod
+        def fake_csv(path, dsid, **kw):
+            seen["csv"] = kw
+            r = mod.IngestResult()
+            r.success = True
+            return r
+        def fake_run(path, *, dataset_id=None, allow_subunit=None):
+            seen["run"] = {"dataset_id": dataset_id, "allow_subunit": allow_subunit}
+            r = mod.IngestResult()
+            r.success = True
+            return r
+        monkeypatch.setattr(mod, "ingest_dataset_csv", fake_csv)
+        monkeypatch.setattr(mod, "run_ingest", fake_run)
+
+    def test_csv_omitted_flag_with_dataset_uses_persisted(self, monkeypatch, capsys):
+        seen: dict = {}
+        self._patch_pipelines(monkeypatch, seen)
+        monkeypatch.setattr("sys.argv", ["x", "--csv",
+                                         "--dataset-id", "ds_x",
+                                         "--data-path", "f.csv"])
+        import financial_mcp.ingest as mod
+        mod.main()
+        assert seen["csv"]["allow_subunit"] is None
+
+    def test_csv_omitted_flag_no_dataset_defaults_false(self, monkeypatch):
+        seen: dict = {}
+        self._patch_pipelines(monkeypatch, seen)
+        monkeypatch.setattr("sys.argv", ["x", "--csv", "--data-path", "f.csv"])
+        import financial_mcp.ingest as mod
+        mod.main()
+        assert seen["csv"]["allow_subunit"] is False
+
+    def test_no_flag_explicit_false_with_dataset(self, monkeypatch):
+        seen: dict = {}
+        self._patch_pipelines(monkeypatch, seen)
+        monkeypatch.setattr("sys.argv", ["x", "--csv",
+                                         "--dataset-id", "ds_x",
+                                         "--data-path", "f.csv",
+                                         "--no-allow-subunit"])
+        import financial_mcp.ingest as mod
+        mod.main()
+        assert seen["csv"]["allow_subunit"] is False
+
+    def test_json_path_omitted_with_dataset_uses_persisted(self, monkeypatch):
+        seen: dict = {}
+        self._patch_pipelines(monkeypatch, seen)
+        monkeypatch.setattr("sys.argv", ["x",
+                                         "--dataset-id", "ds_x",
+                                         "--data-path", "f.json"])
+        import financial_mcp.ingest as mod
+        mod.main()
+        assert seen["run"]["allow_subunit"] is None
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
 

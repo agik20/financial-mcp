@@ -1659,10 +1659,17 @@ def main() -> None:
     parser.add_argument(
         "--allow-subunit",
         action="store_true",
-        default=False,
+        default=None,
         help="Explicit allow_subunit override.  F-058: when a dataset_id "
              "is given and this disagrees with the persisted value, the "
              "run is rejected (ConfigMismatchError).",
+    )
+    parser.add_argument(
+        "--no-allow-subunit",
+        dest="allow_subunit",
+        action="store_false",
+        help="Explicit allow_subunit=False override (same mismatch rules "
+             "as --allow-subunit).",
     )
     args = parser.parse_args()
 
@@ -1670,7 +1677,7 @@ def main() -> None:
 
     # F-058 precedence: when a dataset_id is present the persisted config
     # wins; explicit overrides that disagree are rejected.  Without a
-    # dataset_id, explicit flags stand.
+    # dataset_id, an omitted flag falls back to the legacy default (False).
     if args.csv:
         from financial_mcp.ingest import ingest_dataset_csv as _csv_pipeline
         try:
@@ -1678,7 +1685,10 @@ def main() -> None:
                 args.data_path,
                 args.dataset_id,
                 currency=args.currency or None,
-                allow_subunit=args.allow_subunit or None,
+                allow_subunit=(
+                    args.allow_subunit if args.allow_subunit is not None
+                    else (False if not args.dataset_id else None)
+                ),
             )
         except ConfigMismatchError as e:
             print(f"FAIL {e}")
@@ -1687,7 +1697,10 @@ def main() -> None:
         result = run_ingest(
             args.data_path,
             dataset_id=args.dataset_id,
-            allow_subunit=args.allow_subunit or None,
+            allow_subunit=(
+                args.allow_subunit if args.allow_subunit is not None
+                else (False if not args.dataset_id else None)
+            ),
         )
     if result.success:
         print(

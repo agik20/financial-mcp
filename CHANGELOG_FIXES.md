@@ -2,6 +2,20 @@
 
 Terbaru di atas, terlama di bawah.
 
+### Fix #43 — F-062/CLI-FLAG/§5: CLI `--allow-subunit` ambiguous default + B/C-only registration + ingestion-history backfill
+
+| | |
+|---|---|
+| Tanggal | 2026-12-22 |
+| File | `financial_mcp/ingest.py`, `financial_mcp/datasets/manager.py`, `financial_mcp/datasets/repository.py`, `scripts/register_bc_only.py` (baru), `tests/test_ingest.py`, `tests/test_datasets.py` |
+| Masalah | (1) CLI `--allow-subunit` default `False` tidak bisa membedakan "flag tidak diberikan" dari "False eksplisit" — untuk dataset dengan persisted `allow_subunit=True` (Dataset B), omit flag justru mengirim `False` eksplisit → `ConfigMismatchError` menolak run; satu-satunya cara ingest B via CLI lama adalah `--allow-subunit`, yang untuk dataset persist `False` (Dataset C) selalu salah. (2) Tidak ada jalur registrasi+ingest B/C-only: `register_reference_datasets.py` memproses ketiga dataset dan re-ingest Dataset A (dilindungi analisis). (3) `complete_ingestion` tidak backfill `staging_index`/`document_count` ke history row — semua row selesai selalu `staging_index="" document_count=0`, sehingga `reconcile_stuck_ingestions` buta secara struktural terhadap dataset yang mulai dengan `begin_ingestion(staging_index="")`. |
+| Akar | (1) `argparse store_true default=False` tidak punya nilai "belum diset"; `main()` memakai `args.allow_subunit or None` yang memetakan `False→None` dan `True→True` (asymmetric). (2) Audit pre-execution (§4) menspesifikasikan script minimal yang belum ada. (3) `repo.complete_ingestion` hanya update `status/error_message/completed_at` (repository.py:313-325 pre-fix). |
+| Fix | (1) `--allow-subunit` default jadi `None` + flag baru `--no-allow-subunit` (`store_false`); `main()` mengirim `None` saat flag omitted (persisted config menang) dan `False` eksplisit hanya untuk non-dataset path atau `--no-allow-subunit`. (2) `scripts/register_bc_only.py`: register B (`Data_Finance_6_Bulan.csv`, `allow_subunit=True`) + C (`Financ - Transactions.csv`, `False`) via `create_dataset` (idempotent by `source_filename`), persist `column_mapping`+`capability_profile`, lalu ingest sekuensial via `ingest_dataset_csv` dibungkus `begin_ingestion`/`complete_ingestion` (C hanya jalan jika B sukses; `--dry-run`/`--skip-ingest` hanya SQLite). Dataset A tidak pernah muncul di skrip. (3) `manager.complete_ingestion` meneruskan `staging_index`/`document_count` ke `repo.complete_ingestion`, yang melakukan UPDATE backfill hanya saat `status="completed"`. |
+| Verifikasi | `pytest tests/ --ignore=tests/test_converter.py -q` → **791 passed, 0 failed** (+6 test baru: `TestCliAllowSubunitFlag` ×4, `TestHistoryBackfill` ×2). `mypy financial_mcp/ingest.py financial_mcp/datasets/manager.py financial_mcp/datasets/repository.py scripts/register_bc_only.py` → 0 error. Smoke: `scripts/register_bc_only.py` import bersih; `DATASETS` berisi B+C saja. Ingest live B/C belum dijalankan (butuh approval user + ES live). |
+| Pelajaran | (a) Flag boolean CLI dengan persisted-config fallback harus punya nilai ketiga (None) — `default=False` membuat "omitted" tidak terdeteksi dan memicu `ConfigMismatchError` palsu. (b) Jalur registrasi parsial (subset dataset) tidak bisa di-derive dari skrip all-in-one; dataset terproteksi harus di-hard-exclude secara eksplisit, bukan di-skip kondisional. (c) History row dengan `staging_index=""` membuat auto-recovery `reconcile_stuck_ingestions` ambigu selamanya — backfill saat completion adalah perbaikan paling kecil yang mempertahankan auditability. |
+| Log Keyword | F-062, CLI allow-subunit ambiguous, --no-allow-subunit, ConfigMismatchError persisted, register_bc_only, B/C-only, Dataset A protected, history backfill, complete_ingestion staging_index document_count, 791 passed |
+| Deploy | PENDING: (1) approval user untuk menjalankan ingest live B/C, (2) `python scripts/register_bc_only.py` (register+ingest), Dataset A tidak tersentuh. Skrip idempotent: re-run reuse dataset ID yang ada. |
+
 ### Fix #42 — F-061: Double ACTIVE transition crash + ingestion_history column-shift INSERT bug
 
 | | |
