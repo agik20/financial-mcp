@@ -12,6 +12,12 @@ Covers:
   F-056  income_source field in time-series response; coverage-aware fallback
          per bucket, no partial sums, no mixing
   F-057  top spending categories rank Expense documents only
+  F-058  persisted dataset configuration is authoritative for ingestion;
+         explicit overrides that disagree are rejected
+  F-059  tx_count (document count) is separated from cashflow_tx_count
+  F-060  one authoritative post-ingestion capability recomputation flow;
+         ingest success is preserved and reported separately from any
+         capability-update failure
 """
 
 import json
@@ -142,8 +148,9 @@ class TestTimeSeriesTxCountAndIncomeSource:
         key, income_sum=0, income_amount_sum=0,
         expense_sum=0, income_doc_count=0, expense_doc_count=0,
         income_signed_count=0,
+        doc_count=None,  # F-059: explicit bucket doc_count; None = legacy
     ):
-        return {
+        b: dict = {
             "key_as_string": key,
             "total_expense": {"sum": {"value": expense_sum}},
             "total_income": {
@@ -154,6 +161,9 @@ class TestTimeSeriesTxCountAndIncomeSource:
             "expense_tx_count": {"doc_count": expense_doc_count},
             "income_signed_count": {"count": {"value": income_signed_count}},
         }
+        if doc_count is not None:
+            b["doc_count"] = doc_count
+        return b
 
     async def _run(self, mcp, monkeypatch, buckets, params):
         import financial_mcp.tools.transactions as mod
@@ -186,8 +196,10 @@ class TestTimeSeriesTxCountAndIncomeSource:
         row = result["data"][0]
         assert row["total_income"] == 1000
         assert row["income_source"] == "signed_amount"
-        # F-053: tx_count = income + expense doc counts
+        # F-059: legacy fake has no bucket doc_count -> tx_count falls back
+        # to income + expense doc counts; cashflow_tx_count is the same.
         assert row["tx_count"] == 9
+        assert row["cashflow_tx_count"] == 9
         assert row["net"] == 700
 
     @pytest.mark.asyncio
@@ -240,16 +252,23 @@ class TestTimeSeriesTxCountAndIncomeSource:
     async def test_income_type_filter_counts_income_only(
         self, mcp, monkeypatch
     ):
+        # F-059: with an explicit bucket doc_count, tx_count is the bucket
+        # doc_count (all documents matching the query filters); for
+        # type=Income that's the Income documents.  cashflow_tx_count is
+        # the pre-F-059 "cashflow transactions" semantics.
         buckets = [self._bucket(
             "2026-01-01",
             income_sum=1000, income_doc_count=5, income_signed_count=5,
             expense_sum=300, expense_doc_count=4,
+            doc_count=5,
         )]
         result, _ = await self._run(
             mcp, monkeypatch, buckets,
             QueryTransactionParams(aggregation="daily", type="Income"),
         )
-        assert result["data"][0]["tx_count"] == 5
+        row = result["data"][0]
+        assert row["tx_count"] == 5
+        assert row["cashflow_tx_count"] == 5
 
     @pytest.mark.asyncio
     async def test_expense_type_filter_counts_expense_only(
@@ -259,12 +278,15 @@ class TestTimeSeriesTxCountAndIncomeSource:
             "2026-01-01",
             income_sum=1000, income_doc_count=5, income_signed_count=5,
             expense_sum=300, expense_doc_count=4,
+            doc_count=4,
         )]
         result, _ = await self._run(
             mcp, monkeypatch, buckets,
             QueryTransactionParams(aggregation="daily", type="Expense"),
         )
-        assert result["data"][0]["tx_count"] == 4
+        row = result["data"][0]
+        assert row["tx_count"] == 4
+        assert row["cashflow_tx_count"] == 4
 
     @pytest.mark.asyncio
     async def test_query_uses_amount_count_not_signed_count_proxy(

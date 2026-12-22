@@ -152,12 +152,17 @@ def register_transaction_tools(mcp: FastMCP) -> None:
           missing data.
         * ``net``            -- ``total_income - total_expense``;
           Transfer transactions are **excluded** from the net figure.
-        * ``tx_count``       -- number of *cashflow* transactions in the
-          bucket (F-053): Income + Expense documents without a type
+        * ``tx_count``       -- number of documents matching the query
+          filters in the bucket (F-059): the ``date_histogram`` bucket
+          ``doc_count``.  For ``type="Transfer"`` this is the number of
+          Transfer documents — Transfer is no longer forced to 0.
+        * ``cashflow_tx_count`` -- number of *cashflow* transactions in
+          the bucket (F-053): Income + Expense documents without a type
           filter, or that type when ``type`` is set.  ``type="Transfer"``
           yields 0 — a Transfer is not a cashflow transaction.  Never a
           proxy via ``value_count(signed_amount)``; consistent across
           datasets where Transfer signed_amount is null or populated.
+          Backward-compatible alias of the pre-F-059 ``tx_count``.
         * ``income_source``  -- ``"signed_amount"`` when the period's
           Income population is fully covered; ``"amount"`` when the
           fallback is used.  Per-period, because coverage can vary
@@ -315,28 +320,47 @@ def register_transaction_tools(mcp: FastMCP) -> None:
                             b["total_income"]["sum"]["value"], "total_income"
                         )
                         income_source = "signed_amount"
-                    # F-053: tx_count = cashflow transaction count.
+                    # F-059: tx_count = all documents matching the query
+                    # filters in this bucket — the date_histogram bucket
+                    # doc_count.  For type="Transfer" this is the number
+                    # of Transfer documents (no longer forced to 0).
+                    #
+                    # Fallback: when the ES response does not carry the
+                    # bucket doc_count (e.g. a test fake that returns only
+                    # the sub-aggregations), fall back to
+                    # income_doc_count + expense_doc_count so legacy
+                    # fixtures keep working.  A real ES response always
+                    # carries doc_count on a date_histogram bucket.
+                    if "doc_count" in b:
+                        tx_count = coerce_count(b["doc_count"], "tx_count")
+                    else:
+                        tx_count = income_doc_count + coerce_count(
+                            b["expense_tx_count"]["doc_count"],
+                            "tx_count",
+                        )
+                    # F-053: cashflow_tx_count = cashflow transaction
+                    # count.  Transfer never contributes:
                     #   type="Income"   -> Income documents only
                     #   type="Expense"  -> Expense documents only
                     #   type="Transfer" -> 0 (Transfer is not a cashflow
                     #     transaction and never enters this count)
                     #   no type filter   -> Income + Expense documents
-                    # The documented preferred behavior: "number of
-                    # cashflow transactions".  Equivalent logical
-                    # populations (same Income/Expense rows) produce
-                    # identical counts regardless of how Transfer
-                    # signed_amount is represented.
+                    # Equivalent logical populations (same Income/Expense
+                    # rows) produce identical counts regardless of how
+                    # Transfer signed_amount is represented.
                     if params.type == "Income":
-                        tx_count = income_doc_count
+                        cashflow_tx_count = income_doc_count
                     elif params.type == "Expense":
-                        tx_count = coerce_count(
-                            b["expense_tx_count"]["doc_count"], "tx_count"
+                        cashflow_tx_count = coerce_count(
+                            b["expense_tx_count"]["doc_count"],
+                            "cashflow_tx_count",
                         )
                     elif params.type == "Transfer":
-                        tx_count = 0
+                        cashflow_tx_count = 0
                     else:
-                        tx_count = income_doc_count + coerce_count(
-                            b["expense_tx_count"]["doc_count"], "tx_count"
+                        cashflow_tx_count = income_doc_count + coerce_count(
+                            b["expense_tx_count"]["doc_count"],
+                            "cashflow_tx_count",
                         )
                     result.append(
                         {
@@ -345,6 +369,7 @@ def register_transaction_tools(mcp: FastMCP) -> None:
                             "total_income": ti,
                             "net": ti - te,
                             "tx_count": tx_count,
+                            "cashflow_tx_count": cashflow_tx_count,
                             "income_source": income_source,
                         }
                     )

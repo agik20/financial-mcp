@@ -30,7 +30,13 @@ REFERENCE_DATASETS = [
 ]
 
 
-def csv_to_canonical_json(path: str, currency: str, dataset_id: str = "") -> list[dict]:
+def csv_to_canonical_json(
+    path: str,
+    currency: str,
+    dataset_id: str = "",
+    *,
+    allow_subunit: bool = False,
+) -> list[dict]:
     """Read the CSV, auto-map its columns, and emit canonical documents."""
     fp = profile_file(path)
     mapping = auto_map(fp)
@@ -50,7 +56,9 @@ def csv_to_canonical_json(path: str, currency: str, dataset_id: str = "") -> lis
             canonical = apply_mapping(raw, mapping)
 
             tx_date = normalize_date(canonical.get("transaction_date"))
-            amount = normalize_amount(canonical.get("amount"))
+            amount = normalize_amount(
+                canonical.get("amount"), allow_subunit=allow_subunit
+            )
             tx_type = normalize_type(canonical.get("transaction_type"))
 
             if tx_date is None or amount is None or tx_type is None:
@@ -120,15 +128,26 @@ def main() -> None:
             print(f"[skip] {name!r} not registered; run register script first")
             continue
 
-        docs = csv_to_canonical_json(path, currency, dataset_id=ds.dataset_id)
+        # F-058: the persisted dataset record is authoritative — use its
+        # currency and allow_subunit for the conversion and the ES
+        # mapping; the reference table's currency is only the default
+        # for datasets not yet registered.
+        docs = csv_to_canonical_json(
+            path, ds.currency, dataset_id=ds.dataset_id,
+            allow_subunit=ds.allow_subunit,
+        )
         print(f"[ok] {name!r}: {len(docs)} canonical documents  "
-              f"dataset_id={ds.dataset_id}")
+              f"dataset_id={ds.dataset_id} "
+              f"currency={ds.currency} allow_subunit={ds.allow_subunit}")
 
         if args.dry_run:
             print(f"     [dry-run] skipping ES ingestion")
             continue
 
         # Write docs to a temp JSON file, then run the dataset ingest.
+        # run_ingest re-resolves the same persisted configuration
+        # (F-058) and runs the authoritative capability recomputation
+        # (F-060).
         import financial_mcp.ingest as ing
         with tempfile.NamedTemporaryFile(
             mode="w", suffix=".json", delete=False, encoding="utf-8"
@@ -140,6 +159,8 @@ def main() -> None:
         if result.success:
             print(f"     [ok] ingested {result.indexed_docs} docs  "
                   f"staging={result.staging_index}  alias->staging")
+            if result.capability_recomputation:
+                print(f"     capability: {result.capability_recomputation}")
         else:
             print(f"     [fail] {result.error}")
             sys.exit(1)

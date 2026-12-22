@@ -32,6 +32,7 @@ def register_dataset_tools(mcp: FastMCP) -> None:
         description: str = "",
         source_filename: str = "",
         currency: str = "IDR",
+        allow_subunit: bool = False,
     ) -> str:
         """Register a new dataset.
 
@@ -48,6 +49,14 @@ def register_dataset_tools(mcp: FastMCP) -> None:
             currency: ISO currency code.  Defaults to ``IDR``.  Do not
                 omit — the currency must be explicitly documented per
                 dataset; it is never inferred from the CSV.
+            allow_subunit: F-058: when True the dataset's ES index uses
+                ``scaled_float`` for monetary fields (sub-unit precision,
+                e.g. 15907.28); when False the default ``long`` mapping
+                is used.  This value is persisted and authoritative for
+                future ingestion runs; changing it later requires a
+                deliberate ``update_dataset`` call followed by a
+                re-ingest (an existing index's mapping is not retroactively
+                altered).
 
         Returns:
             JSON with the new dataset's full metadata including its
@@ -59,6 +68,7 @@ def register_dataset_tools(mcp: FastMCP) -> None:
             description=description,
             source_filename=source_filename or None,
             currency=currency,
+            allow_subunit=allow_subunit,
         )
         return _to_json({
             "created": True,
@@ -67,6 +77,7 @@ def register_dataset_tools(mcp: FastMCP) -> None:
                 "dataset_name": ds.dataset_name,
                 "status": ds.status,
                 "currency": ds.currency,
+                "allow_subunit": ds.allow_subunit,
                 "created_at": ds.created_at,
             },
             "message": (
@@ -97,6 +108,7 @@ def register_dataset_tools(mcp: FastMCP) -> None:
                     "dataset_name": d.dataset_name,
                     "status": d.status,
                     "currency": d.currency,
+                    "allow_subunit": d.allow_subunit,
                     "document_count": d.document_count,
                     "active_alias": d.active_alias,
                     "last_ingested_at": d.last_ingested_at,
@@ -133,6 +145,7 @@ def register_dataset_tools(mcp: FastMCP) -> None:
                 "source_filename": ds.source_filename,
                 "file_path": ds.file_path,
                 "currency": ds.currency,
+                "allow_subunit": ds.allow_subunit,
                 "column_mapping": ds.column_mapping,
                 "active_index": ds.active_index,
                 "active_alias": ds.active_alias,
@@ -226,17 +239,26 @@ def register_dataset_tools(mcp: FastMCP) -> None:
         name: str = "",
         description: str = "",
         currency: str = "",
+        allow_subunit: Optional[bool] = None,
     ) -> str:
         """Update mutable fields on an existing dataset.
 
-        Only non-empty arguments are applied; empty strings are ignored
-        so the call is safe to use with partial updates.
+        Only non-empty arguments are applied; empty/None values are
+        ignored so the call is safe to use with partial updates.
 
         Args:
             dataset_id: The dataset to update.
             name: New dataset name (applied when non-empty).
             description: New description (applied when non-empty).
             currency: New currency code (applied when non-empty).
+            allow_subunit: F-058: explicit configuration update — applied
+                when not None.  WARNING: changing this flag does NOT
+                retroactively alter an existing index's ES mapping.  To
+                apply a new value to the live index, re-ingest the dataset
+                after the update (``run_ingest`` / reference script / CSV
+                pipeline); until then the next ingestion will use the new
+                value and SQLite will be consistent with the new index,
+                while the old index keeps its old mapping.
 
         Returns:
             JSON with the updated dataset.
@@ -252,12 +274,15 @@ def register_dataset_tools(mcp: FastMCP) -> None:
             ds.description = description
         if currency:
             ds.currency = currency
+        if allow_subunit is not None:
+            ds.allow_subunit = allow_subunit
         mgr.update_dataset(ds)
         return _to_json({
             "updated": True,
             "dataset_id": ds.dataset_id,
             "dataset_name": ds.dataset_name,
             "currency": ds.currency,
+            "allow_subunit": ds.allow_subunit,
         })
 
     @mcp.tool()

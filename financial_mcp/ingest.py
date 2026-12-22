@@ -230,6 +230,16 @@ class IngestResult:
     # None when no converted documents were produced.
     signed_coverage: Optional[Dict[str, str]] = None
 
+    # F-058: structured configuration resolution report.
+    # {"currency": ..., "allow_subunit": ..., "source": "persisted"|"explicit"}
+    # Set when *dataset_id* is supplied; None on the legacy global path.
+    config_resolution: Optional[Dict[str, Any]] = None
+
+    # F-060: outcome of the automatic post-ingestion capability
+    # recomputation: "ok", "failed: <reason>", or "skipped: <reason>".
+    # None when no dataset_id was supplied.
+    capability_recomputation: Optional[str] = None
+
     # Stages that ran cleanly.
     stages: List[str] = field(default_factory=list)
 
@@ -344,6 +354,97 @@ def _existing_index_names(client: Elasticsearch) -> set:
         return set(resp.keys())
     except es_exceptions.NotFoundError:
         return set()
+
+
+class ConfigMismatchError(ValueError):
+    """F-058: explicit CLI argument disagrees with the dataset's persisted
+    configuration.  Deliberate configuration changes must go through the
+    dataset record first (``update_dataset``), never via a silent override
+    that would diverge SQLite metadata from the ES mapping."""
+
+
+def _dataset_manager():
+    """Indirection for the default :class:`DatasetManager` so tests can
+    point the ingestion flows at a temporary SQLite database.  The real
+    implementation always returns the default manager (no arguments)."""
+    from financial_mcp.datasets.manager import DatasetManager
+    return DatasetManager()
+
+
+def _run_capability_recomputation(dataset_id: str) -> str:
+    """F-060: one authoritative post-ingestion capability update.
+
+    Measures ``signed_amount`` coverage from the actual documents now
+    active on the dataset's alias (canonical post-conversion coverage,
+    not source-column presence), then calls
+    :meth:`DatasetManager.recompute_capabilities` and persists the
+    profile.
+
+    Returns a structured outcome string: ``"ok"``,
+    ``"failed: <reason>"`` (ingestion success is preserved and the
+    failure is explicitly reported), or ``"skipped: <reason>"``.
+    """
+    from financial_mcp.datasets.manager import DatasetNotFound
+    from financial_mcp.es_client import create_es_client
+
+    try:
+        mgr = _dataset_manager()
+        ds = mgr.get_dataset(dataset_id)
+    except DatasetNotFound:
+        return f"skipped: dataset {dataset_id!r} not found"
+
+    alias = ds.active_alias
+    if not alias:
+        return "skipped: no active alias"
+
+    # 1. Measure coverage from the live canonical documents via the
+    # synchronous client (run_ingest is sync; the async
+    # query_elasticsearch wrapper is unavailable here).  Per-type filter
+    # aggs — the same shape the recompute_capabilities MCP tool uses, so
+    # the manual flow and the automatic flow can never diverge.
+    client = create_es_client()
+    if client is None:
+        return "failed: could not connect to Elasticsearch"
+    try:
+        resp = client.search(index=alias, body={
+            "size": 0,
+            "aggs": {
+                **{f"pop_{t}": {"filter": {"term": {"type": t}}}
+                   for t in ("Income", "Expense", "Transfer")},
+                **{f"sc_{t}": {
+                        "filter": {"term": {"type": t}},
+                        "aggs": {"count": {
+                            "value_count": {"field": "signed_amount"}}},
+                   } for t in ("Income", "Expense", "Transfer")},
+            },
+        })
+        body = resp.body if hasattr(resp, "body") else resp
+
+        def _cov(t: str) -> str:
+            aggs = body.get("aggregations", {})
+            pop = (aggs.get(f"pop_{t}") or {}).get("doc_count", 0) or 0
+            scv = ((aggs.get(f"sc_{t}") or {}).get("count") or {}).get(
+                "value", 0) or 0
+            if pop == 0:
+                return "all"  # vacuous: empty population
+            if scv == 0:
+                return "none"
+            return "all" if scv >= pop else "partial"
+
+        signed_coverage = {t: _cov(t) for t in ("Income", "Expense", "Transfer")}
+
+        # 2. Recompute + persist via the supported manager flow.
+        mgr.recompute_capabilities(dataset_id, signed_coverage=signed_coverage)
+        return "ok"
+    except Exception as e:  # noqa: BLE001 — report, never fail the ingest
+        logger.warning(
+            "F-060: capability recomputation failed for dataset %s: %s",
+            dataset_id, e, exc_info=True,
+        )
+        return f"failed: {e}"
+    finally:
+        if hasattr(client, "close"):
+            client.close()
 
 
 # ---------------------------------------------------------------------------
@@ -748,7 +849,7 @@ def run_ingest(
     data_path: str = DATA_FILE_PATH,
     *,
     dataset_id: Optional[str] = None,
-    allow_subunit: bool = False,
+    allow_subunit: Optional[bool] = None,
 ) -> IngestResult:
     """Execute the full staging ingestion workflow.
 
@@ -766,14 +867,64 @@ def run_ingest(
     document is validated against the dataset's configured currency via
     :func:`validate_dataset_doc`.  Without a dataset the legacy global
     alias + ``validate_transaction`` path runs unchanged.
+
+    Configuration precedence (F-058): when *dataset_id* is given, the
+    dataset's persisted configuration (currency, allow_subunit) is
+    authoritative.  An explicit *allow_subunit* argument that disagrees
+    with the persisted value is rejected with :class:`ConfigMismatchError`
+    before Elasticsearch is touched — deliberately updating the dataset
+    record via the ``update_dataset`` tool is the only supported way to
+    change the mapping; SQLite metadata and the ES mapping can never
+    silently diverge.  The resolution is reported in
+    :attr:`IngestResult.config_resolution`.
+
+    Capability lifecycle (F-060): after the alias switch and final
+    verification succeed, :func:`recompute_capabilities` is run once
+    against the newly active alias and its outcome is reported in
+    :attr:`IngestResult.capability_recomputation`.  A failure here does
+    not roll back the ingestion; the result carries both outcomes.
     """
+    from financial_mcp.datasets.manager import DatasetNotFound
+
     result = IngestResult()
     dataset_currency = ""
     if dataset_id:
+        # F-058: resolve the authoritative persisted configuration before
+        # touching Elasticsearch; unknown dataset IDs fail here, pre-ES.
+        mgr = _dataset_manager()
+        try:
+            ds = mgr.get_dataset(dataset_id)
+        except DatasetNotFound:
+            result.error = (
+                f"unknown dataset_id {dataset_id!r} — "
+                "rejected before Elasticsearch"
+            )
+            logger.error(result.error)
+            return result
+        dataset_currency = ds.currency
+        explicit = allow_subunit is not None
+        if explicit and allow_subunit is not ds.allow_subunit:
+            result.error = (
+                f"allow_subunit mismatch: persisted={ds.allow_subunit} "
+                f"but caller passed {allow_subunit!r} for dataset "
+                f"{dataset_id!r} — rejected; update the dataset record "
+                "(update_dataset tool) first, then re-ingest"
+            )
+            logger.error(result.error)
+            return result
+        if not explicit:
+            allow_subunit = ds.allow_subunit
+        result.config_resolution = {
+            "currency": dataset_currency,
+            "allow_subunit": allow_subunit,
+            "source": "explicit" if explicit else "persisted",
+        }
         alias = dataset_alias(dataset_id)
         prefix = dataset_index_prefix(dataset_id)
     else:
         alias, prefix = ES_INDEX, None  # type: ignore[assignment]
+        if allow_subunit is None:
+            allow_subunit = False
 
     # --- Step 1: Preflight ---
     # Read and validate the dataset exactly once; the same in-memory list
@@ -878,6 +1029,13 @@ def run_ingest(
                 alias, staging, result.indexed_docs,
                 previous or "(none)", result.previous_index_kept,
             )
+            # F-060: authoritative automatic capability update, once,
+            # after the alias switch + final verification against the
+            # newly active alias (never the unverified staging index).
+            if dataset_id:
+                result.capability_recomputation = _run_capability_recomputation(
+                    dataset_id
+                )
             return result
 
         # outcome.state is one of: "not_attempted", "update_failed",
@@ -1232,8 +1390,8 @@ def ingest_dataset_csv(
     dataset_id: str,
     *,
     mapping: "Any" = None,
-    currency: str = "IDR",
-    allow_subunit: bool = False,
+    currency: Optional[str] = None,
+    allow_subunit: Optional[bool] = None,
     delimiter: str = "",
 ) -> IngestResult:
     """Full pipeline: CSV → profile → map → normalize → ingest.
@@ -1249,8 +1407,14 @@ def ingest_dataset_csv(
         dataset_id: Permanent dataset ID — used for the ES alias, index
             prefix, and generated transaction IDs.
         mapping: Optional pre-resolved :class:`ColumnMapping`.
-        currency: The dataset's configured currency code.
+        currency: The dataset's configured currency code.  F-058: when
+            non-empty this must match the persisted dataset currency;
+            a mismatch raises :class:`ConfigMismatchError`.  Empty uses
+            the persisted value.
         allow_subunit: Preserve sub-unit monetary precision (Dataset B).
+            F-058: when non-None this must match the persisted value;
+            a mismatch raises :class:`ConfigMismatchError`.  ``None``
+            (the default) uses the persisted value.
         delimiter: CSV delimiter; auto-detected when empty.
 
     Returns:
@@ -1258,10 +1422,41 @@ def ingest_dataset_csv(
 
     Raises:
         MappingRequired: when the automatic mapping has unresolved issues.
+        ConfigMismatchError: when an explicit argument disagrees with the
+            persisted dataset configuration.
     """
     from financial_mcp.schema.profiler import profile_file
     from financial_mcp.schema.mapper import auto_map
-    from financial_mcp.schema.converter import convert_csv, build_ingest_payload
+    from financial_mcp.schema.converter import convert_csv
+    from financial_mcp.datasets.manager import DatasetNotFound
+
+    # F-058: resolve the authoritative configuration from the dataset
+    # record before any conversion or ES work; reject explicit arguments
+    # that would silently diverge SQLite metadata from the ES mapping.
+    try:
+        _ds = _dataset_manager().get_dataset(dataset_id)
+    except DatasetNotFound:
+        _ds = None
+    if _ds is not None:
+        if currency is not None and currency != _ds.currency:
+            raise ConfigMismatchError(
+                f"currency mismatch: persisted={_ds.currency!r} but caller "
+                f"passed {currency!r} for dataset {dataset_id!r} — rejected; "
+                "update the dataset record first"
+            )
+        if allow_subunit is not None and allow_subunit is not _ds.allow_subunit:
+            raise ConfigMismatchError(
+                f"allow_subunit mismatch: persisted={_ds.allow_subunit} "
+                f"but caller passed {allow_subunit!r} for dataset "
+                f"{dataset_id!r} — rejected; update the dataset record first"
+            )
+        currency = currency or _ds.currency
+        allow_subunit = _ds.allow_subunit if allow_subunit is None else allow_subunit
+    else:
+        # No persisted record (legacy/unknown dataset): explicit caller
+        # values stand; fall back to the historical defaults.
+        currency = currency or "IDR"
+        allow_subunit = allow_subunit or False
 
     if mapping is None:
         profile = profile_file(csv_path)
@@ -1354,6 +1549,12 @@ def ingest_dataset_csv(
         tmp_path = tmp.name
 
     try:
+        # F-058: run_ingest re-resolves the persisted configuration
+        # (same value we validated above; rejected on mismatch inside
+        # run_ingest, so a stale explicit value cannot slip through).
+        # F-060: run_ingest now owns the authoritative post-ingestion
+        # capability recomputation — the inline block that used to live
+        # here is gone; exactly one flow updates the profile.
         result = run_ingest(tmp_path, dataset_id=dataset_id, allow_subunit=allow_subunit)
         result.conversion_stats = {
             "rows_total": stats["rows_total"],
@@ -1367,32 +1568,6 @@ def ingest_dataset_csv(
             "allow_subunit": stats["allow_subunit"],
         }
         result.signed_coverage = _signed_coverage
-        # F-054: persist the canonical post-conversion capability profile.
-        # The source-only profile computed before conversion can understate
-        # the signed_amount capability when the converter derives it.  The
-        # supported post-normalization step is recompute_capabilities; when
-        # a dataset_id is given, running it here keeps the stored profile
-        # accurate without requiring a separate re-ingest call.
-        if dataset_id:
-            try:
-                from financial_mcp.datasets.manager import DatasetManager
-                _mgr = DatasetManager()
-                _ds = _mgr.get_dataset(dataset_id)
-                if _ds.active_alias:
-                    _ds.capability_profile = _mgr.recompute_capabilities(
-                        dataset_id,
-                        signed_coverage=_signed_coverage,
-                    )
-                    _mgr.update_dataset(_ds)
-            except Exception:
-                # Capability persistence is best-effort: the ingest
-                # succeeded; the profile can be corrected later via
-                # the recompute_capabilities MCP tool.
-                logging.warning(
-                    "F-054: failed to persist post-conversion capability "
-                    "profile for dataset %s",
-                    dataset_id, exc_info=True,
-                )
         return result
     finally:
         os.unlink(tmp_path)
@@ -1418,13 +1593,14 @@ class MappingRequired(Exception):
 # ---------------------------------------------------------------------------
 def main() -> None:
     import argparse
-    import json as _json
 
     parser = argparse.ArgumentParser(description="Ingest transactions into Elasticsearch")
     parser.add_argument(
         "--dataset-id",
         default=None,
-        help="Ingest for a specific dataset (financial-{id}-active alias).",
+        help="Ingest for a specific dataset (financial-{id}-active alias). "
+             "F-058: when given, the persisted dataset configuration "
+             "(currency, allow_subunit) is authoritative.",
     )
     parser.add_argument(
         "--data-path",
@@ -1439,28 +1615,44 @@ def main() -> None:
     )
     parser.add_argument(
         "--currency",
-        default="IDR",
-        help="ISO currency code for the dataset (default: IDR).",
+        default="",
+        help="ISO currency code override.  F-058: when a dataset_id is "
+             "given and this disagrees with the persisted currency, the "
+             "run is rejected (ConfigMismatchError).",
     )
     parser.add_argument(
         "--allow-subunit",
         action="store_true",
-        help="Preserve sub-unit monetary precision (e.g. 15907.28).",
+        default=False,
+        help="Explicit allow_subunit override.  F-058: when a dataset_id "
+             "is given and this disagrees with the persisted value, the "
+             "run is rejected (ConfigMismatchError).",
     )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO)
 
+    # F-058 precedence: when a dataset_id is present the persisted config
+    # wins; explicit overrides that disagree are rejected.  Without a
+    # dataset_id, explicit flags stand.
     if args.csv:
         from financial_mcp.ingest import ingest_dataset_csv as _csv_pipeline
-        result = _csv_pipeline(
-            args.data_path,
-            args.dataset_id,
-            currency=args.currency,
-            allow_subunit=args.allow_subunit,
-        )
+        try:
+            result = _csv_pipeline(
+                args.data_path,
+                args.dataset_id,
+                currency=args.currency or None,
+                allow_subunit=args.allow_subunit or None,
+            )
+        except ConfigMismatchError as e:
+            print(f"FAIL {e}")
+            raise SystemExit(1)
     else:
-        result = run_ingest(args.data_path, dataset_id=args.dataset_id)
+        result = run_ingest(
+            args.data_path,
+            dataset_id=args.dataset_id,
+            allow_subunit=args.allow_subunit or None,
+        )
     if result.success:
         print(
             f"OK  alias={args.dataset_id or 'global'} "
@@ -1468,9 +1660,12 @@ def main() -> None:
             f"previous={result.previous_active or '(none)'} "
             f"docs={result.indexed_docs}"
         )
+        if result.capability_recomputation:
+            print(f"capability: {result.capability_recomputation}")
     else:
         print(f"FAIL {result.error}")
-        # Exit non-zero so CI / operators notice.
+        if result.capability_recomputation:
+            print(f"capability: {result.capability_recomputation}")
         raise SystemExit(1)
 
 
