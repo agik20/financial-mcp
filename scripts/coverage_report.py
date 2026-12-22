@@ -126,8 +126,10 @@ def _signed_convention(tx_type: str, amount):
     Expense: -amount, Income: +amount, Transfer: None (direction is
     ambiguous, so null is the convention; a populated value is reported
     but is not labelled incorrect — it may be a source override).
-    Unknown types: None, and the check is skipped.
+    Unknown types or a null amount: None, and the check is skipped.
     """
+    if amount is None:
+        return None
     if tx_type == "Expense":
         return -amount
     if tx_type == "Income":

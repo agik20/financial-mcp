@@ -97,7 +97,7 @@ class TestLoadMappingProvenance:
         csv_path = _csv(tmp_path, "in.csv", "Date,Amount,Type", [])
         mapping, provenance = cr.load_mapping(csv_path, db)
         assert "AMBIGUOUS" in provenance
-        assert "2" in provenance  # row count is named
+        assert "2 non-deleted rows matched" in provenance  # row count is named
         # Most-recently-updated row wins: "New" is the Feb mapping.
         assert mapping.source_to_canonical == {"New": "amount"}
 
@@ -114,6 +114,23 @@ class TestLoadMappingProvenance:
         db = _make_db(tmp_path, [
             ("other.csv", SINGLE_MAP_FULL, "IDR", "2026-01-01T00:00:00Z"),
         ])
+        csv_path = _csv(tmp_path, "in.csv", "Date,Amount,Type", [])
+        mapping, provenance = cr.load_mapping(csv_path, db)
+        assert "auto_map(fallback" in provenance
+        assert "no non-deleted dataset row" in provenance
+
+    def test_deleted_row_is_excluded_not_used(self, tmp_path):
+        db = _make_db(tmp_path, [
+            ("in.csv", SINGLE_MAP_FULL, "IDR", "2026-01-01T00:00:00Z"),
+        ])
+        # Flip the row to deleted after _make_db: the query's
+        # status != 'deleted' filter must exclude it.
+        import sqlite3
+        conn = sqlite3.connect(db)
+        conn.execute("UPDATE datasets SET status='deleted' "
+                     "WHERE source_filename='in.csv'")
+        conn.commit()
+        conn.close()
         csv_path = _csv(tmp_path, "in.csv", "Date,Amount,Type", [])
         mapping, provenance = cr.load_mapping(csv_path, db)
         assert "auto_map(fallback" in provenance
@@ -176,6 +193,20 @@ class TestSignedAmountReport:
             [self._doc("Expense", 100, None)]
         )
         assert r["Expense"]["missing"] == 1
+
+    def test_expense_null_amount_no_crash_lands_not_applicable(self):
+        # -None would raise TypeError; the guard returns None expected,
+        # which lands in not_applicable, not a crash.
+        r = cr.signed_amount_report(
+            [self._doc("Expense", None, None)]
+        )
+        assert r["Expense"]["not_applicable"] == 1
+
+    def test_unknown_type_lands_not_applicable(self):
+        r = cr.signed_amount_report(
+            [self._doc(None, 100, Decimal("-100"))]
+        )
+        assert r[None]["not_applicable"] == 1
 
     def test_mixed_types_bucketed_independently(self):
         docs = [
