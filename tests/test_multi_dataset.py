@@ -81,6 +81,8 @@ class TestDatasetManagerLifecycle:
     def test_invalid_transition_rejected(self):
         mgr = self._make_manager()
         ds = mgr.create_dataset("Invalid")
+        ds.status = "deleted"  # terminal state: mark_active must reject
+        mgr.update_dataset(ds)
         with pytest.raises((InvalidTransition, ValueError)):
             mgr.mark_active(ds.dataset_id, "idx", "alias", 10)
 
@@ -222,7 +224,31 @@ class TestDatasetMcpTools:
 
 # ---------------------------------------------------------------------------
 # Capability profile persistence
+#
+# F-062: synthetic fixtures instead of the private data/ CSVs.  The
+# fixtures mirror the reference datasets' *capability-relevant* structure:
+# full alias coverage for every mandatory field, a source signed_amount
+# column (Financ), and no signed_amount column (Daily Household).
 # ---------------------------------------------------------------------------
+
+_FINANC_FIXTURE = """ID,Date,Category,Type,Account,Amount,Description,Paid Cycle,Signed Amount,Parent
+1,2025-01-05,Rent,Expense,BNI,-Rp5000000,Rental,2025-01,-5000000,Housing
+2,2025-01-10,Salary,Income,Payroll,15000000,Monthly salary,2025-01,15000000,Income
+3,2025-01-15,Groceries,Expense,BNI,-Rp300000,Shopping,2025-01,-300000,Food
+"""
+
+_DAILY_FIXTURE = """Date,Mode,Category,Subcategory,Note,Amount,Income/Expense
+2025-01-05,Cash,Transport,Train,Commute,30000,Expense
+2025-01-06,Card,Salary,Monthly,Salary pay,15000000,Income
+2025-01-07,Cash,Food,Snacks,Lunch,15000,Expense
+"""
+
+
+def _write_fixture(tmp_path, name: str, content: str) -> str:
+    p = tmp_path / name
+    p.write_text(content, encoding="utf-8")
+    return str(p)
+
 
 class TestCapabilityProfilePersistence:
     def _mgr(self) -> DatasetManager:
@@ -240,12 +266,11 @@ class TestCapabilityProfilePersistence:
         if hasattr(self, "_db") and os.path.exists(self._db):
             os.unlink(self._db)
 
-    def test_financ_dataset_profile_persisted(self):
+    def test_financ_dataset_profile_persisted(self, tmp_path):
         mgr = self._mgr()
         ds = mgr.create_dataset("Financ", currency="IDR",
                                 source_filename="Financ - Transactions.csv")
-        path = os.path.join("data", "Financ - Transactions.csv")
-        p = profile_file(path)
+        p = profile_file(_write_fixture(tmp_path, "financ.csv", _FINANC_FIXTURE))
         m = auto_map(p)
         cap = mgr.audit_capabilities(ds.dataset_id, profile=p, mapping=m)
         # get_financial_summary must be supported for the reference dataset
@@ -255,12 +280,11 @@ class TestCapabilityProfilePersistence:
         assert reloaded.capability_profile is not None
         assert reloaded.capability_profile.tool_status("get_financial_summary").status == "supported"
 
-    def test_daily_household_profile_persisted(self):
+    def test_daily_household_profile_persisted(self, tmp_path):
         mgr = self._mgr()
         ds = mgr.create_dataset("Daily", currency="IDR",
                                 source_filename="Daily Household Transactions.csv")
-        path = os.path.join("data", "Daily Household Transactions.csv")
-        p = profile_file(path)
+        p = profile_file(_write_fixture(tmp_path, "daily.csv", _DAILY_FIXTURE))
         m = auto_map(p)
         cap = mgr.audit_capabilities(ds.dataset_id, profile=p, mapping=m)
         # signed_amount absent → get_financial_summary is at most "partial"

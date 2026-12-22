@@ -14,6 +14,7 @@ _TRANSITIONS: Dict[str, FrozenSet[str]] = {
         DatasetStatus.PROFILING,
         DatasetStatus.MAPPING_REQUIRED,
         DatasetStatus.VALIDATED,
+        DatasetStatus.ACTIVE,  # F-060.1: direct first ingestion via run_ingest()
         DatasetStatus.DELETING,
     }),
     DatasetStatus.PROFILING: frozenset({

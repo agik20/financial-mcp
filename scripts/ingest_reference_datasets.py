@@ -11,6 +11,7 @@ import argparse
 import json
 import sys
 import tempfile
+from decimal import Decimal
 from pathlib import Path
 
 from financial_mcp.datasets.manager import DatasetManager
@@ -113,6 +114,18 @@ def csv_to_canonical_json(
     return docs
 
 
+def _decimal_default(obj) -> float:
+    """JSON serializer for Decimal monetary values (F-061).
+
+    A float is the correct wire form: it matches what json.load() returns
+    for the sub-unit values in the source CSVs, and the ES sub-unit
+    mapping (scaled_float) accepts it with full precision.
+    """
+    if isinstance(obj, Decimal):
+        return float(obj)
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true",
@@ -152,7 +165,10 @@ def main() -> None:
         with tempfile.NamedTemporaryFile(
             mode="w", suffix=".json", delete=False, encoding="utf-8"
         ) as tf:
-            json.dump(docs, tf, indent=2)
+            # F-061: allow_subunit docs carry Decimal amounts; json.dump
+            # must render them as bare JSON numbers (not str()), otherwise
+            # the canonical 12-field contract is broken for the sub-unit path.
+            json.dump(docs, tf, indent=2, default=_decimal_default)
             tmp_path = tf.name
 
         result = ing.run_ingest(tmp_path, dataset_id=ds.dataset_id)

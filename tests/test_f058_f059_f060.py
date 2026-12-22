@@ -260,6 +260,11 @@ def _run_success_stub(monkeypatch, tmp_path, db_path, ds, es_client,
     return result, mgr, recompute_calls
 
 
+def _mgr(db_path: str):
+    from financial_mcp.datasets.manager import DatasetManager
+    return DatasetManager(db_path=db_path)
+
+
 def _make_dataset(tmp_path, allow_subunit=True, currency="USD",
                   active_alias=None):
     from financial_mcp.datasets.manager import DatasetManager
@@ -760,6 +765,180 @@ class TestCapabilityRecomputationLifecycle:
             "a failed recomputation must not mark the profile as fresh"
         )
 
+    # ---- F-060.1: metadata persistence (active_index / active_alias /
+    # document_count / last_ingested_at) runs exactly once, only on the
+    # confirmed switch + final-verification path, before recomputation.
+
+    def test_metadata_persisted_after_confirmed_ingest(
+        self, tmp_path, monkeypatch
+    ):
+        """A newly created dataset (empty active_alias) gets its full
+        active metadata persisted on successful ingestion, and the
+        recomputation queries the NEW alias, not the old one."""
+        import financial_mcp.ingest as mod
+        import financial_mcp.es_client as ec
+        from financial_mcp.datasets.manager import DatasetManager
+
+        db, ds = _make_dataset(tmp_path, allow_subunit=True)
+        assert ds.active_alias is None, "precondition: freshly created dataset"
+        mgr = DatasetManager(db_path=db)
+        monkeypatch.setattr(mod, "_dataset_manager", lambda: mgr)
+        seen_aliases = []
+
+        es = FakeESClient()
+
+        def tracking_create_es_client():
+            # _run_capability_recomputation's client: capture the alias it
+            # queries so we can prove it searched the newly active alias.
+            class _Cap:
+                def __init__(self, es, out):
+                    self._es = es
+                    self._out = out
+                def search(self, index=None, body=None, **kw):
+                    self._out.append(index)
+                    return self._es.search(index=index, body=body, **kw)
+                def close(self):
+                    pass
+            return _Cap(es, seen_aliases)
+
+        monkeypatch.setattr(ec, "create_es_client", tracking_create_es_client)
+        monkeypatch.setattr(mod, "create_es_client", lambda: es)
+        monkeypatch.setattr(mod, "_final_verify", lambda *a, **kw: None)
+        monkeypatch.setattr(mod, "_verify_staging", lambda *a, **kw: None)
+
+        data_path = str(tmp_path / "m.json")
+        with open(data_path, "w") as f:
+            f.write(json.dumps([
+                {"transaction_id": "m1", "currency": ds.currency,
+                 "type": "Income", "amount": 100, "signed_amount": 100,
+                 "transaction_date": "2026-01-01", "category": "Salary",
+                 "description": "w", "destination_account": None,
+                 "parent_category": None, "pay_cycle": None,
+                 "source_account": "Bank"},
+            ]))
+
+        result = mod.run_ingest(data_path, dataset_id=ds.dataset_id)
+        assert result.success is True
+        assert result.metadata_persistence == "ok"
+        reloaded = mgr.get_dataset(ds.dataset_id)
+        assert reloaded.status == "active"
+        assert reloaded.active_index == result.staging_index, (
+            "F-060.1: active_index must be the confirmed staging index"
+        )
+        assert reloaded.active_alias == "financial-" + ds.dataset_id + "-active"
+        assert reloaded.document_count == 1
+        assert reloaded.last_ingested_at is not None
+        # The recomputation must have queried the NEW alias.
+        assert seen_aliases, "recomputation must open a client and query"
+        assert seen_aliases[0] == reloaded.active_alias, (
+            "F-060.1: capability recomputation must query the newly "
+            f"persisted alias, got {seen_aliases}"
+        )
+
+    def test_failed_alias_switch_does_not_persist_metadata(
+        self, tmp_path, monkeypatch
+    ):
+        """An uncertain alias-switch outcome must NOT mark the dataset
+        active: active_index stays empty, status stays CREATED."""
+        import financial_mcp.ingest as mod
+        import financial_mcp.es_client as ec
+        from financial_mcp.datasets.manager import DatasetManager
+
+        db, ds = _make_dataset(tmp_path, allow_subunit=True)
+        mgr = DatasetManager(db_path=db)
+        es = FakeESClient()
+        monkeypatch.setattr(ec, "create_es_client", lambda: es)
+        monkeypatch.setattr(mod, "create_es_client", lambda: es)
+        monkeypatch.setattr(mod, "_final_verify", lambda *a, **kw: None)
+        monkeypatch.setattr(mod, "_verify_staging", lambda *a, **kw: None)
+        # Force the uncertain branch: the pre-switch alias read raises a
+        # non-ES exception -> state="not_attempted" is deterministic;
+        # use a transport-error-shaped exception for "update_outcome_unknown".
+        orig_update = es.indices.update_aliases
+
+        def broken_update(actions=None, **kw):
+            raise ConnectionError("transport reset mid-request")
+
+        es.indices.update_aliases = broken_update
+        data_path = str(tmp_path / "u.json")
+        with open(data_path, "w") as f:
+            f.write(json.dumps([
+                {"transaction_id": "u1", "currency": ds.currency,
+                 "type": "Income", "amount": 100, "signed_amount": 100,
+                 "transaction_date": "2026-01-01", "category": "Salary",
+                 "description": "w", "destination_account": None,
+                 "parent_category": None, "pay_cycle": None,
+                 "source_account": "Bank"},
+            ]))
+
+        result = mod.run_ingest(data_path, dataset_id=ds.dataset_id)
+        assert result.success is False
+        assert result.metadata_persistence is None, (
+            "F-060.1: uncertain/failure paths must not attempt metadata "
+            "persistence"
+        )
+        reloaded = mgr.get_dataset(ds.dataset_id)
+        assert reloaded.active_index is None
+        assert reloaded.active_alias is None
+        assert reloaded.document_count == 0
+        assert reloaded.status == "created", (
+            "F-060.1: an unconfirmed switch must not leave the dataset "
+            "marked active"
+        )
+
+    def test_metadata_failure_preserves_ingestion_success(
+        self, tmp_path, monkeypatch
+    ):
+        """ES ingestion succeeded but the metadata write fails (e.g. DB
+        lock): the ingestion outcome stays success; the failure is
+        reported in metadata_persistence; recomputation still runs."""
+        import financial_mcp.ingest as mod
+        import financial_mcp.es_client as ec
+        from financial_mcp.datasets.manager import DatasetManager
+        db, ds = _make_dataset(tmp_path, allow_subunit=True)
+        es = FakeESClient()
+        result, mgr, calls = _run_success_stub(
+            monkeypatch, tmp_path, db, ds, es,
+        )
+        assert result.success is True
+        assert result.metadata_persistence == "ok"
+        # Now prove the failure path: mark_active raising must not fail
+        # the ingestion and must surface in the result.
+        (tmp_path / "db2").mkdir()
+        db2, ds2 = _make_dataset(tmp_path / "db2", allow_subunit=True)
+        mgr2 = DatasetManager(db_path=db2)
+
+        def _boom(did, active_index="", active_alias="", doc_count=0):
+            raise RuntimeError("sqlite database is locked")
+
+        monkeypatch.setattr(mgr2, "mark_active", _boom)
+        monkeypatch.setattr(mod, "_dataset_manager", lambda: mgr2)
+        es2 = FakeESClient()
+        monkeypatch.setattr(mod, "create_es_client", lambda: es2)
+        monkeypatch.setattr(ec, "create_es_client", lambda: es2)
+        data_path = str(tmp_path / "f.json")
+        with open(data_path, "w") as f:
+            f.write(json.dumps([
+                {"transaction_id": "f1", "currency": ds2.currency,
+                 "type": "Income", "amount": 100, "signed_amount": 100,
+                 "transaction_date": "2026-01-01", "category": "Salary",
+                 "description": "w", "destination_account": None,
+                 "parent_category": None, "pay_cycle": None,
+                 "source_account": "Bank"},
+            ]))
+        result2 = mod.run_ingest(data_path, dataset_id=ds2.dataset_id)
+        assert result2.success is True, (
+            "F-060.1: metadata persistence failure must not fail the "
+            "Elasticsearch ingestion"
+        )
+        assert result2.metadata_persistence is not None
+        assert result2.metadata_persistence.startswith("failed:")
+        reloaded = mgr2.get_dataset(ds2.dataset_id)
+        assert reloaded.active_alias is None, (
+            "F-060.1: a failed metadata write must not leave partial "
+            "active state"
+        )
+
     def test_no_dataset_id_no_recomputation(self, tmp_path, monkeypatch):
         """The legacy global path (no dataset_id) never runs a dataset
         capability recomputation."""
@@ -787,6 +966,37 @@ class TestCapabilityRecomputationLifecycle:
         assert result.capability_recomputation is None
         assert result.config_resolution is None
 
+    def test_failed_preflight_does_not_update_metadata(
+        self, tmp_path, monkeypatch
+    ):
+        """A preflight failure on a freshly created dataset (empty
+        active_alias, status=CREATED) must not mark it active: the
+        persisted config is still resolved (allow_subunit=True selects the
+        flexible preflight), the dataset stays CREATED, and metadata and
+        recomputation outcomes stay unset."""
+        import financial_mcp.ingest as mod
+        import financial_mcp.es_client as ec
+
+        db, ds = _make_dataset(tmp_path, allow_subunit=True)
+        mgr = _mgr(db)
+        monkeypatch.setattr(mod, "_dataset_manager", lambda: mgr)
+        monkeypatch.setattr(ec, "create_es_client", lambda: None)
+        monkeypatch.setattr(mod, "create_es_client", lambda: None)
+
+        data_path = str(tmp_path / "bad.json")
+        with open(data_path, "w") as f:
+            f.write("not json at all")
+
+        result = mod.run_ingest(data_path, dataset_id=ds.dataset_id)
+        assert result.success is False
+        assert "preflight" in (result.error or "")
+        assert result.config_resolution is not None
+        assert result.metadata_persistence is None
+        assert result.capability_recomputation is None
+        reloaded = mgr.get_dataset(ds.dataset_id)
+        assert reloaded.status == "created"
+        assert reloaded.active_alias is None
+
     def test_failed_preflight_does_not_recompute(self, tmp_path, monkeypatch):
         """A preflight failure never reaches the recomputation step."""
         import financial_mcp.ingest as mod
@@ -807,6 +1017,45 @@ class TestCapabilityRecomputationLifecycle:
         assert result.success is False
         assert "preflight" in (result.error or "")
         assert result.capability_recomputation is None
+
+    # ---- F-061: Decimal monetary values survive the reference-script
+    # JSON round-trip as bare numbers (15907.28, not "15907.28").
+
+    def test_reference_script_serializes_decimal_as_number(self, tmp_path):
+        """json.dump with the F-061 default renders Decimal sub-unit
+        amounts as JSON numbers; the reloaded value stays a float."""
+        import json
+        from decimal import Decimal
+        from scripts.ingest_reference_datasets import _decimal_default
+
+        docs = [
+            {"transaction_id": "a1", "amount": Decimal("15907.28"),
+             "signed_amount": Decimal("-15907.28")},
+        ]
+        rendered = json.dumps(docs, default=_decimal_default)
+        reloaded = json.loads(rendered)
+        assert reloaded[0]["amount"] == 15907.28
+        assert isinstance(reloaded[0]["amount"], float)
+
+    def test_reference_script_decimal_round_trip_via_file(self, tmp_path):
+        """End-to-end: docs with Decimal amounts written through the
+        reference script's json.dump path reload as numeric floats."""
+        import json
+        import tempfile
+        from decimal import Decimal
+        from scripts.ingest_reference_datasets import _decimal_default
+
+        docs = [{"transaction_id": "b1", "amount": Decimal("15907.28"),
+                 "signed_amount": -Decimal("15907.28")}]
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".json", delete=False, encoding="utf-8"
+        ) as tf:
+            json.dump(docs, tf, indent=2, default=_decimal_default)
+            tmp_path = tf.name
+        with open(tmp_path, encoding="utf-8") as f:
+            reloaded = json.load(f)
+        assert reloaded[0]["amount"] == 15907.28
+        assert reloaded[0]["signed_amount"] == -15907.28
 
     def test_manual_recompute_flow_idempotent(self, tmp_path):
         """The manual MCP recompute flow remains idempotent."""

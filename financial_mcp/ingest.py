@@ -240,6 +240,12 @@ class IngestResult:
     # None when no dataset_id was supplied.
     capability_recomputation: Optional[str] = None
 
+    # F-060.1: outcome of the authoritative dataset metadata persistence
+    # (active_index / active_alias / document_count / last_ingested_at)
+    # that runs only after a confirmed alias switch + final verification:
+    # "ok", or "failed: <reason>".  None when no dataset_id was supplied.
+    metadata_persistence: Optional[str] = None
+
     # Stages that ran cleanly.
     stages: List[str] = field(default_factory=list)
 
@@ -883,6 +889,15 @@ def run_ingest(
     against the newly active alias and its outcome is reported in
     :attr:`IngestResult.capability_recomputation`.  A failure here does
     not roll back the ingestion; the result carries both outcomes.
+
+    Metadata persistence (F-060.1): on the same confirmed path, the
+    dataset's active metadata (``active_index``, ``active_alias``,
+    ``document_count``, ``last_ingested_at``) is persisted exactly once
+    via ``mark_active`` — the single authoritative write every ingestion
+    entrypoint reaches.  Failed preflight, uncertain alias-switch
+    outcomes, and post-switch verification failures never mark the
+    dataset active; the outcome is reported in
+    :attr:`IngestResult.metadata_persistence`.
     """
     from financial_mcp.datasets.manager import DatasetNotFound
 
@@ -926,6 +941,8 @@ def run_ingest(
         if allow_subunit is None:
             allow_subunit = False
 
+    assert allow_subunit is not None  # narrowed above
+
     # --- Step 1: Preflight ---
     # Read and validate the dataset exactly once; the same in-memory list
     # is reused for the bulk index so the file is never read a second
@@ -938,21 +955,14 @@ def run_ingest(
                 # Sub-unit datasets carry float/Decimal monetary values that
                 # the strict legacy validator rejects; validate with the
                 # dataset-aware flexible validator in-memory.
-                import json as _json2
-                from financial_mcp.es_client import validate_flexible_doc
-                with open(data_path, "r", encoding="utf-8") as f:
-                    _docs = _json2.load(f)
-                if not isinstance(_docs, list) or not _docs:
-                    raise ValueError("JSON root must be a non-empty list")
-                seen: set = set()
-                for row_number, doc in enumerate(_docs, start=1):
-                    doc_clean = {k: v for k, v in doc.items() if not k.startswith("_")}
-                    validate_flexible_doc(doc_clean, currency=dataset_currency or doc.get("currency", ""), allow_subunit=True)
-                    tid = doc["transaction_id"]
-                    if tid in seen:
-                        raise ValueError(f"Duplicate transaction_id: {tid}")
-                    seen.add(tid)
-                documents = _docs
+                with open(data_path, "r", encoding="utf-8") as _f:
+                    _raw = json.load(_f)
+                documents = _load_dataset_documents_from_payload(
+                    json.dumps(_raw, default=str),
+                    dataset_id,
+                    currency=dataset_currency,
+                    allow_subunit=True,
+                )
             else:
                 documents = _load_dataset_documents(data_path, dataset_id)
         else:
@@ -1029,10 +1039,36 @@ def run_ingest(
                 alias, staging, result.indexed_docs,
                 previous or "(none)", result.previous_index_kept,
             )
-            # F-060: authoritative automatic capability update, once,
-            # after the alias switch + final verification against the
-            # newly active alias (never the unverified staging index).
+            # F-060.1: persist the authoritative active metadata exactly
+            # once, only when the switch is confirmed AND final
+            # verification passed.  Uncertain outcomes
+            # (update_outcome_unknown / postcondition_failed) fall through
+            # to the error path below and must NOT mark the dataset active.
+            # Because run_ingest() is the single chokepoint every ingestion
+            # entrypoint funnels into, this one call covers
+            # ingest_dataset_csv() and the reference script as well.
             if dataset_id:
+                try:
+                    _dataset_manager().mark_active(
+                        dataset_id,
+                        active_index=staging,
+                        active_alias=alias,
+                        doc_count=result.indexed_docs,
+                    )
+                    metadata = "ok"
+                except Exception as exc:  # noqa: BLE001
+                    logger.error(
+                        "F-060.1: metadata persistence failed for dataset "
+                        "%s: %s", dataset_id, exc,
+                    )
+                    metadata = f"failed: {exc}"
+                result.metadata_persistence = metadata
+                # F-060: authoritative automatic capability update, once,
+                # after the alias switch + final verification against the
+                # newly active alias (never the unverified staging index).
+                # The recomputation re-reads the freshly persisted
+                # active_alias via _dataset_manager(), so it queries the
+                # correct alias even for first-time ingestion.
                 result.capability_recomputation = _run_capability_recomputation(
                     dataset_id
                 )

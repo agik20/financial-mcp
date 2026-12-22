@@ -30,10 +30,11 @@ class TestLifecycle:
     def test_created_to_profiling_allowed(self):
         assert can_transition("created", "profiling")
 
-    def test_created_to_active_rejected(self):
-        assert not can_transition("created", "active")
-        with pytest.raises(InvalidTransition):
-            assert_transition("created", "active")
+    def test_created_to_active_allowed(self):
+        # F-060.1: a dataset may be ingested directly from CREATED (the
+        # single authoritative metadata write in run_ingest() covers
+        # first-time ingestion; the profiling/mapping flow is optional).
+        assert can_transition("created", "active")
 
     def test_active_to_ingesting_allowed(self):
         assert can_transition("active", "ingesting")
@@ -148,7 +149,8 @@ class TestManager:
 
     def test_invalid_transition_raises(self, mgr):
         ds = mgr.create_dataset("Bad")
-        # created -> active is not a legal jump
+        ds.status = DatasetStatus.DELETED  # terminal: no transitions allowed
+        mgr.update_dataset(ds)
         with pytest.raises(InvalidTransition):
             mgr.mark_active(ds.dataset_id, "i", "a", 1)
 

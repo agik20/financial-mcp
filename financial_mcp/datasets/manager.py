@@ -374,6 +374,8 @@ class DatasetManager:
             columns=[
                 {
                     "name": src,
+                    "distinct_count": 0,
+                    "samples": [],
                     "value_type_hint": "unknown",
                     "all_values_blank": False,
                 }
