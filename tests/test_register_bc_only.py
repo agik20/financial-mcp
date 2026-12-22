@@ -137,9 +137,9 @@ def patch_ingest(monkeypatch, rb):
         return object()
 
     def fake_auto_map(profile):
-        m = mapper.ColumnMapping()
-        m.auto = True
-        return m
+        # Must be a *non-empty* mapping so ingest_one's guard passes —
+        # an empty auto-mapping is the exact incident this test suite covers.
+        return mapper.ColumnMapping.from_dict(B_MAPPING)
 
     def fake_compute_profile(dataset_id, profile, mapping,
                              allow_subunit=False, signed_coverage=None):
@@ -413,6 +413,305 @@ class TestDatasetAIsolation:
         assert a_hist_before == a_hist_after
         assert patch_ingest["begin"] == 0
         assert patch_ingest["complete"] == 0
+
+
+# ---------------------------------------------------------------------------
+# F-064: metadata persistence survives mark_validated reload (incident fix)
+# ---------------------------------------------------------------------------
+
+class TestMetadataPersistence:
+    """The 2026-12-22 incident: _refresh_metadata called mark_validated()
+    then get_dataset(), which re-read the SQLite row *without* the
+    in-memory mapping/profile just assigned, and update_dataset() then
+    persisted the empty objects.  These tests verify the fixed path."""
+
+    def test_new_dataset_gets_non_empty_mapping_and_capability(
+            self, tmp_db, rb, patch_ingest):
+        mgr, path = tmp_db
+        ids = rb.register(mgr, dry_run=False)
+        for fname in ("Data_Finance_6_Bulan.csv", "Financ - Transactions.csv"):
+            ds = ids[fname]
+            assert ds is not None
+            db = mgr.get_dataset(ds.dataset_id)
+            assert db.column_mapping, f"{fname}: column_mapping must not be empty"
+            assert db.capability_profile is not None, (
+                f"{fname}: capability_profile must not be null"
+            )
+
+    def test_metadata_survives_mark_validated_reload(
+            self, tmp_db, rb, patch_ingest):
+        mgr, path = tmp_db
+        ds = mgr.create_dataset(name="B", source_filename="Data_Finance_6_Bulan.csv",
+                                allow_subunit=True)
+        rb._refresh_metadata(ds, "Data_Finance_6_Bulan.csv",
+                              rb.DATASETS["Data_Finance_6_Bulan.csv"],
+                              dry_run=False, mgr=mgr)
+        reloaded = mgr.get_dataset(ds.dataset_id)
+        assert reloaded.column_mapping, "column_mapping lost after VALIDATED update"
+        assert reloaded.capability_profile is not None, "capability_profile lost"
+        assert reloaded.status == DatasetStatus.VALIDATED
+
+    def test_failed_dataset_recovery_preserves_metadata(
+            self, tmp_db, rb, patch_ingest):
+        mgr, path = tmp_db
+        ds = mgr.create_dataset(name="B", source_filename="Data_Finance_6_Bulan.csv",
+                                allow_subunit=True)
+        mgr.mark_validated(ds.dataset_id)
+        ing = mgr.begin_ingestion(ds.dataset_id, "Data_Finance_6_Bulan.csv",
+                                  "h", "", None, 0)
+        mgr.complete_ingestion(ds.dataset_id, ing, False, error="simulated")
+        assert mgr.get_dataset(ds.dataset_id).status == DatasetStatus.FAILED
+
+        ds_failed = mgr.get_dataset(ds.dataset_id)
+        rb._refresh_metadata(ds_failed, "Data_Finance_6_Bulan.csv",
+                              rb.DATASETS["Data_Finance_6_Bulan.csv"],
+                              dry_run=False, mgr=mgr)
+        reloaded = mgr.get_dataset(ds.dataset_id)
+        assert reloaded.status == DatasetStatus.VALIDATED
+        assert reloaded.column_mapping, "mapping lost on FAILED->VALIDATED"
+        assert reloaded.capability_profile is not None
+
+
+# ---------------------------------------------------------------------------
+# F-064: empty ColumnMapping must not produce 0-converted rows
+# ---------------------------------------------------------------------------
+
+class TestEmptyMapping:
+    def test_ingest_one_refuses_empty_mapping(
+            self, tmp_db, rb, monkeypatch):
+        """ingest_one must stop with a clear error, not hand an empty
+        mapping to ingest_dataset_csv (which converted 0/1200 rows).
+
+        No ``patch_ingest`` fixture: the real ``ingest_one`` guard is under
+        test here — the stub in that fixture would swallow the exception.
+        """
+        import financial_mcp.ingest as fm_ingest
+        mgr, path = tmp_db
+        ds = mgr.create_dataset(name="B", source_filename="Data_Finance_6_Bulan.csv",
+                                allow_subunit=True)
+        mgr.mark_validated(ds.dataset_id)
+        assert not mgr.get_dataset(ds.dataset_id).column_mapping
+        called = {"n": 0}
+        def fake_ingest(*a, **kw):
+            called["n"] += 1
+            raise AssertionError("ingest_dataset_csv must not be called")
+        monkeypatch.setattr(fm_ingest, "ingest_dataset_csv", fake_ingest)
+        spec = rb.DATASETS["Data_Finance_6_Bulan.csv"]
+        with pytest.raises(RuntimeError, match="no persisted column_mapping"):
+            rb.ingest_one(mgr, "Data_Finance_6_Bulan.csv",
+                          mgr.get_dataset(ds.dataset_id), spec)
+        assert called["n"] == 0
+
+    def test_ingest_dataset_csv_empty_mapping_auto_maps(
+            self, monkeypatch, tmp_db):
+        """The boundary: an empty ColumnMapping must trigger auto_map,
+        never fall through to convert_csv with an empty mapping."""
+        import financial_mcp.ingest as fm_ingest
+        import financial_mcp.schema.mapper as mapper
+        from financial_mcp.schema.mapper import ColumnMapping
+
+        mgr, _path = tmp_db
+        monkeypatch.setattr(fm_ingest, "_dataset_manager", lambda: mgr)
+
+        real_auto_map = mapper.auto_map
+        called = {"count": 0}
+        def spy_auto_map(profile):
+            called["count"] += 1
+            return real_auto_map(profile)
+        monkeypatch.setattr(mapper, "auto_map", spy_auto_map)
+
+        try:
+            fm_ingest.ingest_dataset_csv(
+                "data/Data_Finance_6_Bulan.csv",
+                "ds_test_empty_map",
+                mapping=ColumnMapping(),
+                currency="IDR",
+                allow_subunit=True,
+            )
+        except Exception as e:
+            assert "Transaction dataset is empty" not in str(e), (
+                "empty mapping produced 0 converted rows: " + str(e)
+            )
+        assert called["count"] >= 1, "auto_map was not called for empty mapping"
+
+    def test_valid_explicit_mapping_is_not_overridden(
+            self, monkeypatch, tmp_db):
+        """A non-empty explicit mapping must reach convert_csv unchanged."""
+        import financial_mcp.ingest as fm_ingest
+        import financial_mcp.schema.mapper as mapper
+        from financial_mcp.schema.mapper import ColumnMapping
+
+        mgr, _path = tmp_db
+        monkeypatch.setattr(fm_ingest, "_dataset_manager", lambda: mgr)
+        called = {"auto_map": 0}
+        real_auto_map = mapper.auto_map
+        def spy_auto_map(profile):
+            called["auto_map"] += 1
+            return real_auto_map(profile)
+        monkeypatch.setattr(mapper, "auto_map", spy_auto_map)
+
+        explicit = ColumnMapping.from_dict(B_MAPPING)
+        try:
+            fm_ingest.ingest_dataset_csv(
+                "data/Data_Finance_6_Bulan.csv",
+                "ds_test_explicit_map",
+                mapping=explicit,
+                currency="IDR",
+                allow_subunit=True,
+            )
+        except Exception:
+            pass
+        assert called["auto_map"] == 0, "explicit mapping must not be auto-mapped"
+
+
+# ---------------------------------------------------------------------------
+# F-064: exception in ingest_dataset_csv must close history and
+# transition dataset out of INGESTING
+# ---------------------------------------------------------------------------
+
+class TestFailureLifecycle:
+    def _b_validated(self, mgr, rb):
+        ds = mgr.create_dataset(name="B", source_filename="Data_Finance_6_Bulan.csv",
+                                allow_subunit=True)
+        mgr.mark_validated(ds.dataset_id)
+        rb._refresh_metadata(ds, "Data_Finance_6_Bulan.csv",
+                              rb.DATASETS["Data_Finance_6_Bulan.csv"],
+                              dry_run=False, mgr=mgr)
+        return mgr.get_dataset(ds.dataset_id)
+
+    def test_exception_closes_history_and_transitions_out_of_ingesting(
+            self, tmp_db, rb, monkeypatch):
+        """Real ``ingest_one`` exception path: no ``patch_ingest`` stub.
+        _b_validated uses ``rb._refresh_metadata`` which imports
+        ``profile_file``/``auto_map`` at call time — those real functions
+        read the actual CSV, so monkeypatch them first."""
+        import financial_mcp.ingest as fm_ingest
+        import financial_mcp.schema.profiler as prof
+        import financial_mcp.schema.mapper as mapper
+        import financial_mcp.schema.capability as capab
+        mgr, path = tmp_db
+
+        # Minimal fakes so _refresh_metadata can run without a live CSV
+        monkeypatch.setattr(prof, "profile_file", lambda *a, **kw: object())
+        monkeypatch.setattr(
+            mapper, "auto_map",
+            lambda profile: mapper.ColumnMapping.from_dict(B_MAPPING),
+        )
+        monkeypatch.setattr(
+            capab, "compute_profile",
+            lambda ds_id, profile, mapping, **kw: _cap(ds_id),
+        )
+
+        ds = self._b_validated(mgr, rb)
+
+        class FakeError(Exception):
+            pass
+        def raise_fake_error(*a, **kw):
+            raise FakeError("Transaction dataset is empty")
+        monkeypatch.setattr(fm_ingest, "ingest_dataset_csv", raise_fake_error)
+
+        spec = rb.DATASETS["Data_Finance_6_Bulan.csv"]
+        with pytest.raises(FakeError, match="Transaction dataset is empty"):
+            rb.ingest_one(mgr, "Data_Finance_6_Bulan.csv", ds, spec)
+
+        hist = mgr.ingestion_history(ds.dataset_id)
+        assert len(hist) == 1
+        assert hist[0].status == "failed"
+        assert "Transaction dataset is empty" in (hist[0].error_message or "")
+        assert hist[0].completed_at is not None
+
+        after = mgr.get_dataset(ds.dataset_id)
+        assert after.status != DatasetStatus.INGESTING
+        assert after.status == DatasetStatus.FAILED
+        assert after.active_index is None
+        assert after.active_alias is None
+        assert after.document_count == 0
+
+    def _fakes(self, monkeypatch):
+        """Patch the schema functions so _refresh_metadata runs without
+        a live CSV — same fakes as patch_ingest but applied manually."""
+        import financial_mcp.schema.profiler as prof
+        import financial_mcp.schema.mapper as mapper
+        import financial_mcp.schema.capability as capab
+        monkeypatch.setattr(prof, "profile_file", lambda *a, **kw: object())
+        monkeypatch.setattr(
+            mapper, "auto_map",
+            lambda profile: mapper.ColumnMapping.from_dict(B_MAPPING),
+        )
+        monkeypatch.setattr(
+            capab, "compute_profile",
+            lambda ds_id, profile, mapping, **kw: _cap(ds_id),
+        )
+
+    def test_no_duplicate_failure_recording(
+            self, tmp_db, rb, monkeypatch):
+        import financial_mcp.ingest as fm_ingest
+        mgr, path = tmp_db
+        self._fakes(monkeypatch)
+        ds = self._b_validated(mgr, rb)
+        def raise_err(*a, **kw):
+            raise ValueError("boom")
+        monkeypatch.setattr(fm_ingest, "ingest_dataset_csv", raise_err)
+
+        calls = {"complete": 0}
+        real_complete = mgr.complete_ingestion
+        def spy_complete(*a, **kw):
+            calls["complete"] += 1
+            return real_complete(*a, **kw)
+        monkeypatch.setattr(mgr, "complete_ingestion", spy_complete)
+
+        spec = rb.DATASETS["Data_Finance_6_Bulan.csv"]
+        with pytest.raises(ValueError, match="boom"):
+            rb.ingest_one(mgr, "Data_Finance_6_Bulan.csv", ds, spec)
+        assert calls["complete"] == 1
+
+    def test_dataset_a_not_touched_by_b_failure(
+            self, tmp_db, rb, monkeypatch):
+        import financial_mcp.ingest as fm_ingest
+        mgr, path = tmp_db
+        self._fakes(monkeypatch)
+        a = _active_dataset(mgr, "Daily Household Transactions.csv", B_MAPPING,
+                            doc_count=2414, allow_subunit=False)
+        ds = self._b_validated(mgr, rb)
+        a_before = mgr.get_dataset(a.dataset_id)
+
+        def raise_err(*a, **kw):
+            raise ValueError("boom")
+        monkeypatch.setattr(fm_ingest, "ingest_dataset_csv", raise_err)
+
+        spec = rb.DATASETS["Data_Finance_6_Bulan.csv"]
+        with pytest.raises(ValueError, match="boom"):
+            rb.ingest_one(mgr, "Data_Finance_6_Bulan.csv", ds, spec)
+
+        a_after = mgr.get_dataset(a_before.dataset_id)
+        assert a_after.status == DatasetStatus.ACTIVE
+        assert a_after.document_count == 2414
+        assert a_after.active_index == a_before.active_index
+
+    def test_c_not_affected_by_b_failure(
+            self, tmp_db, rb, monkeypatch):
+        import financial_mcp.ingest as fm_ingest
+        mgr, path = tmp_db
+        self._fakes(monkeypatch)
+        ds_b = self._b_validated(mgr, rb)
+        c = mgr.create_dataset(name="C", source_filename="Financ - Transactions.csv",
+                               allow_subunit=False)
+        mgr.mark_validated(c.dataset_id)
+        rb._refresh_metadata(c, "Financ - Transactions.csv",
+                              rb.DATASETS["Financ - Transactions.csv"],
+                              dry_run=False, mgr=mgr)
+
+        def raise_err(*a, **kw):
+            raise ValueError("boom")
+        monkeypatch.setattr(fm_ingest, "ingest_dataset_csv", raise_err)
+
+        spec = rb.DATASETS["Data_Finance_6_Bulan.csv"]
+        with pytest.raises(ValueError):
+            rb.ingest_one(mgr, "Data_Finance_6_Bulan.csv", ds_b, spec)
+
+        c_after = mgr.get_dataset(c.dataset_id)
+        assert c_after.status == DatasetStatus.VALIDATED
+        assert c_after.active_index is None
 
 
 if __name__ == "__main__":

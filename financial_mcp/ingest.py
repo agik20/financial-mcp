@@ -1494,17 +1494,21 @@ def ingest_dataset_csv(
         currency = currency or "IDR"
         allow_subunit = allow_subunit or False
 
-    if mapping is None:
+    if mapping is None or not getattr(mapping, "canonical_to_source", None):
+        # F-064: treat an empty/skeleton ColumnMapping the same as "no
+        # mapping" — otherwise convert_csv resolves no fields and every row
+        # silently becomes a skipped record ("0/N rows converted").
         profile = profile_file(csv_path)
-        mapping = auto_map(profile)
-        if not mapping.auto:
+        resolved = auto_map(profile)
+        if not resolved.auto:
             raise MappingRequired(
-                f"Automatic mapping has {len(mapping.issues)} unresolved issue(s): "
-                + "; ".join(f"[{i.issue}] {i.detail}" for i in mapping.issues),
-                issues=mapping.issues,
+                f"Automatic mapping has {len(resolved.issues)} unresolved issue(s): "
+                + "; ".join(f"[{i.issue}] {i.detail}" for i in resolved.issues),
+                issues=resolved.issues,
                 profile=profile,
-                mapping=mapping,
+                mapping=resolved,
             )
+        mapping = resolved
 
     docs, stats = convert_csv(
         csv_path,

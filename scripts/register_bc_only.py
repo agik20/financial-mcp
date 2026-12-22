@@ -133,10 +133,10 @@ def _validate_active(ds, spec) -> None:
 def _refresh_metadata(ds, fname: str, spec, dry_run: bool,
                       mgr) -> "object":
     """Re-profile *fname* in memory and, unless *dry_run*, persist the
-    refreshed mapping + capability on *ds*.  Returns the (possibly
-    updated) dataset object.  For FAILED/CREATED datasets the status is
-    transitioned to VALIDATED before persistence; a dry-run performs no
-    writes at all."""
+    refreshed mapping + capability on *ds*.  Returns the re-read dataset
+    record after persistence is verified.  For CREATED/FAILED datasets the
+    status transition to VALIDATED is persisted in the same update; a
+    dry-run performs no writes at all."""
     from financial_mcp.schema.profiler import profile_file
     from financial_mcp.schema.mapper import auto_map
     from financial_mcp.schema.capability import compute_profile
@@ -164,15 +164,27 @@ def _refresh_metadata(ds, fname: str, spec, dry_run: bool,
               f"{ds.dataset_id} (status {ds.status}; no writes made)")
         return ds
 
-    ds.column_mapping = mapping.to_dict()
-    ds.capability_profile = cap
-    if ds.status in (DatasetStatus.CREATED, DatasetStatus.FAILED):
-        mgr.mark_validated(ds.dataset_id)
-        ds = mgr.get_dataset(ds.dataset_id)
-    if ds.status != DatasetStatus.ACTIVE:
-        mgr.update_dataset(ds)
+    # Persist metadata on a fresh record: mark_validated() would re-read the
+    # row and clobber the in-memory mapping/profile before they were written
+    # (incident 2026-12-22: B/C ended up ACTIVE-validated with empty
+    # column_mapping + null capability_profile).
+    fresh = mgr.get_dataset(ds.dataset_id)
+    fresh.column_mapping = mapping.to_dict()
+    fresh.capability_profile = cap
+    if fresh.status in (DatasetStatus.CREATED, DatasetStatus.FAILED):
+        fresh.status = DatasetStatus.VALIDATED
+    mgr.update_dataset(fresh)
+
+    # Verify the persistence actually took effect before claiming success.
+    checked = mgr.get_dataset(ds.dataset_id)
+    if not checked.column_mapping or checked.capability_profile is None:
+        raise RuntimeError(
+            f"dataset {ds.dataset_id} metadata persistence failed: "
+            f"column_mapping/capability_profile are still empty after "
+            f"update; refusing to claim success"
+        )
     print(f"  mapping+capability persisted for {ds.dataset_id}")
-    return ds
+    return checked
 
 
 def register(mgr, dry_run: bool = False) -> dict:
@@ -226,9 +238,15 @@ def register(mgr, dry_run: bool = False) -> dict:
 
 def ingest_one(mgr, fname: str, ds, spec: "_Spec") -> bool:
     from financial_mcp.schema.mapper import ColumnMapping
-    from financial_mcp.ingest import ingest_dataset_csv
+    import financial_mcp.ingest as fm_ingest
 
     mapping = ColumnMapping.from_dict(ds.column_mapping or {})
+    if not mapping.canonical_to_source:
+        raise RuntimeError(
+            f"dataset {ds.dataset_id} ({fname}) has no persisted column_mapping; "
+            "run registration (without --skip-ingest) to persist the mapping "
+            "before ingestion — refusing to start with an empty mapping"
+        )
     print(f"  ingesting {ds.dataset_id} -> alias "
           f"financial-{ds.dataset_id}-active ...")
     ing_id = mgr.begin_ingestion(
@@ -239,13 +257,29 @@ def ingest_one(mgr, fname: str, ds, spec: "_Spec") -> bool:
         previous_index=None,
         document_count=0,
     )
-    result = ingest_dataset_csv(
-        spec.path,
-        ds.dataset_id,
-        mapping=mapping,
-        currency=spec.currency,
-        allow_subunit=spec.allow_subunit,
-    )
+    try:
+        # Module-level lookup so tests can monkeypatch
+        # financial_mcp.ingest.ingest_dataset_csv without a live cluster.
+        result = fm_ingest.ingest_dataset_csv(
+            spec.path,
+            ds.dataset_id,
+            mapping=mapping,
+            currency=spec.currency,
+            allow_subunit=spec.allow_subunit,
+        )
+    except Exception as exc:
+        # run_ingest reports failures via result.error; only uncaught
+        # exceptions (e.g. mapping/conversion validation before run_ingest)
+        # reach here.  Close the history row and fail the dataset so the
+        # record is never left stuck in INGESTING; re-raise so the error
+        # is visible and exit codes stay meaningful.
+        mgr.complete_ingestion(
+            ds.dataset_id,
+            ingestion_id=ing_id,
+            success=False,
+            error=f"{type(exc).__name__}: {exc}",
+        )
+        raise
     if result.error:
         print(f"  INGESTION FAILED: {result.error}")
         mgr.complete_ingestion(
