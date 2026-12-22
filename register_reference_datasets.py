@@ -8,17 +8,31 @@ resolves the automatic column mapping, computes the capability profile,
 persists both to the dataset record, and ingests the data into a
 dataset-specific Elasticsearch alias.
 
+Idempotent: re-running on an ACTIVE, INGESTING, or VALIDATED dataset
+will not crash.  For INGESTING datasets the script inspects the last
+ingestion record and reports its state before deciding whether to
+proceed, rather than blindly starting a duplicate ingestion.
+
 Run from the project root.
 """
 
 import argparse
-import json
+import hashlib
 import logging
 import os
-import sys
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
 logger = logging.getLogger("register_datasets")
+
+
+def _last_ingestion(mgr, dataset_id: str):
+    """Return the most-recent ingestion record, or None."""
+    history = mgr.ingestion_history(dataset_id)
+    if not history:
+        return None
+    # F-061: created_at is now chronological (post-column-shift fix);
+    # the repository returns rows in created_at DESC order.
+    return history[0]
 
 
 def main() -> None:
@@ -30,6 +44,7 @@ def main() -> None:
     args = parser.parse_args()
 
     from financial_mcp.datasets.manager import DatasetManager
+    from financial_mcp.datasets.models import DatasetStatus
     from financial_mcp.schema.profiler import profile_file
     from financial_mcp.schema.mapper import auto_map, resolve_ambiguities
     from financial_mcp.schema.converter import convert_csv
@@ -82,44 +97,101 @@ def main() -> None:
                 description=desc,
                 source_filename=os.path.basename(path),
                 currency=currency,
+                allow_subunit=allow_subunit,
             )
             print(f"  created dataset {ds.dataset_id}")
 
-        # Step 2: profile + auto-map
-        profile = profile_file(path)
-        print(f"  delimiter={profile.delimiter!r} rows={profile.row_count}")
-        mapping = auto_map(profile)
-        if not mapping.auto:
-            print(f"  AMBIGUOUS mapping — {len(mapping.issues)} issue(s):")
-            for issue in mapping.issues:
-                print(f"    [{issue.issue}] {issue.detail}")
-            print("  Resolution required: provide explicit source->canonical mapping,")
-            print("  then call resolve_ambiguities() and retry.")
-            continue
+        status = ds.status
 
-        print(f"  mapping: { {k:v for k,v in mapping.canonical_to_source.items() if v} }")
+        # F-061: gate profiling/mapping on dataset state.
+        # ACTIVE, INGESTING, and FAILED datasets already have a persisted
+        # column_mapping; re-profiling is unnecessary — reuse it.
+        if status in (DatasetStatus.ACTIVE, DatasetStatus.INGESTING, DatasetStatus.FAILED):
+            mapping_dict = ds.column_mapping or {}
+            if not mapping_dict:
+                print(f"  WARNING: dataset {ds.dataset_id} has no persisted column_mapping; "
+                      f"cannot re-ingest without a mapping. Run mapping resolution first.")
+                summary.append({"name": name, "dataset_id": ds.dataset_id,
+                                "documents": ds.document_count, "ingestion_ok": False,
+                                "reason": "no column_mapping"})
+                continue
+            from financial_mcp.schema.mapper import ColumnMapping
+            mapping = ColumnMapping.from_dict(mapping_dict)
+            print(f"  reusing persisted mapping for {ds.dataset_id}")
 
-        # Step 3: compute capability profile
-        cap = compute_profile(ds.dataset_id, profile, mapping, allow_subunit=allow_subunit)
-        print(f"  capability tools:  { {k:v.status for k,v in cap.tools.items()} }")
-        print(f"  capability prompts:{ {k:v.status for k,v in cap.prompts.items()} }")
+        else:
+            # CREATED or VALIDATED: run profiling + auto-map
+            profile = profile_file(path)
+            print(f"  delimiter={profile.delimiter!r} rows={profile.row_count}")
+            mapping = auto_map(profile)
+            if not mapping.auto:
+                print(f"  AMBIGUOUS mapping — {len(mapping.issues)} issue(s):")
+                for issue in mapping.issues:
+                    print(f"    [{issue.issue}] {issue.detail}")
+                print("  Resolution required: provide explicit source->canonical mapping,")
+                print("  then call resolve_ambiguities() and retry.")
+                summary.append({"name": name, "dataset_id": ds.dataset_id,
+                                "documents": 0, "ingestion_ok": False,
+                                "reason": "ambiguous mapping"})
+                continue
 
-        # Step 4: persist mapping + capability profile
-        ds.column_mapping = mapping.to_dict()
-        ds.capability_profile = cap
-        mgr.repo.update_dataset(ds)
+            print(f"  mapping: { {k:v for k,v in mapping.canonical_to_source.items() if v} }")
 
-        # Step 5: transition lifecycle
-        mgr.mark_validated(ds.dataset_id)
+            # Compute and persist capability profile
+            cap = compute_profile(ds.dataset_id, profile, mapping, allow_subunit=allow_subunit)
+            print(f"  capability tools:  { {k:v.status for k,v in cap.tools.items()} }")
+            print(f"  capability prompts:{ {k:v.status for k,v in cap.prompts.items()} }")
 
-        # Step 6: ingest
+            # Persist mapping + capability + allow_subunit on the dataset record
+            ds.column_mapping = mapping.to_dict()
+            ds.capability_profile = cap
+            ds.allow_subunit = allow_subunit
+            mgr.repo.update_dataset(ds)
+
+        # Step: transition lifecycle to a state that allows begin_ingestion.
+        # CREATED   -> VALIDATED -> INGESTING
+        # FAILED    -> VALIDATED -> INGESTING
+        # ACTIVE    -> INGESTING   (re-ingest)
+        # INGESTING: handle safely (see below)
+        if status in (DatasetStatus.CREATED, DatasetStatus.FAILED):
+            mgr.mark_validated(ds.dataset_id)
+        elif status == DatasetStatus.INGESTING:
+            last = _last_ingestion(mgr, ds.dataset_id)
+            if last is None:
+                print(f"  dataset is INGESTING with no ingestion record; "
+                      f"transitioning back to VALIDATED and re-running.")
+                mgr._transition(ds, DatasetStatus.VALIDATED)
+            else:
+                print(f"  dataset is INGESTING; last ingestion record: "
+                      f"id={last.ingestion_id} status={last.status} "
+                      f"staging={last.staging_index!r} docs={last.document_count}")
+                if last.status == "in_progress":
+                    print(f"  A prior ingestion is still in progress "
+                          f"(ingestion_id={last.ingestion_id}). "
+                          f"Inspect Elasticsearch alias "
+                          f"financial-{ds.dataset_id}-active and either:")
+                    print(f"    1. Wait for the in-flight run to finish, or")
+                    print(f"    2. Call rollback_alias() to restore the previous index, "
+                          f"then re-run this script.")
+                    summary.append({"name": name, "dataset_id": ds.dataset_id,
+                                    "documents": last.document_count, "ingestion_ok": False,
+                                    "reason": "ingestion in progress — inspect before re-running"})
+                    continue
+                elif last.status == "completed":
+                    print(f"  Last ingestion completed successfully. Re-running to refresh.")
+                elif last.status == "failed":
+                    print(f"  Last ingestion failed: {last.error_message!r}. Re-running.")
+                # INGESTING -> VALIDATED is legal
+                mgr._transition(ds, DatasetStatus.VALIDATED)
+        # ACTIVE and VALIDATED fall through to begin_ingestion directly
+
+        # Step: begin ingestion
         print(f"  ingesting into alias financial-{ds.dataset_id}-active ...")
-        import hashlib, os as _os
         with open(path, "rb") as _f:
             file_hash = hashlib.sha256(_f.read()).hexdigest()
         ing_id = mgr.begin_ingestion(
             ds.dataset_id,
-            source_filename=_os.path.basename(path),
+            source_filename=os.path.basename(path),
             file_hash=file_hash,
             staging_index="",
             previous_index=None,
@@ -161,11 +233,12 @@ def main() -> None:
 
     print(f"\n{'='*60}\nSUMMARY\n{'='*60}")
     for s in summary:
-        status = "OK" if s["ingestion_ok"] else "FAILED"
-        print(f"  [{status}] {s['name']}  {s['dataset_id']}  docs={s['documents']}")
+        status = "OK" if s.get("ingestion_ok") else "FAILED"
+        reason = f"  ({s['reason']})" if s.get("reason") else ""
+        print(f"  [{status}] {s['name']}  {s['dataset_id']}  "
+              f"docs={s.get('documents', 0)}{reason}")
     print()
 
-    # Print the three dataset IDs for documentation
     print("Dataset IDs for this registration run:")
     for s in summary:
         print(f"  {s['dataset_id']}  ({s['name']})")

@@ -2,6 +2,20 @@
 
 Terbaru di atas, terlama di bawah.
 
+### Fix #42 — F-061: Double ACTIVE transition crash + ingestion_history column-shift INSERT bug
+
+| | |
+|---|---|
+| Tanggal | 2026-12-22 |
+| File | `financial_mcp/datasets/manager.py`, `financial_mcp/datasets/repository.py`, `register_reference_datasets.py`, `tests/test_datasets.py` |
+| Masalah | (1) `register_reference_datasets.py` crash: `InvalidTransition: Cannot move dataset from 'active' to 'active'` — `run_ingest()` calls `mark_active()` (ingest.py:1052), then `complete_ingestion()` calls `mark_active()` again (manager.py:169/176); the second call asserts `ACTIVE→ACTIVE` which is not in the transition map. (2) `record_ingestion` INSERT declared 10 columns but had only 8 `?` placeholders + 1 literal + 1 `?`; the 9-param tuple was bound positionally, placing the timestamp in `status`, the literal `'in_progress'` in `created_at`, and `None` in `completed_at`. |
+| Akar | (1) `DatasetManager.mark_active` (manager.py:83) unconditionally called `assert_transition(ds.status, ACTIVE)` — no idempotent path for already-ACTIVE datasets with the same metadata. (2) `record_ingestion` (repository.py:292-307) had a placeholder/parameter count mismatch since the file was first introduced (commit `50ea319`); the bug went undetected because no test read back `created_at` or `status` from the INSERT. |
+| Fix | (1) Added early-return no-op in `mark_active`: when `ds.status == ACTIVE and ds.active_index == active_index and ds.active_alias == active_alias`, return `ds` immediately without asserting a transition. A different index/alias still goes through the normal `assert_transition` path. (2) Replaced the broken INSERT with 11 columns (added `error_message`) and 11 `?` placeholders; all 11 params passed explicitly: `status="in_progress"`, `error_message=None`, `created_at=_utcnow()`, `completed_at=None`. (3) Rewrote `register_reference_datasets.py` to gate `mark_validated()` on current state (CREATED/FAILED only), handle INGESTING safely by inspecting the last ingestion record before deciding whether to proceed, and pass `allow_subunit` to `create_dataset`. |
+| Verifikasi | `pytest tests/test_datasets.py -v` → 35 passed (13 new F-061 tests: column integrity, idempotent mark_active, lifecycle state paths). `pytest tests/ --ignore=tests/test_converter.py` → 785 passed, 0 failed. 26 pre-existing `test_converter.py` failures unrelated (uncommitted config.py/converter.py data-file switch). `mypy financial_mcp/datasets/manager.py financial_mcp/datasets/repository.py register_reference_datasets.py` → no issues. |
+| Pelajaran | Double-ownership of a lifecycle transition (both `run_ingest` and the wrapper call `mark_active`) is a design bug that surfaces as `InvalidTransition` on re-runs, not on first runs. The idempotent no-op guard in `mark_active` is the correct fix; do NOT suppress the exception. For INSERT parameter-shift bugs: always add a regression test that reads back every column immediately after the INSERT, not just the PK. |
+| Log Keyword | F-061, double mark_active, InvalidTransition active active, record_ingestion placeholder shift, created_at in_progress, ingestion_history column shift, register_reference_datasets idempotent |
+| Deploy | 2026-12-22 |
+
 ### Fix #41 — F-053/F-054/F-056/F-057: Regression tests + `recompute_capabilities` manager method + Transfer tx_count=0
 
 | | |

@@ -232,3 +232,166 @@ class TestManager:
         import pytest
         with pytest.raises(ValueError, match="requires a FileProfile"):
             mgr.audit_capabilities(ds.dataset_id)
+
+
+# ---------------------------------------------------------------------------
+# F-061 regression tests
+# ---------------------------------------------------------------------------
+
+class TestIngestionHistoryColumnIntegrity:
+    """Regression tests for the record_ingestion INSERT parameter-shift bug."""
+
+    def test_ingestion_history_created_at_is_timestamp(self, mgr, repo):
+        ds = mgr.create_dataset("HistTs")
+        ing = repo.record_ingestion(ds.dataset_id, "f.csv", "h", "stg", None, 5)
+        repo.complete_ingestion(ing, "completed")
+        records = mgr.ingestion_history(ds.dataset_id)
+        assert len(records) == 1
+        rec = records[0]
+        # F-061: before the fix, created_at held the literal 'in_progress'
+        assert rec.created_at != "in_progress"
+        assert rec.status == "completed"
+        assert rec.completed_at is not None
+
+    def test_ingestion_history_status_is_in_progress_before_completion(self, mgr, repo):
+        ds = mgr.create_dataset("HistSt")
+        ing = repo.record_ingestion(ds.dataset_id, "f.csv", "h", "stg", None, 5)
+        # Read back immediately (before complete_ingestion)
+        records = mgr.ingestion_history(ds.dataset_id)
+        assert records[0].status == "in_progress"
+        # created_at must be a timestamp string, not the status literal
+        assert records[0].created_at != "in_progress"
+        assert records[0].completed_at is None
+
+    def test_ingestion_history_document_count_preserved(self, mgr, repo):
+        ds = mgr.create_dataset("HistCnt")
+        ing = repo.record_ingestion(ds.dataset_id, "f.csv", "h", "stg", "prev", 42)
+        repo.complete_ingestion(ing, "completed")
+        rec = mgr.ingestion_history(ds.dataset_id)[0]
+        assert rec.document_count == 42
+        assert rec.previous_index == "prev"
+
+    def test_ingestion_history_failed_stores_error(self, mgr, repo):
+        ds = mgr.create_dataset("HistErr")
+        ing = repo.record_ingestion(ds.dataset_id, "f.csv", "h", "stg", None, 0)
+        repo.complete_ingestion(ing, "failed", "ES timeout")
+        rec = mgr.ingestion_history(ds.dataset_id)[0]
+        assert rec.status == "failed"
+        assert rec.error_message == "ES timeout"
+        assert rec.completed_at is not None
+
+    def test_ingestion_history_chronological_ordering(self, mgr, repo):
+        ds = mgr.create_dataset("HistOrd")
+        ing1 = repo.record_ingestion(ds.dataset_id, "a.csv", "h1", "stg1", None, 1)
+        repo.complete_ingestion(ing1, "completed")
+        import time; time.sleep(1.1)  # _utcnow() has 1-second resolution
+        ing2 = repo.record_ingestion(ds.dataset_id, "b.csv", "h2", "stg2", None, 2)
+        repo.complete_ingestion(ing2, "completed")
+        records = mgr.ingestion_history(ds.dataset_id)
+        # repository orders by created_at DESC, so record 2 (newest) first
+        assert len(records) == 2
+        assert records[0].ingestion_id == ing2
+        assert records[1].ingestion_id == ing1
+
+
+class TestMarkActiveIdempotency:
+    """Regression tests for the double mark_active crash (F-061)."""
+
+    def test_mark_active_noop_when_already_active_same_index(self, mgr):
+        ds = mgr.create_dataset("Idem")
+        mgr.mark_validated(ds.dataset_id)
+        mgr.ingest_start(ds.dataset_id)
+        mgr.mark_active(ds.dataset_id, "idx-1", "alias-1", 100)
+        # second call — same index/alias — must not raise
+        result = mgr.mark_active(ds.dataset_id, "idx-1", "alias-1", 100)
+        assert result.status == "active"
+        assert result.document_count == 100
+
+    def test_mark_active_different_index_still_rejected_from_active(self, mgr):
+        ds = mgr.create_dataset("Idem2")
+        mgr.mark_validated(ds.dataset_id)
+        mgr.ingest_start(ds.dataset_id)
+        mgr.mark_active(ds.dataset_id, "idx-1", "alias-1", 100)
+        # A different index/alias from ACTIVE is NOT the same-metadata no-op;
+        # ACTIVE -> ACTIVE is not in the transition map, so it must raise.
+        with pytest.raises(Exception):
+            mgr.mark_active(ds.dataset_id, "idx-2", "alias-2", 200)
+
+    def test_complete_ingestion_twice_no_double_active_crash(self, mgr):
+        ds = mgr.create_dataset("Complete2")
+        mgr.mark_validated(ds.dataset_id)
+        ing = mgr.begin_ingestion(ds.dataset_id, "f.csv", "h", "stg", None, 0)
+        mgr.complete_ingestion(ds.dataset_id, ing, True,
+                               active_index="stg", active_alias="alias-x", doc_count=50)
+        # Second complete_ingestion call (simulating the run_ingest + wrapper
+        # double-mark_active path) must not crash — mark_active is a no-op
+        # for the same index/alias.
+        ing2 = mgr.begin_ingestion(ds.dataset_id, "f.csv", "h", "stg", None, 0)
+        mgr.complete_ingestion(ds.dataset_id, ing2, True,
+                               active_index="stg", active_alias="alias-x", doc_count=50)
+        final = mgr.get_dataset(ds.dataset_id)
+        assert final.status == "active"
+        assert final.document_count == 50
+
+
+class TestRegistrationLifecycleStates:
+    """Regression tests for all lifecycle states the registration script must handle."""
+
+    def test_created_registration_path(self, mgr):
+        ds = mgr.create_dataset("New", currency="IDR")
+        assert ds.status == "created"
+        mgr.mark_validated(ds.dataset_id)
+        ing = mgr.begin_ingestion(ds.dataset_id, "f.csv", "h", "stg", None, 0)
+        mgr.complete_ingestion(ds.dataset_id, ing, True,
+                               active_index="stg", active_alias="a", doc_count=10)
+        assert mgr.get_dataset(ds.dataset_id).status == "active"
+
+    def test_failed_registration_retries_via_validated(self, mgr):
+        ds = mgr.create_dataset("Fail", currency="IDR")
+        mgr.mark_validated(ds.dataset_id)
+        ing = mgr.begin_ingestion(ds.dataset_id, "f.csv", "h", "stg", None, 0)
+        mgr.complete_ingestion(ds.dataset_id, ing, False, error="boom")
+        assert mgr.get_dataset(ds.dataset_id).status == "failed"
+        # Re-register: FAILED -> VALIDATED -> INGESTING -> ACTIVE
+        mgr.mark_validated(ds.dataset_id)
+        ing2 = mgr.begin_ingestion(ds.dataset_id, "f.csv", "h", "stg", None, 0)
+        mgr.complete_ingestion(ds.dataset_id, ing2, True,
+                               active_index="stg2", active_alias="a2", doc_count=20)
+        assert mgr.get_dataset(ds.dataset_id).status == "active"
+
+    def test_active_reingest_path(self, mgr):
+        ds = mgr.create_dataset("Active", currency="IDR")
+        mgr.mark_validated(ds.dataset_id)
+        ing = mgr.begin_ingestion(ds.dataset_id, "f.csv", "h", "stg", None, 0)
+        mgr.complete_ingestion(ds.dataset_id, ing, True,
+                               active_index="stg", active_alias="a", doc_count=10)
+        # ACTIVE -> INGESTING (re-ingest)
+        ing2 = mgr.begin_ingestion(ds.dataset_id, "f2.csv", "h2", "stg2", "stg", 0)
+        mgr.complete_ingestion(ds.dataset_id, ing2, True,
+                               active_index="stg2", active_alias="a", doc_count=20)
+        final = mgr.get_dataset(ds.dataset_id)
+        assert final.status == "active"
+        assert final.active_index == "stg2"
+        assert final.document_count == 20
+
+    def test_active_failed_reingest_preserves_alias(self, mgr):
+        ds = mgr.create_dataset("ActiveFail", currency="IDR")
+        mgr.mark_validated(ds.dataset_id)
+        ing = mgr.begin_ingestion(ds.dataset_id, "f.csv", "h", "stg", None, 0)
+        mgr.complete_ingestion(ds.dataset_id, ing, True,
+                               active_index="stg", active_alias="a", doc_count=10)
+        # Re-ingest fails — active_index from the last successful run must be preserved
+        ing2 = mgr.begin_ingestion(ds.dataset_id, "f2.csv", "h2", "stg2", "stg", 0)
+        mgr.complete_ingestion(ds.dataset_id, ing2, False, error="switch failed")
+        final = mgr.get_dataset(ds.dataset_id)
+        assert final.status == "failed"
+        assert final.active_index == "stg"  # preserved from last success
+
+    def test_validated_ingest_path(self, mgr):
+        ds = mgr.create_dataset("Validated", currency="IDR")
+        mgr.mark_validated(ds.dataset_id)
+        ing = mgr.begin_ingestion(ds.dataset_id, "f.csv", "h", "stg", None, 0)
+        mgr.complete_ingestion(ds.dataset_id, ing, True,
+                               active_index="stg", active_alias="a", doc_count=5)
+        assert mgr.get_dataset(ds.dataset_id).status == "active"
+

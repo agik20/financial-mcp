@@ -292,8 +292,8 @@ class DatasetRepository:
             """INSERT INTO ingestion_history
                (ingestion_id, dataset_id, source_filename, file_hash,
                 staging_index, previous_index, document_count, status,
-                created_at, completed_at)
-               VALUES (?,?,?,?,?,?,?,?, 'in_progress', ?)""",
+                error_message, created_at, completed_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 ingestion_id,
                 dataset_id,
@@ -302,6 +302,8 @@ class DatasetRepository:
                 staging_index,
                 previous_index,
                 document_count,
+                "in_progress",
+                None,
                 _utcnow(),
                 None,
             ),

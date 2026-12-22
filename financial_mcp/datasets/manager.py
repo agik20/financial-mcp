@@ -82,6 +82,13 @@ class DatasetManager:
 
     def mark_active(self, dataset_id: str, active_index: str, active_alias: str, doc_count: int) -> Dataset:
         ds = self.get_dataset(dataset_id)
+        # F-061: idempotent re-activation.  run_ingest() already calls
+        # mark_active() after the confirmed alias switch; complete_ingestion()
+        # calls it a second time.  If the dataset is already ACTIVE and the
+        # metadata has not changed, return without re-asserting the
+        # INGESTING->ACTIVE transition (which would raise on ACTIVE->ACTIVE).
+        if ds.status == DatasetStatus.ACTIVE and ds.active_index == active_index and ds.active_alias == active_alias:
+            return ds
         assert_transition(ds.status, DatasetStatus.ACTIVE)
         ds.status = DatasetStatus.ACTIVE
         ds.active_index = active_index

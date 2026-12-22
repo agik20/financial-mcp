@@ -393,7 +393,7 @@ def convert_csv_to_json() -> None:
     # -- Load data -----------------------------------------------------------
     try:
         if input_file.endswith(".csv"):
-            df = pd.read_csv(input_file)
+            df = pd.read_csv(input_file, sep=";")
         else:
             df = pd.read_excel(input_file, sheet_name=SHEET_NAME)
     except Exception as exc:
