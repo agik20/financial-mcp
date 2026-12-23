@@ -14,7 +14,8 @@ financial-mcp/
 │   ├── __init__.py
 │   ├── config.py                 # Alias name, index prefix, data paths
 │   ├── es_client.py              # Client sync/async + query helper + 12-field canonical mapping
-│   ├── converter.py              # CSV → JSON (pandas)
+│   ├── schema/                   # CSV profiling, mapping, canonical conversion
+│   │   ├── converter.py          # CSV → canonical 12-field documents
 │   ├── ingest.py                 # Staging-index workflow: create → load → verify → alias switch
 │   ├── models.py                 # Pydantic models (QueryTransactionParams)
 │   ├── server.py                 # FastMCP entry point + prompts
@@ -61,15 +62,17 @@ pip install "elasticsearch>=8.0.0,<9.0.0" "mcp[cli]" "pydantic>=2.12.5" "pandas>
 
 ## Data Setup
 
-### 1. Konversi CSV → JSON
+### 1. Registrasi + Ingest dataset CSV (pipeline kanonik)
 
 ```bash
-python -m financial_mcp.converter
+python register_reference_datasets.py
+python -m scripts.ingest_reference_datasets
 ```
 
-Membaca `data/Personal Finance  - Transactions.csv` dan menghasilkan
-`data/Personal Finance  - Transactions.json` dengan skema yang cocok
-dengan index mapping.
+Mengambil dataset terdaftar, memprofil CSV, memetakan kolom otomatis,
+mengkonversi ke dokumen kanonik 12-field via
+`financial_mcp.schema.converter.convert_csv`, lalu menjalankan
+workflow staging → alias switch → verifikasi → rekapitulasi capability.
 
 ### 2. Ingest ke Elasticsearch
 

@@ -15,115 +15,26 @@ Personal financial transaction exports are often easy to store but cumbersome to
 - Compare income and expenses between two months.
 - Show my recent transactions.
 
-The project supports **multiple independent datasets** in a single instance. Each dataset has its own Elasticsearch alias, schema mapping, and capability profile. The three bundled reference datasets illustrate three distinct source formats: a semicolon-delimited household ledger, a 6-month finance export with decimal amounts, and the original Financ reference format with stable transaction IDs.
+The project currently uses a single sample financial transaction dataset and a local Elasticsearch instance.
 
 ## Features
 
-- Convert CSV transaction exports to normalized canonical JSON (multiple source schemas supported)
-- Multi-dataset: each dataset has a permanent `dataset_id`, its own ES alias, schema mapping, and capability profile
-- Safe staging-index ingestion per dataset: a new versioned physical index is created, fully loaded, and verified before the dataset's live alias is switched atomically — other datasets are never affected
-- Flexible schema profiling: CSV headers are profiled and mapped to canonical fields automatically; ambiguous mappings raise a `MappingRequired` error
-- Capability-aware analytics: tools and prompts check the dataset's capability profile before executing; unsupported operations return a structured explanation instead of fabricated results
-- Query transactions by date range, type, category, source account — scoped to a specific dataset
+- Convert bank/fintech CSV transaction exports to normalized JSON
+- Normalize Indonesian Rupiah currency values
+- Validate every record against a strict 12-field schema before indexing
+- Safe staging-index ingestion: a new versioned physical index is created, fully loaded, and verified before the live alias is switched atomically — the currently-active index is never deleted during ingestion
+- Query transactions by:
+  - Date range
+  - Transaction type
+  - Category
+  - Source account
 - Perform daily, weekly, and monthly time-series aggregations
-- Calculate spending by category; generate financial summaries
-- Expose dataset management as MCP tools (`create_dataset`, `list_datasets`, `get_dataset_info`, `get_dataset_capabilities`, `get_dataset_ingestion_history`, `delete_dataset`)
-- Provide MCP prompts (`monthly_report`, `spending_analysis`, `cashflow_check`) that are date-scoped and dataset-aware
-- 722 automated tests covering ingestion, query, validation, schema mapping, capability profiles, and dataset lifecycle
-- Default deployment runs against a local Elasticsearch instance (`ES_HOST` is configurable for remote setups)
-
-## Multi-Dataset Architecture
-
-Each dataset is an independent, permanent entity with its own:
-
-| Artifact | Format | Example |
-|---|---|---|
-| Dataset ID | `ds_<8 hex chars>` | `ds_a1b2c3d4` |
-| ES active alias | `financial-<dataset_id>-active` | `financial-ds_a1b2c3d4-active` |
-| ES index prefix | `financial-<dataset_id>` | `financial-ds_a1b2c3d4` |
-| Staging index | `financial-<dataset_id>-YYYYMMDD-HHMMSS` | `financial-ds_a1b2c3d4-20261221-104000` |
-| Schema mapping | persisted in SQLite | `{"Date": "transaction_date", ...}` |
-| Capability profile | persisted in SQLite | `{"tools": {...}, "prompts": {...}}` |
-
-Datasets are stored in a SQLite metadata database (`datasets.sqlite3` at the repo root by default). No dataset can read another dataset's transactions: every query is scoped to the dataset's alias.
-
-### Dataset lifecycle
-
-```
-created → profiling → mapping_required → validated → ingesting → active
-              ↓            ↓                   ↓           ↓
-           failed       failed             failed       failed
-```
-
-Invalid transitions are rejected by the lifecycle state machine. Deleting an `ingesting` dataset is refused.
-
-### Ingestion safety
-
-Each ingestion run is a full snapshot replacement: the new CSV replaces the dataset's entire transaction set. The staging index is verified before the alias switch; on failure the previous index remains active and the staging index is cleaned up. Other datasets' aliases are never touched.
-
-## Reference Datasets
-
-| Dataset | File | Delimiter | Key characteristics |
-|---|---|---|---|
-| A — Daily Household | `data/Daily Household Transactions.csv` | `;` | No transaction IDs; `Mode` maps to `source_account`; mixed date/datetime; `#VALUE!` rows skipped |
-| B — Data Finance 6 Bulan | `data/Data_Finance_6_Bulan.csv` | `,` | No transaction IDs; decimal amounts (`allow_subunit=True`); `Title` → `description`; `Account` → `source_account` |
-| C — Financ Reference | `data/Financ - Transactions.csv` | `,` | Stable source transaction IDs; `Rp`-formatted amounts; full 12-field schema; regression baseline |
-
-Dataset C serves as the compatibility baseline: all existing ingestion and analytics tests target this dataset.
-
-### Capability profiles (measured from actual profiling)
-
-| Dataset | `get_all_transactions` | `query_transactions` | `get_spending_by_category` | `get_financial_summary` |
-|---|---|---|---|---|
-| A — Daily Household | supported | partial* | supported | partial* |
-| B — Data Finance 6 Bulan | supported | partial* | supported | partial* |
-| C — Financ Reference | supported | supported | supported | supported |
-
-\* Partial because these datasets lack a `signed_amount` column: `query_transactions`'s
-aggregation (income figures use `signed_amount`) and `get_financial_summary`'s
-`total_income` fall back to the `amount` field, so income totals are approximate.
-All three prompts (`monthly_report`, `spending_analysis`, `cashflow_check`) are
-supported on all three datasets; `monthly_report` on A and B uses the fallback
-income figure.
-
-Missing fields per dataset:
-
-| Dataset | Missing canonical fields |
-|---|---|
-| A | `signed_amount`, `destination_account`, `parent_category`, `pay_cycle`, `transaction_id` (generated) |
-| B | `signed_amount`, `sub_category`, `destination_account`, `parent_category`, `pay_cycle`, `transaction_id` (generated) |
-| C | `sub_category` |
-
-## Quick Start
-
-```bash
-# Start Elasticsearch locally
-docker compose up -d es
-
-# Ingest the reference dataset into the global alias
-python -m financial_mcp.ingest
-
-# Or ingest a specific dataset
-python -m financial_mcp.ingest --dataset-id ds_a1b2c3d4 --data-path path/to/converted.json
-
-# Register and ingest a new CSV end-to-end (profiles, maps, converts, ingests)
-python register_reference_datasets.py --db-path datasets.sqlite3
-
-# Start the MCP server
-python -m financial_mcp.server
-```
-
-## Running Tests
-
-```bash
-pytest                      # full suite (722 tests)
-pytest tests/test_schema.py # schema profiler / mapper / normalizer / converter
-pytest tests/test_multi_dataset.py  # dataset lifecycle + capability profiles
-pytest tests/test_ingest.py # staging, alias switching, rollback
-mypy financial_mcp/         # type checking
-```
-
-Tests that require a live Elasticsearch connection are marked `@pytest.mark.es_integration` and are skipped by default.
+- Calculate spending by category
+- Generate financial summaries
+- Expose financial operations through MCP tools
+- Provide MCP prompts for common financial analysis workflows
+- Run entirely against a local Elasticsearch instance
+- 517 automated tests covering ingestion, query, and validation logic
 
 ## Architecture
 
@@ -232,7 +143,7 @@ Natural-language response
 
 | Component | Technology |
 |---|---|
-| Language | Python 3.14 (minimum `requires-python >= 3.10`) |
+| Language | Python 3.14 |
 | MCP | `mcp[cli]` / FastMCP |
 | Search & Analytics | Elasticsearch 8.x |
 | Data Validation | Pydantic 2.x |
@@ -242,8 +153,8 @@ Natural-language response
 | MCP Transport | stdio |
 | LLM | None on server; handled by MCP client |
 | Containerization | Docker Compose for Elasticsearch (`docker-compose.yml`) |
-| Testing | pytest + 579 tests (mocked ES client, no live cluster required) |
-| CI/CD | GitHub Actions (`.github/workflows/ci.yml`) — gitleaks secret scan + pytest + mypy on every push/PR |
+| Testing | pytest + 517 tests (mocked ES client, no live cluster required) |
+| CI/CD | GitHub Actions (`.github/workflows/ci.yml`) — pytest + mypy on every push/PR |
 
 ## Project Structure
 
@@ -262,7 +173,7 @@ financial-mcp/
 │       ├── transactions.py
 │       └── analytics.py
 │
-├── tests/                 # 579 pytest tests (mocked, no live ES needed)
+├── tests/                 # 517 pytest tests (mocked, no live ES needed)
 ├── docs/
 └── USER_MANUAL.md
 ├── data/
@@ -286,7 +197,7 @@ financial-mcp/
 
 ## Prerequisites
 
-- Python 3.14 (CI target; package metadata allows >= 3.10)
+- Python 3.14
 - Elasticsearch 8.x
 - `uv`
 - Claude Desktop or another MCP-compatible client
@@ -319,7 +230,6 @@ dependencies = [
     "mcp[cli]>=1.26.0",
     "pydantic>=2.12.5",
     "pandas>=2.0.0",
-    "python-dotenv>=1.0.0",
 ]
 ```
 
@@ -345,11 +255,7 @@ ES_HOST=http://localhost:9200
 ES_API_KEY=
 ```
 
-A `.env` file at the project root is loaded automatically (via
-`python-dotenv`); shell environment variables take precedence over any
-`.env` values.  A `.env` file is optional — all settings have safe
-defaults or may be exported directly in the shell.  Copy
-`.env.example` to `.env` as a starting point.
+No `.env` file is required by the current implementation.
 
 ## Running Elasticsearch with Docker
 
@@ -376,13 +282,10 @@ at `http://localhost:9200` by default.
 GitHub Actions (`.github/workflows/ci.yml`) runs on every push to `main` and
 on every pull request, on Python 3.14:
 
-1. `uv sync --locked --group dev`
-2. `uv run python -m pytest tests/ -q` — full suite (579 tests, mocked ES client; no
+1. `pip install -r requirements.txt pytest pytest-asyncio mypy pandas-stubs`
+2. `python -m pytest tests/ -q` — full suite (517 tests, mocked ES client; no
    live cluster required)
-3. `uv run python -m mypy financial_mcp/`
-
-A separate `secret-scan` job runs `gitleaks` across the full git history on
-every push to `main` and every pull request.
+3. `python -m mypy financial_mcp/`
 
 ## Data Conversion
 
@@ -576,9 +479,8 @@ dataset is ingested:
 4. **Query** — ask Claude, e.g. `"Berapa total pengeluaran saya?"` and
    `"Tampilkan transaksi terakhir saya"`. The client calls
    `get_financial_summary` / `query_transactions` against the alias and
-   returns the synthetic results (5 documents: 1 income, 3 expenses —
-   Food & Drink, Utilities, and Transport — and 1 transfer;
-   transfer excluded from totals).
+   returns the synthetic results (5 documents: 1 salary, 2 expenses,
+   1 transfer, 1 utilities, 1 transport — transfer excluded from totals).
 5. **Rollback drill (optional)** — with both old and new indexes present,
    call `rollback_alias` to move the alias back; both indexes remain.
 
@@ -602,6 +504,9 @@ Once connected to Claude Desktop, examples of natural-language requests include:
 
 ```text
 "Tampilkan 20 transaksi terakhir saya."
+```
+
+```text
 ```
 
 Claude translates these requests into appropriate MCP tool calls.
@@ -712,8 +617,7 @@ There are currently:
 
 This project is intended as a **personal/internal tool**.
 
-The default deployment uses a locally hosted Elasticsearch instance. The
-MCP server does not require an external LLM API.
+The intended deployment keeps financial data on the local machine:
 
 ```text
 Financial Data
@@ -728,14 +632,9 @@ Local MCP Server
 MCP Client
 ```
 
-Elasticsearch connectivity is configurable through `ES_HOST`. The default
-Docker Compose setup runs Elasticsearch locally. When `ES_HOST` is set to
-a remote instance, transaction data is transmitted to that configured
-server. Users are responsible for securing the remote infrastructure and
-ensuring compliance with their data-handling requirements.
+The current architecture does not send financial transaction data to Elastic Cloud or another remote Elasticsearch service.
 
-When using an external MCP client or LLM provider, users should understand
-how that client handles tool inputs and outputs.
+However, when using an external MCP client or LLM provider, users should understand how that client handles tool inputs and outputs.
 
 ### Important
 
@@ -754,9 +653,8 @@ The `data/` directory is intended to remain excluded from version control
 and has never been committed to this repository's history.
 
 `synthetic/transactions.json` is a small, clearly-labeled fake dataset
-(5 records: 1 income, 3 expenses, 1 transfer) provided so the
-converter/ingestion pipeline can be exercised without real transaction data.
-Expense categories: Food & Drink, Utilities, and Transport.
+(5 records) provided so the converter/ingestion pipeline can be
+exercised without real transaction data.
 
 ## Development Status
 
@@ -764,11 +662,11 @@ This project is currently in **development**.
 
 Current state:
 
-- 579 automated tests (pytest, mocked ES — no live cluster required)
+- 517 automated tests (pytest, mocked ES — no live cluster required)
 - mypy-clean type checking (`uv run mypy financial_mcp/` → 0 errors)
 - Staging-index ingestion with atomic alias switch
 - Canonical 12-field schema with strict validation
-- GitHub Actions CI (gitleaks + pytest + mypy) and Docker Compose for local Elasticsearch
+- GitHub Actions CI (pytest + mypy) and Docker Compose for local Elasticsearch
 - Synthetic sample dataset (`synthetic/transactions.json`) validated end-to-end
 - No release tags
 - No linting configuration
@@ -792,11 +690,7 @@ The current implementation supports:
 - Daily / weekly / monthly time-series aggregation
 - Category-level spending analysis
 - Financial summary generation
-- 579 automated tests (pytest)
-
-## Demo
-
-## Screenshots
+- 517 automated tests (pytest)
 
 ## Roadmap
 

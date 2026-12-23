@@ -269,6 +269,28 @@ class TestNormalizeAmount:
     def test_indonesian_thousands_dots(self):
         assert normalize_amount("Rp1.000.000") == 1000000
 
+    def test_tie_rounds_half_up(self):
+        # .5 ties round UP (legacy clean_currency ROUND_HALF_UP contract)
+        assert normalize_amount("1234.5") == 1235
+        assert normalize_amount("1235.5") == 1236
+        assert normalize_amount("1234.49") == 1234
+        assert normalize_amount("1234.50") == 1235
+        assert normalize_amount("1234.56") == 1235
+
+    def test_indonesian_decimal_tie_half_up(self):
+        assert normalize_amount("Rp1.234,5") == 1235
+
+    def test_indonesian_single_group_thousands(self):
+        # "Rp1.000" — legacy clean_currency treats a "X.YYY" group as an
+        # Indonesian thousands separator (-> 1000), not a decimal "1.000".
+        assert normalize_amount("Rp1.000") == 1000
+        assert normalize_signed_amount("-Rp1.000") == -1000
+
+    def test_decimal_fraction_with_subunit_stays_decimal(self):
+        # "15907.28" has a 2-digit fractional group, not a 3-digit one,
+        # so it is a decimal fraction, not an Indonesian thousands format.
+        assert normalize_amount("15907.28", allow_subunit=True) == Decimal("15907.28")
+
 
 class TestNormalizeSignedAmount:
     def test_positive_income(self):

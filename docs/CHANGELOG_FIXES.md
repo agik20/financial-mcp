@@ -4,6 +4,23 @@
 
 ---
 
+### Fix #36 — F4: decimal type-hint gate mati di jalur recompute (amounts_parseable selalu granted)
+> Terverifikasi — 2026-12-21
+
+| | |
+|---|---|
+| Tanggal | 2026-12-21 |
+| File | `financial_mcp/schema/profiler.py` (`_infer_type_hint`); `financial_mcp/datasets/manager.py` (`recompute_capabilities`, `Dataset.value_type_hints`); `scripts/register_bc_only.py` (`_refresh_metadata`) |
+| Masalah | Capability "amounts_parseable" (capability.py:208-210) hanya diblok bila `value_type_hint == "decimal"`. Namun profiler TIDAK PERNAH mengeluarkan `"decimal"` — hanya `numeric`/`date`/`categorical`/`unknown`. Akibatnya gate itu dead code di SEMUA jalur, bukan hanya recompute. Ditambah lagi `recompute_capabilities` membangun FileProfile sintetis dengan hint `"unknown"` semua (audit F4). |
+| Akar | Dua lapis: (1) `_infer_type_hint` mengklasifikasikan kolom "1000.50" sebagai `numeric` karena membuang titik sebelum cek digit. (2) jalur recompute tanpa CSV selalu mengisi hint `"unknown"`, dan `"unknown"` lolos gate. |
+| Fix | (a) `_infer_type_hint` kini mengembalikan `"decimal"` bila ≥90% nilai punya komponen pecahan berbasis titik (`1000.50`); koma tetap dianggap pemisah ribuan IDR (`Rp588,000` → `numeric`). (b) `Dataset.value_type_hints` (dict source-col→hint) dipersist saat profiling; `recompute_capabilities` memakainya untuk FileProfile sintetis; dataset lama tanpa hints jatuh ke `"unknown"` (perilaku legacy). (c) `_refresh_metadata` di `register_bc_only.py` menyimpan hints (dengan guard `hasattr(profile, "columns")` untuk fake di test). |
+| Verifikasi | Pre-fix: `_infer_type_hint(['1000.50','2000.00','99.95'])` → `numeric`; post-fix → `decimal`. Data nyata: `Data_Finance_6_Bulan.csv` Amount → `decimal` (sub-unit, allow_subunit=True di spec), `Financ - Transactions.csv` Amount `Rp588,000` → `numeric` (whole-unit, allow_subunit=False). Test baru `TestF4DecimalHintGate` (3 test: decimal blocks, allow_subunit lifts, legacy fallback) lulus. Suite penuh: 880 passed (sebelumnya 877 + 3 baru). |
+| Pelajaran | Gate yang bergantung pada nilai yang tidak pernah dihasilkan produser adalah dead code — cek bahwa setiap nilai sentinel yang di-gate benar-benar bisa muncul dari profiler, bukan hanya diasumsikan. |
+| Log Keyword | `F4` `decimal` `value_type_hint` `amounts_parseable` `recompute_capabilities` `_infer_type_hint` `allow_subunit` |
+| Deploy | n/a (lokal) |
+
+---
+
 ### Fix #35 — README: test count 567 stale (seharusnya 579)
 > Terverifikasi — 2026-12-21
 

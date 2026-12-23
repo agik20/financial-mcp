@@ -40,6 +40,7 @@ class DatasetManager:
         currency: str = "IDR",
         column_mapping: Optional[dict] = None,
         allow_subunit: bool = False,
+        value_type_hints: Optional[Dict[str, str]] = None,
     ) -> Dataset:
         if not name.strip():
             raise ValueError("dataset name must not be empty")
@@ -51,6 +52,7 @@ class DatasetManager:
             currency=currency,
             column_mapping=column_mapping,
             allow_subunit=allow_subunit,
+            value_type_hints=value_type_hints,
         )
 
     def list_datasets(self, include_deleted: bool = False) -> List[Dataset]:
@@ -375,6 +377,12 @@ class DatasetManager:
 
         mapping = ColumnMapping.from_dict(mapping_dict)
         source_cols = list(mapping.source_to_canonical.keys())
+        # F4 fix: reuse the source-column type hints captured at profiling
+        # time so the decimal type-hint gate still fires on live recompute
+        # paths (which never re-read the CSV).  Datasets persisted before
+        # schema v3 have no hints and fall back to "unknown" (legacy
+        # behaviour).
+        hints = dataset.value_type_hints or {}
         synthetic_profile = FileProfile(
             delimiter=mapping_dict.get("delimiter", ","),
             encoding="utf-8-sig",
@@ -385,7 +393,7 @@ class DatasetManager:
                     "name": src,
                     "distinct_count": 0,
                     "samples": [],
-                    "value_type_hint": "unknown",
+                    "value_type_hint": hints.get(src, "unknown"),
                     "all_values_blank": False,
                 }
                 for src in source_cols

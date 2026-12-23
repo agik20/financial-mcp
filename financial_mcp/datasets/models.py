@@ -92,6 +92,11 @@ class Dataset(BaseModel):
     #: "decimal" hints are rejected unless this flag is set.
     allow_subunit: bool = False
     column_mapping: Dict[str, Any] = Field(default_factory=dict)
+    #: F4 fix: source column name -> profiler value_type_hint (e.g. "numeric",
+    #: "date", "decimal", "unknown") captured at first profiling.  Used by
+    #: recompute_capabilities so the decimal type-hint gate works on live
+    #: recomputation paths, where no CSV file is re-profiled.
+    value_type_hints: Dict[str, str] = Field(default_factory=dict)
     capability_profile: Optional[CapabilityProfile] = None
 
     # Elasticsearch state

@@ -874,6 +874,20 @@ def run_ingest(
     :func:`validate_dataset_doc`.  Without a dataset the legacy global
     alias + ``validate_transaction`` path runs unchanged.
 
+    .. note::
+       The dataset-less (global alias) write path is intentional legacy
+       compatibility for single-dataset deployments that have not yet
+       registered their data via
+       :class:`~financial_mcp.datasets.manager.DatasetManager`.  It is
+       preserved so existing global-alias queries keep working.  The
+       supported multi-dataset path always passes *dataset_id*; the
+       dataset-less write is deprecated for new datasets — call
+       :func:`ingest_dataset_csv` (or :func:`run_ingest` with an explicit
+       *dataset_id*) once a dataset record exists.  The write guard lives
+       in the CLI :func:`main` and :func:`ingest_dataset_csv`, not here,
+       so programmatic callers that intentionally use the legacy path are
+       unaffected.
+
     Configuration precedence (F-058): when *dataset_id* is given, the
     dataset's persisted configuration (currency, allow_subunit) is
     authoritative.  An explicit *allow_subunit* argument that disagrees
@@ -1509,6 +1523,22 @@ def ingest_dataset_csv(
                 mapping=resolved,
             )
         mapping = resolved
+        # F4 fix: capture source-column type hints now, while the CSV is
+        # still profiled in hand.  Later live recompute paths
+        # (run_ingest / recompute_capabilities) never re-read the CSV,
+        # so these are the only hints they will see.
+        try:
+            _mgr = _dataset_manager()
+            _ds = _mgr.get_dataset(dataset_id)
+            _ds.value_type_hints = {
+                c["name"]: c["value_type_hint"] for c in profile.columns
+            }
+            _mgr.update_dataset(_ds)
+        except Exception as _exc:  # noqa: BLE001
+            logger.warning(
+                "F4: could not persist value_type_hints for dataset %s: %s",
+                dataset_id, _exc,
+            )
 
     docs, stats = convert_csv(
         csv_path,
@@ -1675,6 +1705,16 @@ def main() -> None:
         help="Explicit allow_subunit=False override (same mismatch rules "
              "as --allow-subunit).",
     )
+    parser.add_argument(
+        "--force-global-alias",
+        action="store_true",
+        default=False,
+        help="Phase 4 opt-out: allow the dataset-less legacy global-alias "
+             "write even when a dataset registry already exists.  This "
+             "path is deprecated for new data; it is preserved only so "
+             "operators with a pre-registration single-dataset "
+             "deployment can still ingest into the global alias.",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO)
@@ -1682,6 +1722,41 @@ def main() -> None:
     # F-058 precedence: when a dataset_id is present the persisted config
     # wins; explicit overrides that disagree are rejected.  Without a
     # dataset_id, an omitted flag falls back to the legacy default (False).
+
+    # Phase 4 global-alias write guard: if a dataset registry already
+    # exists (i.e. at least one dataset has been created) and the caller
+    # omitted --dataset-id, reject the run before touching ES.  The
+    # dataset-less global-alias write is intentional legacy
+    # compatibility for single-dataset deployments that have NOT yet
+    # registered data; once a dataset record exists the supported path
+    # is to always pass --dataset-id.  An explicit --force-global-alias
+    # opt-out preserves the legacy write for operators who still need
+    # it; programmatic callers (run_ingest directly) are unaffected —
+    # this guard is CLI-only.
+    if not args.dataset_id and not args.force_global_alias:
+        from financial_mcp.datasets.manager import DatasetManager
+        try:
+            mgr = DatasetManager()
+            existing = [d for d in mgr.list_datasets() if d.status != "deleted"]
+            if existing:
+                ids = ", ".join(d.dataset_id for d in existing[:3])
+                more = "..." if len(existing) > 3 else ""
+                print(
+                    f"FAIL dataset-less ingestion into the global alias "
+                    f"'financial-transactions-active' is blocked: "
+                    f"dataset registry already contains "
+                    f"{len(existing)} dataset(s) ({ids}{more}). "
+                    f"Pass --dataset-id to target a specific dataset, "
+                    f"or --force-global-alias to use the legacy global "
+                    f"write intentionally.",
+                )
+                raise SystemExit(1)
+        except Exception:
+            # Registry unavailable (no DB file yet, connection error,
+            # etc.) — fall through to the legacy dataset-less path rather
+            # than blocking ingestion for a non-existent registry.
+            pass
+
     if args.csv:
         from financial_mcp.ingest import ingest_dataset_csv as _csv_pipeline
         try:

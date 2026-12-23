@@ -1,23 +1,31 @@
 """Monetary output coercion and exact integer average arithmetic.
 
-All monetary values in this codebase are whole-IDR integers.  The storage
-layer enforces this with ES ``long`` fields and Python ``int`` validation.
-However, Elasticsearch aggregation results (``sum``, ``avg``,
-``value_count``) arrive as IEEE-754 ``float64`` values, which can silently
-carry precision error for magnitudes above 2**53 - 1.
+Monetary values in this codebase are whole-IDR integers for full-precision
+datasets and sub-unit (fractional) values for datasets whose ES mapping
+uses ``scaled_float``.  The storage layer enforces the integer contract
+with ES ``long`` fields and Python ``int`` validation for full-precision
+datasets; sub-unit datasets use ``scaled_float`` (e.g.
+``scaling_factor=100``) and legitimately produce fractional aggregation
+sums.
+
+Elasticsearch aggregation results (``sum``, ``avg``, ``value_count``)
+arrive as IEEE-754 ``float64`` values, which can silently carry precision
+error for magnitudes above 2**53 - 1.
 
 This module provides a **fail-closed** coercion layer:
 
 * :func:`coerce_monetary` validates a raw aggregation value and returns a
-  Python ``int``, or raises :class:`MonetaryCoercionError` (no partial
-  results, no value leakage into error messages).
+  Python numeric type preserving the original precision (``int`` for
+  integer inputs, ``float`` for fractional inputs), or raises
+  :class:`MonetaryCoercionError` (no partial results, no value leakage
+  into error messages).
 * :func:`half_even_div` computes the exact integer half-to-even
   (banker's) quotient of ``num / den`` using pure integer arithmetic --
   no float round-trip.
 
 Neither function recovers precision already lost inside Elasticsearch: if
 an aggregation is inexact, this layer rejects it rather than emitting a
-plausible-but-wrong integer.
+plausible-but-wrong value.
 """
 
 from __future__ import annotations
@@ -59,27 +67,36 @@ class MonetaryCoercionError(Exception):
 # Coercion
 # ---------------------------------------------------------------------------
 
-def coerce_monetary(value: Any, field: str) -> int:
-    """Validate *value* as a whole-IDR monetary amount and return a Python ``int``.
+def coerce_monetary(value: Any, field: str) -> int | float:
+    """Validate *value* as a monetary amount and return a Python numeric value.
 
     Accepts:
-      * A Python ``int`` (JSON integers, stored ``_source`` fields).
-      * A finite, integral ``float`` with ``abs(value) <= 2**53 - 1``.
+      * A Python ``int`` (JSON integers, stored ``_source`` fields) —
+        returned unchanged as ``int``.
+      * A finite ``float`` with ``abs(value) <= 2**53 - 1`` — returned
+        unchanged as ``float``.  Whole-number floats (e.g. ``42.0``)
+        are also returned as ``float`` to preserve the caller's type
+        expectation for aggregation results.
 
     Rejects (raises :class:`MonetaryCoercionError`):
       * ``bool`` (``True`` / ``False`` -- a subclass of ``int``).
-      * Fractional floats.
       * ``NaN``, ``+inf``, ``-inf``.
-      * Floats with ``abs(value) > 2**53 - 1``.
+      * Floats with ``abs(value) > 2**53 - 1`` (precision boundary).
       * ``None``, ``str``, ``bytes``, :class:`~decimal.Decimal`, and any
         other unsupported type.
+
+    Fractional floats are **accepted**: sub-unit datasets (ES
+    ``scaled_float`` mapping) legitimately produce fractional aggregation
+    sums (e.g. ``2063287.96`` IDR).  The guard rejects only non-finite
+    values and those above the float64 precision boundary.
 
     Args:
         value:  Raw value read from an ES aggregation result.
         field:  Name of the output field this value feeds into.
 
     Returns:
-        The value as a Python ``int``.
+        The value as a Python ``int`` (for integer inputs) or ``float``
+        (for fractional inputs), preserving the original precision.
 
     Raises:
         MonetaryCoercionError: when *value* does not satisfy the contract.
@@ -94,11 +111,9 @@ def coerce_monetary(value: Any, field: str) -> int:
     if isinstance(value, float):
         if not math.isfinite(value):
             raise MonetaryCoercionError(field)
-        if not value.is_integer():
-            raise MonetaryCoercionError(field)
         if abs(value) > _MAX_SAFE_INT:
             raise MonetaryCoercionError(field)
-        return int(value)
+        return value
 
     raise MonetaryCoercionError(field)
 
@@ -107,12 +122,17 @@ def coerce_monetary(value: Any, field: str) -> int:
 # Exact integer half-to-even average
 # ---------------------------------------------------------------------------
 
-def half_even_div(num: int, den: int) -> int:
-    """Return the exact half-to-even (banker's) integer quotient of ``num / den``.
+def half_even_div(num: int | float, den: int) -> int:
+    """Return the half-to-even (banker's) integer quotient of ``num / den``.
 
     Pure integer arithmetic; no float division is performed.  This is the
     authoritative implementation for ``avg_per_tx = total / tx_count``
-    where *total* and *tx_count* are validated integers.
+    where *total* and *tx_count* are validated numeric values.
+
+    When *num* is a ``float`` (fractional monetary value from a sub-unit
+    dataset), it is first rounded to the nearest integer via
+    ``round(num)``.  This introduces a sub-half-unit rounding error that
+    is negligible for monetary averages at any realistic magnitude.
 
     Ties round to the nearest **even** integer (the same rule Python uses
     for ``round()`` on whole numbers).
@@ -126,22 +146,30 @@ def half_even_div(num: int, den: int) -> int:
         3 / 2 -> 2   (tie -> even)
        -5 / 2 -> -2  (tie -> -2 is even)
        -7 / 2 -> -4  (tie -> -4 is even)
+        2063288 / 100 -> 20633   (float 2063287.96 rounded to 2063288 first)
 
     Args:
-        num: Numerator (validated integer sum).  May be negative.
-        den: Denominator (validated integer count).  Must be a positive
+        num: Numerator (validated monetary sum).  May be ``int`` or
+             ``float``; may be negative.
+        den: Denominator (validated count).  Must be a positive
              ``int`` (not zero, not ``bool``).
 
     Returns:
         The half-to-even integer quotient.
 
     Raises:
-        ValueError: if *den* is zero, ``bool``, or not an ``int``.
+        ValueError: if *den* is zero, ``bool``, or not an ``int``;
+            or if *num* is not an ``int`` or ``float``.
     """
     if isinstance(den, bool) or not isinstance(den, int):
         raise ValueError("denominator must be a positive int")
     if den <= 0:
         raise ValueError("denominator must be positive")
+
+    if isinstance(num, float):
+        num = round(num)
+    if isinstance(num, bool) or not isinstance(num, int):
+        raise ValueError("numerator must be an int or float")
 
     q, r = divmod(num, den)
     twice_r = 2 * r

@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional
 
 from financial_mcp.datasets.models import Dataset, IngestionRecord
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 #: Migration steps from version N-1 to N, keyed by the version being
 #: *reached*.  Each entry is a list of raw SQL statements executed in
@@ -26,6 +26,11 @@ _SCHEMA_MIGRATIONS: Dict[int, List[str]] = {
         # F-049: persist allow_subunit so a DB round-trip no longer
         # silently resets it to False.
         "ALTER TABLE datasets ADD COLUMN allow_subunit INTEGER NOT NULL DEFAULT 0",
+    ],
+    3: [
+        # F4 fix: persist source-column type hints so live recompute paths
+        # (no CSV re-profiling) can honour the decimal gate.
+        "ALTER TABLE datasets ADD COLUMN value_type_hints TEXT NOT NULL DEFAULT '{}'",
     ],
 }
 
@@ -47,6 +52,7 @@ CREATE TABLE IF NOT EXISTS datasets (
     file_path         TEXT,
     currency          TEXT NOT NULL DEFAULT '',
     column_mapping    TEXT NOT NULL DEFAULT '{}',
+    value_type_hints  TEXT NOT NULL DEFAULT '{}',
     capability_profile TEXT NOT NULL DEFAULT 'null',
     active_index      TEXT,
     active_alias      TEXT,
@@ -92,6 +98,9 @@ def _row_to_dataset(row: sqlite3.Row) -> Dataset:
         currency=row["currency"],
         allow_subunit=bool(int(allow_subunit_raw or 0)),
         column_mapping=json.loads(row["column_mapping"]) or {},
+        value_type_hints=json.loads(
+            row["value_type_hints"] if "value_type_hints" in row.keys() else "{}"
+        ) or {},
         capability_profile=profile,
         active_index=row["active_index"],
         active_alias=row["active_alias"],
@@ -188,15 +197,17 @@ class DatasetRepository:
         column_mapping: Optional[Dict[str, Any]] = None,
         capability_profile: Optional[str] = None,
         allow_subunit: bool = False,
+        value_type_hints: Optional[Dict[str, str]] = None,
     ) -> Dataset:
         dataset_id = f"ds_{secrets.token_hex(4)}"
         now = _utcnow()
         self.conn.execute(
             """INSERT INTO datasets
                (dataset_id, dataset_name, description, status, source_filename,
-                file_path, currency, allow_subunit, column_mapping, capability_profile,
+                file_path, currency, allow_subunit, column_mapping, value_type_hints,
+                capability_profile,
                 active_index, active_alias, document_count, created_at, updated_at, last_ingested_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 dataset_id,
                 dataset_name,
@@ -207,6 +218,7 @@ class DatasetRepository:
                 currency,
                 int(allow_subunit),
                 json.dumps(column_mapping or {}),
+                json.dumps(value_type_hints or {}),
                 capability_profile or "null",
                 None,
                 None,
@@ -237,7 +249,7 @@ class DatasetRepository:
             """UPDATE datasets SET
                dataset_name=?, description=?, status=?, source_filename=?,
                file_path=?, currency=?, allow_subunit=?,
-               column_mapping=?, capability_profile=?,
+               column_mapping=?, value_type_hints=?, capability_profile=?,
                active_index=?, active_alias=?, document_count=?,
                updated_at=?, last_ingested_at=?
                WHERE dataset_id=?""",
@@ -250,6 +262,7 @@ class DatasetRepository:
                 dataset.currency,
                 int(dataset.allow_subunit),
                 json.dumps(dataset.column_mapping),
+                json.dumps(dataset.value_type_hints),
                 json.dumps(dataset.capability_profile.model_dump()) if dataset.capability_profile else "null",
                 dataset.active_index,
                 dataset.active_alias,

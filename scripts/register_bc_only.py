@@ -168,8 +168,19 @@ def _refresh_metadata(ds, fname: str, spec, dry_run: bool,
     # row and clobber the in-memory mapping/profile before they were written
     # (incident 2026-12-22: B/C ended up ACTIVE-validated with empty
     # column_mapping + null capability_profile).
+    #
+    # F4 fix: also persist the source-column type hints from this profiling
+    # pass so later live recompute paths (no CSV re-read) can honour the
+    # decimal gate.  Guarded: test fakes may return a bare object without
+    # a .columns attribute.
+    hints = (
+        {c["name"]: c["value_type_hint"] for c in profile.columns}
+        if hasattr(profile, "columns")
+        else {}
+    )
     fresh = mgr.get_dataset(ds.dataset_id)
     fresh.column_mapping = mapping.to_dict()
+    fresh.value_type_hints = hints
     fresh.capability_profile = cap
     if fresh.status in (DatasetStatus.CREATED, DatasetStatus.FAILED):
         fresh.status = DatasetStatus.VALIDATED

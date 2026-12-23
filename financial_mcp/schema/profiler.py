@@ -8,6 +8,7 @@ value count, sample values, and inferred type.
 
 import csv
 import io
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 try:
@@ -84,11 +85,22 @@ def _infer_type_hint(values: List[str]) -> str:
     if not nonblank:
         return "unknown"
     numeric = 0
+    fractional = 0
     for v in nonblank:
-        s = v.strip().lstrip("-").replace("Rp", "").replace(",", "").replace(".", "")
+        raw = v.strip().lstrip("-").replace("Rp", "").strip()
+        # A genuine fractional component ("1000.50" — dot separator) marks
+        # a sub-unit amount column -> "decimal", so the capability amount
+        # gate (capability.py:208) blocks it unless allow_subunit=True.
+        # A comma is treated as a thousands grouping (IDR convention:
+        # "Rp588,000"), not a decimal separator.
+        if re.search(r"\.\d+$", raw):
+            fractional += 1
+        s = raw.replace(",", "").replace(".", "")
         if s.isdigit() or s == "":
             numeric += 1
     if numeric / len(nonblank) >= 0.9:
+        if fractional / len(nonblank) >= 0.9:
+            return "decimal"
         return "numeric"
     # crude date hint: dd/mm/yyyy or yyyy-mm-dd
     dateish = 0
