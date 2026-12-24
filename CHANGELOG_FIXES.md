@@ -2,6 +2,12 @@
 
 Terbaru di atas, terlama di bawah.
 
+### Fix #51 — Phase 6.2.7: MCP stdio transport integration verification
+
+| Tanggal | File | Masalah | Akar | Fix | Verifikasi | Pelajaran | Log Keyword | Deploy |
+|---------|------|---------|------|-----|------------|-----------|-------------|--------|
+| 2026-12-24 | `tests/test_phase627_mcp_stdio.py` (baru) | Phase 6.2.6 hanya menguji in-process (`mcp.call_tool`/`get_prompt`); belum ada bukti startup subprocess, framing stdio, handshake JSON-RPC, dan client-server sungguhan. | Tidak ada test yang menjalankan server sebagai subprocess lewat SDK stdio client. | Tidak ada perubahan production code. 5 test stdio (`stdio_client` + `ClientSession`) dengan isolasi: copy `financial_mcp` ke `tmp_path/srv`, jalankan `python -m financial_mcp.server` (cwd/PYTHONPATH = copy) sehingga `_DEFAULT_DB_PATH` (`financial_mcp/../..`) menunjuk `tmp_path/srv/datasets.sqlite3`; tidak ada override env, tidak menyentuh DB project. Launcher `-c` mencatat PID ke file untuk verifikasi cleanup. Mencakup AC01 initialize, AC02 list_tools, AC03 healthy list/get_info/get_capabilities, AC04 malformed profile → `isError=True` tanpa partial list, AC05 Pydantic-invalid → gagal closed, AC06 sesi pulih, AC07/AC08 prompt discovery + monthly_report sehat/corrupt (`McpError`), AC09 PID hilang setelah shutdown normal maupun failure path. Pesan error diverifikasi tanpa Traceback/path/sqlite/SQL. | `pytest tests/test_phase627_mcp_stdio.py -q` → 5 passed (2×, ~18s). Full suite `pytest -q` → **1006 passed**, 1 warning (anyio). | (a) `_DEFAULT_DB_PATH` tidak punya env override, jadi isolasi subprocess = copy package + `PYTHONPATH`/`cwd`; `PYTHONPATH` mengalahkan editable install. (b) `mcp` 1.26.0: tool error → `CallToolResult.isError=True`, prompt error → `McpError`; keduanya membawa dataset ID, tanpa stack trace/path/SQL ke client. (c) anyio membungkus exception body dalam `ExceptionGroup` bertingkat — cari pesan dengan traversal `exceptions`. (d) `session.initialize()` mengembalikan `InitializeResult` (tidak disimpan di `_init_result`). (e) Windows: cek proses hidup via `tasklist /FI "PID eq N" /NH`; tidak butuh psutil. | Phase 6.2.7, stdio, JSON-RPC, ClientSession, stdio_client, subprocess, McpError, isError, cleanup, 1006 passed | n/a (tests only; tidak butuh deploy) |
+
 ### Fix #50 — Phase 6.2.6: MCP protocol-boundary verification for corrupt capability profiles
 
 | Tanggal | File | Masalah | Akar | Fix | Verifikasi | Pelajaran | Log Keyword | Deploy |
