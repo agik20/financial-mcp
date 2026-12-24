@@ -14,6 +14,7 @@ from typing import Optional
 
 from mcp.server.fastmcp import FastMCP
 
+from financial_mcp.datasets.repository import CorruptCapabilityProfileError
 from financial_mcp.tools.analytics import register_analytics_tools
 from financial_mcp.tools.capability_guard import check_prompt_capability
 from financial_mcp.tools.datasets import register_dataset_tools
@@ -59,17 +60,12 @@ def _coverage_months(dataset_id: str) -> Optional[set]:
         if not getattr(cap, "coverage_computed", False):
             return None  # UNKNOWN — producer never ran
         return set(cap.transaction_month_coverage)
+    except CorruptCapabilityProfileError:
+        # Phase 6.2.5 (Defect B): persisted profile corruption must
+        # never be downgraded to UNKNOWN.
+        raise
     except Exception:
         return None
-
-
-def _coverage_available(dataset_id: str) -> bool:
-    """Return True only when the dataset's coverage is KNOWN — i.e.
-    ``coverage_computed`` is True and at least one confirmed month is
-    present.  ``None`` (unknown) and ``set()`` (confirmed empty) both
-    return False."""
-    months = _coverage_months(dataset_id)
-    return months is not None and len(months) > 0
 
 
 @mcp.prompt()
@@ -130,14 +126,25 @@ def monthly_report(month: str = "", dataset_id: str = "") -> str:
         year, mon = int(month[:4]), int(month[5:7])
         start = f"{month}-01"
         end = f"{month}-{calendar.monthrange(year, mon)[1]:02d}"
-        # L3: no-data-month warning
+        # L3: no-data-month warning — one coverage read per invocation.
+        # Phase 6.2.5 (Defect A): CONFIRMED_EMPTY (coverage_computed=True,
+        # months == set()) warns for every month; UNKNOWN (None) never warns.
         _month_no_data_note = ""
-        if _coverage_available(dataset_id) and month not in _coverage_months(dataset_id):
+        _coverage = _coverage_months(dataset_id)
+        if _coverage is not None and month not in _coverage:
+            if _coverage:
+                _coverage_detail = (
+                    f"transaction_month_coverage tidak mencakup {month}"
+                )
+            else:
+                _coverage_detail = (
+                    "transaction_month_coverage terkonfirmasi kosong — "
+                    "producer berjalan dan tidak menemukan bulan transaksi valid"
+                )
             _month_no_data_note = (
                 f"\nPERINGATAN: bulan {month} tidak memiliki data dalam "
-                f"dataset ini (transaction_month_coverage tidak mencakup "
-                f"{month}). Hasil query untuk bulan ini akan kosong; "
-                f"jangan mengarang angka."
+                f"dataset ini ({_coverage_detail}). Hasil query untuk bulan "
+                f"ini akan kosong; jangan mengarang angka."
             )
         return (
             f"Buatkan laporan keuangan bulanan untuk periode {month}"

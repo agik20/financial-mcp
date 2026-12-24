@@ -484,7 +484,10 @@ class TestMonthlyNoDataWarning:
     AC09: current-month path (month="") never triggers the PERINGATAN.
     """
 
-    def _make_active_with_coverage(self, tmp_path, months: list, name="ac05") -> str:
+    def _make_active_with_coverage(
+        self, tmp_path, months: list, name="ac05",
+        coverage_computed: bool = True,
+    ) -> str:
         mgr = _mgr(tmp_path)
         ds = mgr.create_dataset(
             name=name, source_filename="x.csv",
@@ -510,6 +513,7 @@ class TestMonthlyNoDataWarning:
             },
             prompts={"monthly_report": CapabilityStatus(status="supported")},
             transaction_month_coverage=months,
+            coverage_computed=coverage_computed,
         )
         ds2 = mgr.get_dataset(ds.dataset_id)
         ds2.capability_profile = prof
@@ -532,9 +536,11 @@ class TestMonthlyNoDataWarning:
             f"must not warn for covered month; got: ...{result[-200:]}"
 
     def test_no_warning_when_coverage_is_unknown(self, tmp_path):
-        """AC05b: empty coverage list = unknown → no PERINGATAN even for
-        a month with no data."""
-        ds_id = self._make_active_with_coverage(tmp_path, [], "ac05-unknown")
+        """AC05b: coverage_computed=False = unknown → no PERINGATAN even
+        for a month with no data."""
+        ds_id = self._make_active_with_coverage(
+            tmp_path, [], "ac05-unknown", coverage_computed=False,
+        )
         result = srv.monthly_report("2099-12", dataset_id=ds_id)
         assert "PERINGATAN" not in result, \
             f"must not warn when coverage is unknown; got: ...{result[-200:]}"

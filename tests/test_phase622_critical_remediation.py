@@ -186,7 +186,6 @@ class TestCoverageUnknownVsEmpty:
         cg._manager._inst = mgr2
         result = srv._coverage_months(ds.dataset_id)
         assert result is None, f"expected None for unknown coverage, got {result!r}"
-        assert not srv._coverage_available(ds.dataset_id)
 
     def test_confirmed_empty_coverage_is_set_but_not_available(self, tmp_path):
         """CONFIRMED_EMPTY state: coverage_computed=True + [] → set(),
@@ -207,7 +206,6 @@ class TestCoverageUnknownVsEmpty:
         cg._manager._inst = mgr2
         result = srv._coverage_months(ds.dataset_id)
         assert result == set(), f"expected empty set, got {result!r}"
-        assert not srv._coverage_available(ds.dataset_id)
 
     def test_known_months_are_available(self, tmp_path):
         mgr = _mgr(tmp_path)
@@ -225,7 +223,6 @@ class TestCoverageUnknownVsEmpty:
         cg._manager._inst = mgr2
         months = srv._coverage_months(ds.dataset_id)
         assert months == {"2025-01", "2025-02", "2025-03"}
-        assert srv._coverage_available(ds.dataset_id)
 
     def test_unknown_does_not_prove_no_data(self, tmp_path):
         """No coverage stored (None) → no PERINGATAN warning even for a
@@ -246,6 +243,7 @@ class TestCoverageUnknownVsEmpty:
             },
             prompts={"monthly_report": CapabilityStatus(status="supported")},
             transaction_month_coverage=[],  # unknown — no producer ran
+            coverage_computed=False,
         )
         ds2 = mgr.get_dataset(ds.dataset_id)
         ds2.capability_profile = prof
@@ -434,10 +432,24 @@ class TestMonthlyWarningLogic:
             f"must not warn for a covered month; got: ...{result[-200:]}"
 
     def test_no_warning_when_coverage_is_unknown(self, tmp_path):
-        """Empty coverage set = unknown → no false warning even for
-        a month that has no data."""
+        """UNKNOWN coverage (coverage_computed=False) → no false warning
+        even for a month that has no data."""
         ds_id, mgr = self._make_active_with_coverage(tmp_path, [])
         import financial_mcp.server as srv
+        ds = mgr.get_dataset(ds_id)
+        prof = make_profile(
+            ds_id,
+            tools={
+                "query_transactions": CapabilityStatus(status="supported"),
+                "get_spending_by_category": CapabilityStatus(status="supported"),
+                "get_financial_summary": CapabilityStatus(status="supported"),
+            },
+            prompts={"monthly_report": CapabilityStatus(status="supported")},
+            transaction_month_coverage=[],
+            coverage_computed=False,
+        )
+        ds.capability_profile = prof
+        mgr.update_dataset(ds)
         result = srv.monthly_report("2099-12", dataset_id=ds_id)
         assert "PERINGATAN" not in result, \
             f"must not warn when coverage is unknown; got: ...{result[-200:]}"

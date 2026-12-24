@@ -14,7 +14,28 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
-from financial_mcp.datasets.models import Dataset, IngestionRecord
+from pydantic import ValidationError
+
+from financial_mcp.datasets.models import CapabilityProfile, Dataset, IngestionRecord
+
+
+class CorruptCapabilityProfileError(RuntimeError):
+    """A persisted ``capability_profile`` row is unreadable or invalid.
+
+    Phase 6.2.5 (Defect B): corruption must fail closed — never be
+    silently converted into a missing profile or UNKNOWN coverage.
+    The original ``json.JSONDecodeError`` / ``pydantic.ValidationError``
+    is preserved as ``__cause__``.
+    """
+
+    def __init__(self, dataset_id: str, reason: str) -> None:
+        self.dataset_id = dataset_id
+        self.reason = reason
+        super().__init__(
+            f"persisted capability profile for dataset {dataset_id!r} is "
+            f"invalid: {reason}"
+        )
+
 
 SCHEMA_VERSION = 3
 
@@ -83,13 +104,26 @@ def _utcnow() -> str:
 
 
 def _row_to_dataset(row: sqlite3.Row) -> Dataset:
+    dataset_id = row["dataset_id"]
     profile_raw = row["capability_profile"]
     profile: Optional[Any] = None
     if profile_raw not in (None, "null", ""):
-        profile = json.loads(profile_raw)
+        try:
+            profile = json.loads(profile_raw)
+        except json.JSONDecodeError as exc:
+            raise CorruptCapabilityProfileError(
+                dataset_id, f"malformed JSON ({exc})"
+            ) from exc
+        if profile is not None:
+            try:
+                profile = CapabilityProfile.model_validate(profile)
+            except ValidationError as exc:
+                raise CorruptCapabilityProfileError(
+                    dataset_id, f"validation failed ({exc})"
+                ) from exc
     allow_subunit_raw = row["allow_subunit"] if "allow_subunit" in row.keys() else 0
     return Dataset(
-        dataset_id=row["dataset_id"],
+        dataset_id=dataset_id,
         dataset_name=row["dataset_name"],
         description=row["description"],
         status=row["status"],
