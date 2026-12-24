@@ -2,6 +2,13 @@
 
 Terbaru di atas, terlama di bawah.
 
+### Fix #52 — Phase 6.2.8: POSIX portability verification for stdio tests
+
+| Tanggal | File | Masalah | Akar | Fix | Verifikasi | Pelajaran | Log Keyword | Deploy |
+|---------|------|---------|------|-----|------------|-----------|-------------|--------|
+| 2026-12-24 | `CHANGELOG_FIXES.md` (entri ini saja; tidak ada kode diubah) | Phase 6.2.7 hanya diverifikasi di Windows; jalur `_pid_alive()` POSIX (`os.kill(pid, 0)`) dan cleanup subprocess di Linux belum pernah dijalankan. | Belum ada eksekusi POSIX; WSL tidak terpasang, tetapi Docker Desktop (mode Linux) tersedia. | Tidak ada perubahan production code. Diverifikasi di container `python:3.14-slim` (Linux 6.18 WSL2, glibc 2.41, Python 3.14.11, mcp 1.30.0, pytest 9.2.0, anyio 4.16.0, pytest-asyncio 1.5.0, pydantic 2.14.4): `pytest tests/test_phase627_mcp_stdio.py -q` → 5 passed (2 run, 11.26s / 9.91s); `pytest -q` → **1006 passed**, 0 warning; probe `_pid_alive`: live child True, terminated False, PermissionError branch (os.kill(1,0) sebagai uid 65534) → True; md5 `datasets.sqlite3` project tidak berubah; working tree bersih. | `docker run --rm -v C:/Users/ardut/projects/financial-mcp:/repo -w //repo python:3.14-slim` → install `-e . pytest pytest-asyncio`; stdio 5 passed; full suite 1006 passed. Windows: 5 passed, 1006 passed. | (a) `_pid_alive()` POSIX sudah benar tanpa perubahan: `ProcessLookupError` → False, `PermissionError` → True (konservatif, pid tidak dianggap mati bila tidak bisa diperiksa). (b) Docker Desktop Linux container adalah jalur verifikasi POSIX yang valid saat WSL tidak tersedia. (c) Mount path di Git Bash butuh `MSYS_NO_PATHCONV=1` dan `//repo` sebagai working dir. (d) Versi dependency di container lebih baru dari `.venv` lokal (mcp 1.30 vs 1.26) — test tetap lulus, jadi kontrak tidak bergantung versi minor. | Phase 6.2.8, POSIX, Linux, Docker, python:3.14-slim, _pid_alive, os.kill, PermissionError, cleanup, 1006 passed | n/a (tanpa perubahan kode) |
+
+
 ### Fix #51 — Phase 6.2.7: MCP stdio transport integration verification
 
 | Tanggal | File | Masalah | Akar | Fix | Verifikasi | Pelajaran | Log Keyword | Deploy |
