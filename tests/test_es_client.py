@@ -9,6 +9,7 @@ from elasticsearch import AsyncElasticsearch
 
 from financial_mcp import es_client
 from financial_mcp.es_client import (
+    CANONICAL_ALL_FIELDS,
     CATEGORY_MAPPING,
     ES_REASONS,
     PARENT_CATEGORY_MAP,
@@ -311,6 +312,64 @@ class TestValidateTransaction:
                 "parent_category": "Internal",
                 "destination_account": "BNI",
             }))
+
+
+class TestValidateDatasetDocTransfer:
+    """validate_dataset_doc must apply ALL Transfer rules.
+
+    Regression: an earlier refactor nested the destination-account and
+    same-account checks inside a now-removed ``amount == 0`` guard,
+    turning them into dead code.  Non-zero-amount Transfers with a
+    missing or duplicate destination must be rejected.
+    """
+
+    @staticmethod
+    def _doc(**overrides):
+        doc = {
+            "transaction_id": "tx-1",
+            "transaction_date": "2025-01-01",
+            "category": "Bank Transfer",
+            "type": "Transfer",
+            "parent_category": "Internal",
+            "source_account": "BNI",
+            "destination_account": "BCA",
+            "amount": 150000,
+            "signed_amount": -150000,
+            "currency": "IDR",
+            "description": "transfer to bca",
+            "pay_cycle": None,
+        }
+        doc.update(overrides)
+        return doc
+
+    def test_valid_transfer_accepted(self):
+        from financial_mcp.es_client import validate_dataset_doc
+        validate_dataset_doc(self._doc(), currency="IDR")
+
+    def test_transfer_zero_amount_rejected(self):
+        from financial_mcp.es_client import validate_dataset_doc
+        with pytest.raises(ValueError, match="Transfer amount must be greater than zero"):
+            # signed_amount null is legal for Transfers (direction may be
+            # ambiguous in source), so it passes the magnitude check and
+            # reaches the zero-amount rule.
+            validate_dataset_doc(
+                self._doc(amount=0, signed_amount=None), currency="IDR",
+            )
+
+    def test_transfer_no_destination_rejected(self):
+        from financial_mcp.es_client import validate_dataset_doc
+        with pytest.raises(ValueError, match="Transfer requires a non-empty"):
+            validate_dataset_doc(
+                self._doc(destination_account=None), currency="IDR",
+            )
+
+    def test_transfer_same_source_destination_rejected(self):
+        from financial_mcp.es_client import validate_dataset_doc
+        with pytest.raises(ValueError, match="must differ from source_account"):
+            validate_dataset_doc(
+                self._doc(source_account="BCA", destination_account="BCA"),
+                currency="IDR",
+            )
 
     def test_supported_currency_accepted(self):
         """USD is in ALLOWED_CURRENCIES and is accepted."""
@@ -693,6 +752,96 @@ def _fake_cm(client):
     async def cm():
         yield client
     return cm()
+
+
+# ---------------------------------------------------------------------------
+# Phase 6.2.3.1 Defect B — canonical field-set consistency across layers
+# ---------------------------------------------------------------------------
+
+from financial_mcp.schema.capability import SOURCE_CANONICAL_ALL
+from financial_mcp.schema.mapper import REQUIRED_CANONICAL, OPTIONAL_CANONICAL
+
+
+class TestCanonicalFieldSetConsistency:
+    """Assert that the three layers of canonical field-set stay in sync:
+
+    - ``es_client.REQUIRED_FIELDS``  (10 document-side required fields)
+    - ``es_client.CANONICAL_ALL_FIELDS`` (12 = REQUIRED + currency + description)
+    - ``schema.capability.SOURCE_CANONICAL_ALL`` (12 source-side mappable fields,
+      derived from ``mapper.REQUIRED_CANONICAL + mapper.OPTIONAL_CANONICAL``)
+
+    The two sets differ intentionally:
+      - source-side has ``transaction_type`` / ``sub_category``
+      - document-side has ``type`` / ``currency``
+    Both have 12 elements.  This test locks that in so a new field added
+    to the mapper or ``REQUIRED_FIELDS`` that is not reflected in the other
+    layer will fail the suite.
+    """
+
+    def test_required_fields_size(self):
+        """REQUIRED_FIELDS is a 10-element set."""
+        from financial_mcp.es_client import REQUIRED_FIELDS
+        assert len(REQUIRED_FIELDS) == 10
+
+    def test_canonical_all_fields_is_12(self):
+        """CANONICAL_ALL_FIELDS is a 12-element set (REQUIRED + 2 optional)."""
+        assert len(CANONICAL_ALL_FIELDS) == 12
+
+    def test_canonical_all_fields_minus_required_is_currency_description(self):
+        """The 2 fields beyond REQUIRED_FIELDS are exactly currency + description."""
+        from financial_mcp.es_client import REQUIRED_FIELDS
+        assert CANONICAL_ALL_FIELDS - REQUIRED_FIELDS == {"currency", "description"}
+
+    def test_source_canonical_all_derived_from_mapper(self):
+        """SOURCE_CANONICAL_ALL == frozenset(REQUIRED_CANONICAL + OPTIONAL_CANONICAL).
+
+        This is the drift guard: if someone adds a new field to
+        ``mapper.OPTIONAL_CANONICAL`` without it appearing in the source-side
+        set, or hand-writes a literal list in ``capability.py`` instead of
+        deriving from the mapper, this test fails.
+        """
+        assert SOURCE_CANONICAL_ALL == frozenset(REQUIRED_CANONICAL + OPTIONAL_CANONICAL)
+        assert len(SOURCE_CANONICAL_ALL) == 12
+
+    def test_no_hardcoded_field_list_in_capability_module(self):
+        """capability.py must not contain a hardcoded 12-field literal list.
+
+        Regression guard: Phase 6.2.3.1 replaced the hand-written list
+        inside ``compute_profile`` with the derived
+        :data:`financial_mcp.schema.capability.SOURCE_CANONICAL_ALL`
+        constant.  If someone re-introduces a literal list of field names,
+        this test catches it.
+        """
+        import inspect
+        import financial_mcp.schema.capability as cap_mod
+        src = inspect.getsource(cap_mod)
+        # The old hand-written list started with 'transaction_date', 'transaction_type', ...
+        # A literal list with multiple quoted field names inside compute_profile is the signal.
+        # SOURCE_CANONICAL_ALL is the allowed replacement.
+        # Check that compute_profile does not contain a literal list of field strings.
+        import re
+        # Find the body of compute_profile
+        m = re.search(r'def compute_profile\(.*?\n(.*?)(?=\ndef |\nclass |\Z)', src, re.DOTALL)
+        assert m is not None, "compute_profile not found in capability.py source"
+        body = m.group(1)
+        # A list of field names would look like: ["transaction_date", "transaction_type", ...]
+        # or a tuple.  SOURCE_CANONICAL_ALL usage is the correct form.
+        assert '"transaction_date"' not in body, \
+            "compute_profile still hardcodes a field list; use SOURCE_CANONICAL_ALL instead"
+        assert "'transaction_date'" not in body, \
+            "compute_profile still hardcodes a field list; use SOURCE_CANONICAL_ALL instead"
+
+    def test_source_vs_doc_field_set_differs_by_expected_pairs(self):
+        """Document the intentional asymmetry between source-side and doc-side.
+
+        source-side (capability): transaction_type, sub_category
+        doc-side (es_client):     type, currency
+        Both sets have 12 elements; the 4-field symmetric difference is
+        {transaction_type, sub_category, type, currency}.
+        """
+        sym_diff = SOURCE_CANONICAL_ALL ^ CANONICAL_ALL_FIELDS
+        assert sym_diff == {"transaction_type", "sub_category", "type", "currency"}, \
+            f"Unexpected symmetric diff between source-side and doc-side field sets: {sorted(sym_diff)}"
 
 
 if __name__ == "__main__":

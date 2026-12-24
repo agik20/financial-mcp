@@ -250,11 +250,15 @@ def _run_success_stub(monkeypatch, tmp_path, db_path, ds, es_client,
     recompute_calls = {"count": 0}
     orig = mgr.recompute_capabilities
 
-    def _tracked(did, signed_coverage=None):
+    def _tracked(did, signed_coverage=None, transaction_month_coverage=None):
         recompute_calls["count"] += 1
         if recompute_side_effect is not None:
             raise recompute_side_effect
-        return orig(did, signed_coverage=signed_coverage)
+        return orig(
+            did,
+            signed_coverage=signed_coverage,
+            transaction_month_coverage=transaction_month_coverage,
+        )
 
     monkeypatch.setattr(mgr, "recompute_capabilities", _tracked)
     monkeypatch.setattr(mod, "_dataset_manager", lambda: mgr)

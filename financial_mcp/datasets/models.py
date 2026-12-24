@@ -52,6 +52,11 @@ class CapabilityProfile(BaseModel):
     missing_fields: List[str] = Field(default_factory=list)
     tools: Dict[str, CapabilityStatus] = Field(default_factory=dict)
     prompts: Dict[str, CapabilityStatus] = Field(default_factory=dict)
+    # L3: list of "YYYY-MM" month strings present in transaction data.
+    # Used by monthly_report to warn about months with no data.
+    # Backward-compatible: profiles created before this field was added
+    # deserialise to an empty list (no coverage data).
+    transaction_month_coverage: List[str] = Field(default_factory=list)
     computed_at: str = ""
     notes: str = ""
 

@@ -10,6 +10,7 @@ stdio when executed directly::
 import calendar
 import re
 from datetime import datetime
+from typing import Optional
 
 from mcp.server.fastmcp import FastMCP
 
@@ -33,6 +34,48 @@ register_dataset_tools(mcp)
 _MONTH_RE = re.compile(r"^[0-9]{4}-(0[1-9]|1[0-2])$")
 
 
+def _coverage_months(dataset_id: str) -> Optional[set]:
+    """Return the set of ``YYYY-MM`` strings stored in
+    ``transaction_month_coverage`` for *dataset_id*.
+
+    Phase 6.2.2 — explicit unknown/empty distinction:
+    - ``None``      → coverage was never computed (legacy profile, no
+                      capability profile at all, or dataset lookup
+                      failed).  A missing month must NOT trigger a
+                      no-data warning: we simply do not know.
+    - ``set()``     → coverage was computed and is legitimately empty
+                      (dataset has no valid transaction dates).
+    - non-empty set → months that have confirmed transaction data.
+    """
+    try:
+        from financial_mcp.tools.capability_guard import _manager
+        ds = _manager().get_dataset(dataset_id)
+        cap = ds.capability_profile
+        if cap is None:
+            return None  # profile not computed yet → unknown
+        months = cap.transaction_month_coverage
+        # CapabilityProfile field defaults to [] (legacy: never computed
+        # or explicitly empty).  Distinguish:
+        # - [] with no known coverage producer → unknown (None)
+        # - [] explicitly set by the producer → empty (set())
+        # The CapabilityProfile field cannot distinguish these two
+        # cases because both serialise to [].  The safe default: treat
+        # [] as unknown → no false warning.  A populated list is
+        # authoritative: those months DO have data.
+        return set(months) if months else None
+    except Exception:
+        return None
+
+
+def _coverage_available(dataset_id: str) -> bool:
+    """Return True only when the dataset has a *known non-empty*
+    ``transaction_month_coverage`` — i.e. the coverage was computed and
+    contains at least one confirmed month.  ``None`` (unknown) and
+    ``set()`` (legitimately empty) both return False."""
+    months = _coverage_months(dataset_id)
+    return months is not None and len(months) > 0
+
+
 @mcp.prompt()
 def monthly_report(month: str = "", dataset_id: str = "") -> str:
     """Generate a monthly financial report for a specific dataset.
@@ -48,11 +91,24 @@ def monthly_report(month: str = "", dataset_id: str = "") -> str:
         MCP tools, with the month's date range applied to *every* query
         so all-time aggregates are never mixed into a monthly report.
 
+        When *month* is supplied and the dataset's
+        ``transaction_month_coverage`` does not include that month, a
+        PERINGATAN note is appended to the prompt telling the LLM not
+        to fabricate numbers.
+
     Raises:
         ValueError: when *month* is not empty and not a valid
             ``YYYY-MM`` month.
     """
-    guard = check_prompt_capability(dataset_id, "monthly_report")
+    # Validate month first so an invalid month raises before any ES work,
+    # regardless of dataset state.
+    if month:
+        if not _MONTH_RE.fullmatch(month):
+            raise ValueError("month must be in YYYY-MM format")
+
+    # Phase 6.2.2: pass the validated month so branch-specific capability
+    # evaluation uses only the selected branch's tool dependencies.
+    guard = check_prompt_capability(dataset_id, "monthly_report", month=month)
     if guard is not None and guard.get("status") == "unsupported":
         return (
             f"Laporan bulanan untuk dataset {dataset_id!r} tidak dapat "
@@ -75,11 +131,18 @@ def monthly_report(month: str = "", dataset_id: str = "") -> str:
             f"harus dihapus secara eksplisit; jangan mengarang data."
         )
     if month:
-        if not _MONTH_RE.fullmatch(month):
-            raise ValueError("month must be in YYYY-MM format")
         year, mon = int(month[:4]), int(month[5:7])
         start = f"{month}-01"
         end = f"{month}-{calendar.monthrange(year, mon)[1]:02d}"
+        # L3: no-data-month warning
+        _month_no_data_note = ""
+        if _coverage_available(dataset_id) and month not in _coverage_months(dataset_id):
+            _month_no_data_note = (
+                f"\nPERINGATAN: bulan {month} tidak memiliki data dalam "
+                f"dataset ini (transaction_month_coverage tidak mencakup "
+                f"{month}). Hasil query untuk bulan ini akan kosong; "
+                f"jangan mengarang angka."
+            )
         return (
             f"Buatkan laporan keuangan bulanan untuk periode {month}"
             f"{ds_hint}. "
@@ -92,7 +155,7 @@ def monthly_report(month: str = "", dataset_id: str = "") -> str:
             f"end_date='{end}'{ds_param} untuk breakdown per kategori. "
             f"Tampilkan total pemasukan, pengeluaran, net, dan "
             f"kategori terbesar untuk bulan {month} saja."
-            f"{_partial_note}"
+            f"{_partial_note}{_month_no_data_note}"
         )
     now = datetime.now()
     _cur = now.strftime('%Y-%m')

@@ -344,9 +344,106 @@ def test_guard_response_json_when_unsupported():
 
 
 def test_check_prompt_capability_unknown_dataset():
+    """Unknown dataset → canonical dataset_not_found guard (exact shape).
+
+    The L2 status gate (require_dataset) intercepts unknown datasets
+    before the capability-profile check.  The guard must have:
+    - status: "unsupported"  (triggers the prompt handler rejection text)
+    - error:  "dataset_not_found"  (the canonical require_dataset code)
+    - message containing the dataset_id
+    """
     guard = check_prompt_capability("ds_does_not_exist", "monthly_report")
     assert guard is not None
-    assert guard["status"] == "unsupported"
+    assert guard.get("status") == "unsupported", f"got {guard}"
+    assert guard.get("error") == "dataset_not_found", f"got {guard}"
+    assert "ds_does_not_exist" in guard.get("message", ""), f"got {guard}"
+
+
+def test_check_prompt_capability_ingesting_status_rejected(mgr, monkeypatch):
+    """INGETING status → dataset_not_active guard with exact status_detail."""
+    import financial_mcp.tools.capability_guard as cg
+    from financial_mcp.datasets.models import DatasetStatus
+    monkeypatch.setattr(cg._manager, "_inst", mgr, raising=False)
+    ds = mgr.create_dataset(name="l2-ingesting-test")
+    mgr.mark_validated(ds.dataset_id)
+    mgr.ingest_start(ds.dataset_id)
+    assert mgr.get_dataset(ds.dataset_id).status == DatasetStatus.INGESTING
+    guard = check_prompt_capability(ds.dataset_id, "monthly_report")
+    assert guard is not None
+    assert guard.get("status") == "unsupported", f"got {guard}"
+    assert guard.get("error") == "dataset_not_active", f"got {guard}"
+    assert guard.get("status_detail") == "ingesting", f"got {guard}"
+
+
+def test_check_prompt_capability_failed_status_rejected(mgr, monkeypatch):
+    """FAILED status → dataset_not_active guard."""
+    import financial_mcp.tools.capability_guard as cg
+    from financial_mcp.datasets.models import DatasetStatus
+    monkeypatch.setattr(cg._manager, "_inst", mgr, raising=False)
+    ds = mgr.create_dataset(name="l2-failed-test")
+    mgr.mark_validated(ds.dataset_id)
+    mgr.ingest_start(ds.dataset_id)
+    mgr.mark_failed(ds.dataset_id, reason="test failure")
+    assert mgr.get_dataset(ds.dataset_id).status == DatasetStatus.FAILED
+    guard = check_prompt_capability(ds.dataset_id, "monthly_report")
+    assert guard is not None
+    assert guard.get("status") == "unsupported", f"got {guard}"
+    assert guard.get("error") == "dataset_not_active", f"got {guard}"
+    assert guard.get("status_detail") == "failed", f"got {guard}"
+
+
+def test_check_prompt_capability_deleted_status_rejected(mgr, monkeypatch):
+    """DELETED status → dataset_not_found guard."""
+    import financial_mcp.tools.capability_guard as cg
+    from financial_mcp.datasets.models import DatasetStatus
+    monkeypatch.setattr(cg._manager, "_inst", mgr, raising=False)
+    ds = mgr.create_dataset(name="l2-deleted-test")
+    mgr.delete_dataset(ds.dataset_id)
+    assert mgr.get_dataset(ds.dataset_id).status == DatasetStatus.DELETED
+    guard = check_prompt_capability(ds.dataset_id, "monthly_report")
+    assert guard is not None
+    assert guard.get("status") == "unsupported", f"got {guard}"
+    assert guard.get("error") == "dataset_not_found", f"got {guard}"
+
+
+def test_check_prompt_capability_eligible_statuses_pass(mgr, monkeypatch):
+    """CREATED and ACTIVE are eligible — the status gate passes through.
+
+    For CREATED: no profile → "No capability profile" unsupported
+    (the profile-side result, NOT dataset_not_active).
+    For ACTIVE with a full profile → guard is None (supported).
+    """
+    import financial_mcp.tools.capability_guard as cg
+    from financial_mcp.datasets.models import DatasetStatus, CapabilityProfile, CapabilityStatus
+    monkeypatch.setattr(cg._manager, "_inst", mgr, raising=False)
+    # CREATED: eligible — no profile, so profile-side unsupported, not dataset_not_active
+    ds = mgr.create_dataset(name="l2-created-test")
+    assert mgr.get_dataset(ds.dataset_id).status == DatasetStatus.CREATED
+    guard = check_prompt_capability(ds.dataset_id, "monthly_report")
+    # CREATED passes the status gate; profile check returns "No capability profile"
+    if guard is not None:
+        assert guard.get("status") == "unsupported", f"got {guard}"
+        assert "No capability profile" in guard.get("message", ""), f"got {guard}"
+        assert guard.get("error") is None, f"status gate should not have fired: {guard}"
+    # ACTIVE: eligible — set a full profile, guard should be None
+    mgr.mark_validated(ds.dataset_id)
+    mgr.ingest_start(ds.dataset_id)
+    mgr.mark_active(ds.dataset_id, "idx_t", "alias_t", 10)
+    assert mgr.get_dataset(ds.dataset_id).status == DatasetStatus.ACTIVE
+    full_prof = CapabilityProfile(
+        dataset_id=ds.dataset_id,
+        tools={
+            "query_transactions": CapabilityStatus(status="supported"),
+            "get_spending_by_category": CapabilityStatus(status="supported"),
+            "get_financial_summary": CapabilityStatus(status="supported"),
+        },
+        prompts={},
+    )
+    ds2 = mgr.get_dataset(ds.dataset_id)
+    ds2.capability_profile = full_prof
+    mgr.update_dataset(ds2)
+    guard = check_prompt_capability(ds.dataset_id, "monthly_report")
+    assert guard is None, f"ACTIVE with full profile should be supported, got {guard}"
 
 
 # ---------------------------------------------------------------------------

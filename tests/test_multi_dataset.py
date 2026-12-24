@@ -339,6 +339,7 @@ class TestValidateFlexibleDoc:
         doc = self._valid_doc(
             type="Income",
             source_account=None,
+            amount=500,
             signed_amount=500,
         )
         validate_flexible_doc(doc, currency="IDR")
@@ -377,6 +378,70 @@ class TestValidateFlexibleDoc:
         from financial_mcp.es_client import validate_flexible_doc
         with pytest.raises(ValueError, match="currency"):
             validate_flexible_doc(self._valid_doc(currency=""), currency="IDR")
+
+    # -- Transfer branch semantics (Phase 6.2 regression) -----------------
+
+    def test_transfer_zero_amount_rejected(self):
+        from financial_mcp.es_client import validate_flexible_doc
+        doc = self._valid_doc(
+            type="Transfer",
+            amount=0,
+            signed_amount=None,
+            source_account="BNI",
+            destination_account="Gopay",
+        )
+        with pytest.raises(ValueError, match="Transfer amount must be > 0"):
+            validate_flexible_doc(doc, currency="IDR")
+
+    def test_transfer_requires_destination_account(self):
+        from financial_mcp.es_client import validate_flexible_doc
+        # Empty-string destination means the column exists in the source CSV
+        # but the row left it blank — rejected.  destination_account=None
+        # (dataset has no destination column) is not rejected.
+        doc = self._valid_doc(
+            type="Transfer",
+            amount=150,
+            signed_amount=-150,
+            source_account="BNI",
+            destination_account="",
+        )
+        with pytest.raises(ValueError, match="Transfer requires a non-empty"):
+            validate_flexible_doc(doc, currency="IDR")
+
+    def test_transfer_source_equals_destination_rejected(self):
+        from financial_mcp.es_client import validate_flexible_doc
+        doc = self._valid_doc(
+            type="Transfer",
+            amount=150,
+            signed_amount=-150,
+            source_account="BNI",
+            destination_account="BNI",
+        )
+        with pytest.raises(ValueError, match="must differ from source_account"):
+            validate_flexible_doc(doc, currency="IDR")
+
+    def test_transfer_magnitude_must_equal_amount(self):
+        from financial_mcp.es_client import validate_flexible_doc
+        doc = self._valid_doc(
+            type="Transfer",
+            amount=150,
+            signed_amount=-999,
+            source_account="BNI",
+            destination_account="Gopay",
+        )
+        with pytest.raises(ValueError, match="signed_amount magnitude must equal amount"):
+            validate_flexible_doc(doc, currency="IDR")
+
+    def test_transfer_subunit_decimal_magnitude_ok(self):
+        from financial_mcp.es_client import validate_flexible_doc
+        doc = self._valid_doc(
+            type="Transfer",
+            amount=Decimal("50000.50"),
+            signed_amount=Decimal("-50000.50"),
+            source_account="BNI",
+            destination_account="Gopay",
+        )
+        validate_flexible_doc(doc, currency="IDR", allow_subunit=True)
 
 
 # ---------------------------------------------------------------------------

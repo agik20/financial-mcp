@@ -230,6 +230,16 @@ class IngestResult:
     # None when no converted documents were produced.
     signed_coverage: Optional[Dict[str, str]] = None
 
+    # Phase 6.2.2: sorted list of distinct "YYYY-MM" months present in the
+    # canonical transaction_date values of the ingested documents.
+    # - None      → producer was not called (unknown / uncomputed).
+    # - []        → producer ran and found no valid dates (legitimately
+    #               empty dataset).
+    # - ["2025-01", "2025-02", ...] → months with transaction data.
+    # Persisted in CapabilityProfile.transaction_month_coverage so the
+    # monthly_report prompt can warn about months without data.
+    transaction_month_coverage: Optional[List[str]] = None
+
     # F-058: structured configuration resolution report.
     # {"currency": ..., "allow_subunit": ..., "source": "persisted"|"explicit"}
     # Set when *dataset_id* is supplied; None on the legacy global path.
@@ -377,7 +387,10 @@ def _dataset_manager():
     return DatasetManager()
 
 
-def _run_capability_recomputation(dataset_id: str) -> str:
+def _run_capability_recomputation(
+    dataset_id: str,
+    transaction_month_coverage: Optional[List[str]] = None,
+) -> str:
     """F-060: one authoritative post-ingestion capability update.
 
     Measures ``signed_amount`` coverage from the actual documents now
@@ -385,6 +398,13 @@ def _run_capability_recomputation(dataset_id: str) -> str:
     not source-column presence), then calls
     :meth:`DatasetManager.recompute_capabilities` and persists the
     profile.
+
+    Phase 6.2.2: *transaction_month_coverage* — when supplied (from the
+    in-memory producer in ``ingest_dataset_csv``), is forwarded to
+    ``recompute_capabilities`` so it is persisted into the capability
+    profile.  ``None`` means the producer was not called (e.g. legacy
+    JSON ingest path without the in-memory docs); the existing stored
+    value is preserved in that case.
 
     Returns a structured outcome string: ``"ok"``,
     ``"failed: <reason>"`` (ingestion success is preserved and the
@@ -440,7 +460,14 @@ def _run_capability_recomputation(dataset_id: str) -> str:
         signed_coverage = {t: _cov(t) for t in ("Income", "Expense", "Transfer")}
 
         # 2. Recompute + persist via the supported manager flow.
-        mgr.recompute_capabilities(dataset_id, signed_coverage=signed_coverage)
+        # Phase 6.2.2: forward transaction_month_coverage so it is
+        # persisted into the profile.  None (producer not called) →
+        # recompute_capabilities preserves the existing stored value.
+        mgr.recompute_capabilities(
+            dataset_id,
+            signed_coverage=signed_coverage,
+            transaction_month_coverage=transaction_month_coverage,
+        )
         return "ok"
     except Exception as e:  # noqa: BLE001 — report, never fail the ingest
         logger.warning(
@@ -1084,7 +1111,8 @@ def run_ingest(
                 # active_alias via _dataset_manager(), so it queries the
                 # correct alias even for first-time ingestion.
                 result.capability_recomputation = _run_capability_recomputation(
-                    dataset_id
+                    dataset_id,
+                    transaction_month_coverage=result.transaction_month_coverage,
                 )
             return result
 
@@ -1576,8 +1604,16 @@ def ingest_dataset_csv(
     # for the dataset's "signed_amount" capability.  Computed on the same
     # document list that is validated and indexed, so it reflects exactly
     # what the tools will see.
-    from financial_mcp.schema.coverage import compute_post_conversion_coverage
+    from financial_mcp.schema.coverage import (
+        compute_post_conversion_coverage,
+        compute_transaction_month_coverage,
+    )
     _signed_coverage = compute_post_conversion_coverage(docs)
+    # Phase 6.2.2: extract transaction month coverage from the canonical
+    # transaction_date values in the same in-memory document list.
+    # This is the authoritative producer: no ES aggregation, no full-index
+    # scan — the docs are already in memory before the bulk stage.
+    _tx_month_coverage = compute_transaction_month_coverage(docs)
 
     # Build a JSON payload and run the staging workflow via the existing
     # dataset-aware path by writing to a temp file that _load_dataset_documents
@@ -1638,6 +1674,7 @@ def ingest_dataset_csv(
             "allow_subunit": stats["allow_subunit"],
         }
         result.signed_coverage = _signed_coverage
+        result.transaction_month_coverage = _tx_month_coverage
         return result
     finally:
         os.unlink(tmp_path)

@@ -235,12 +235,31 @@ class DatasetManager:
             if last_ing is None:
                 # INGESTING but no ingestion record at all — pre-ingest
                 # crash; safe to transition to FAILED (no ES state changed).
-                self.mark_failed(ds.dataset_id, "stuck INGESTING with no ingestion record")
-                results.append({
-                    "dataset_id": ds.dataset_id,
-                    "action": "recovered",
-                    "detail": "no ingestion record; marked FAILED",
-                })
+                # Use conditional_fail to guard against a concurrent write
+                # that has already moved the dataset out of INGESTING.
+                ok = self.repo.conditional_fail(
+                    ds.dataset_id,
+                    from_status=DatasetStatus.INGESTING,
+                    reason="stuck INGESTING with no ingestion record",
+                )
+                if ok:
+                    results.append({
+                        "dataset_id": ds.dataset_id,
+                        "action": "recovered",
+                        "detail": "no ingestion record; marked FAILED",
+                    })
+                else:
+                    # Another process already advanced the dataset; do not
+                    # overwrite the newer state.
+                    results.append({
+                        "dataset_id": ds.dataset_id,
+                        "action": "ambiguous",
+                        "detail": (
+                            "no ingestion record but dataset state has "
+                            "already changed (concurrent recovery); "
+                            "skipped to avoid overwriting newer state."
+                        ),
+                    })
                 continue
 
             # INGESTING with a terminal ingestion record: the alias switch
@@ -251,13 +270,19 @@ class DatasetManager:
 
             if actual_target == expected_target:
                 # Unambiguous: alias already points to the new index.
-                try:
-                    self.mark_active(
-                        ds.dataset_id,
-                        active_index=actual_target or "",
-                        active_alias=alias,
-                        doc_count=last_ing.document_count,
-                    )
+                # Use conditional_activate to atomically guard the
+                # INGESTING→ACTIVE transition against a concurrent write.
+                from datetime import datetime, timezone
+                now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                ok = self.repo.conditional_activate(
+                    ds.dataset_id,
+                    from_status=DatasetStatus.INGESTING,
+                    active_index=actual_target or "",
+                    active_alias=alias,
+                    document_count=last_ing.document_count,
+                    last_ingested_at=now,
+                )
+                if ok:
                     results.append({
                         "dataset_id": ds.dataset_id,
                         "action": "recovered",
@@ -266,14 +291,17 @@ class DatasetManager:
                             f"(staging); marked ACTIVE"
                         ),
                     })
-                except Exception as exc:
+                else:
+                    # The dataset was already moved out of INGESTING by
+                    # another process before our update ran.
                     results.append({
                         "dataset_id": ds.dataset_id,
                         "action": "ambiguous",
                         "detail": (
-                            f"alias targets {actual_target!r} but "
-                            f"mark_active failed: {exc}. "
-                            f"Operator should call mark_active() manually."
+                            f"alias {alias!r} targets {actual_target!r} but "
+                            f"the dataset state has already changed "
+                            f"(concurrent recovery); skipped to avoid "
+                            f"overwriting newer state."
                         ),
                     })
             else:
@@ -299,6 +327,7 @@ class DatasetManager:
         profile=None,
         mapping=None,
         signed_coverage=None,
+        transaction_month_coverage: Optional[List[str]] = None,
     ) -> "CapabilityProfile":
         """Evaluate and persist the capability profile for a dataset.
 
@@ -309,11 +338,14 @@ class DatasetManager:
         so MCP tools can read it without re-profiling the source file.
 
         *signed_coverage* (F-054): post-conversion ``signed_amount``
-        value coverage per transaction type (output of
-        :func:`financial_mcp.schema.coverage.
-        compute_post_conversion_coverage`).  Pass it when converted
-        documents are available so the "signed_amount" capability
-        reflects canonical coverage rather than source-column presence.
+        value coverage per transaction type.  Pass it when converted
+        documents are available.
+
+        *transaction_month_coverage* (L3): a list of "YYYY-MM" strings
+        for the months present in the transaction data.  Pass it when
+        the month distribution is known (e.g. from the source-file
+        profiler or a post-conversion scan); the monthly_report prompt
+        uses this to warn about months with no data.  Omit when unknown.
         """
         from financial_mcp.schema.capability import compute_profile
 
@@ -327,6 +359,7 @@ class DatasetManager:
             dataset.dataset_id, profile, mapping,
             allow_subunit=dataset.allow_subunit,
             signed_coverage=signed_coverage,
+            transaction_month_coverage=transaction_month_coverage,
         )
         dataset.capability_profile = cap_profile
         self.repo.update_dataset(dataset)
@@ -336,6 +369,7 @@ class DatasetManager:
         self,
         dataset_id: str,
         signed_coverage: Optional[Dict[str, str]] = None,
+        transaction_month_coverage: Optional[List[str]] = None,
     ) -> "CapabilityProfile":
         """Recompute and persist the capability profile for an ingested
         dataset using live post-conversion coverage (F-054 supported flow).
@@ -348,6 +382,13 @@ class DatasetManager:
         canonical capability reflects the actual indexed documents, not
         source-column presence.
 
+        Phase 6.2.2: *transaction_month_coverage* — when supplied, is
+        forwarded to :func:`compute_profile` and persisted into the new
+        profile.  When ``None`` (producer not called, e.g. the MCP
+        ``recompute_capabilities`` tool path without in-memory docs), the
+        existing stored value is preserved so a plain recompute does not
+        silently wipe a previously computed coverage.
+
         Args:
             dataset_id: The dataset to recompute.
             signed_coverage: Post-conversion coverage dict as produced by
@@ -355,6 +396,11 @@ class DatasetManager:
                 compute_post_conversion_coverage`, or a live-ES coverage
                 measurement.  ``None`` falls back to source-mapping
                 presence (legacy path).
+            transaction_month_coverage: Sorted list of ``"YYYY-MM"``
+                months with transaction data, computed by
+                :func:`financial_mcp.schema.coverage.
+                compute_transaction_month_coverage`.  ``None`` preserves
+                the existing stored value.
 
         Returns:
             The updated :class:`CapabilityProfile`.
@@ -399,12 +445,20 @@ class DatasetManager:
                 for src in source_cols
             ],
         )
+        # Phase 6.2.2: preserve the existing stored transaction_month_coverage
+        # when the caller does not supply a new value (None).  This prevents
+        # a plain recompute (MCP tool path without in-memory docs) from
+        # silently wiping a previously computed coverage.
+        _effective_month_coverage = transaction_month_coverage
+        if _effective_month_coverage is None and dataset.capability_profile is not None:
+            _effective_month_coverage = dataset.capability_profile.transaction_month_coverage
         cap_profile: CapabilityProfile = compute_profile(
             dataset.dataset_id,
             synthetic_profile,
             mapping,
             allow_subunit=dataset.allow_subunit,
             signed_coverage=signed_coverage,
+            transaction_month_coverage=_effective_month_coverage,
         )
         dataset.capability_profile = cap_profile
         self.repo.update_dataset(dataset)

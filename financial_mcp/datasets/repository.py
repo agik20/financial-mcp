@@ -274,6 +274,76 @@ class DatasetRepository:
         )
         self.conn.commit()
 
+    def conditional_activate(
+        self,
+        dataset_id: str,
+        from_status: str,
+        active_index: str,
+        active_alias: str,
+        document_count: int,
+        last_ingested_at: str,
+    ) -> bool:
+        """Atomic INGESTING → ACTIVE transition guarded by *from_status*.
+
+        Executes ``UPDATE ... WHERE dataset_id=? AND status=?`` so two
+        concurrent recovery processes cannot both write the transition:
+        the second sees zero rows affected (stale read → no-op).
+
+        Returns True when the row was updated, False when the status had
+        already changed.
+        """
+        cur = self.conn.execute(
+            """UPDATE datasets
+                 SET status='active',
+                     active_index=?,
+                     active_alias=?,
+                     document_count=?,
+                     last_ingested_at=?,
+                     updated_at=?
+               WHERE dataset_id=? AND status=?""",
+            (
+                active_index,
+                active_alias,
+                document_count,
+                last_ingested_at,
+                _utcnow(),
+                dataset_id,
+                from_status,
+            ),
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def conditional_fail(
+        self,
+        dataset_id: str,
+        from_status: str,
+        reason: str,
+    ) -> bool:
+        """Atomic INGESTING → FAILED transition guarded by *from_status*.
+
+        Appends *reason* to the description only when the update actually
+        fires.  Returns True when the row was updated, False when the
+        status had already changed (stale read → no write).
+        """
+        cur = self.conn.execute(
+            "SELECT description FROM datasets WHERE dataset_id=?",
+            (dataset_id,),
+        ).fetchone()
+        desc = cur["description"] if cur else ""
+        new_desc = (desc + f"\n[failed: {reason}]" if reason else desc) or desc
+
+        affected = self.conn.execute(
+            """UPDATE datasets
+                 SET status='failed',
+                     description=?,
+                     updated_at=?
+               WHERE dataset_id=? AND status=?""",
+            (new_desc, _utcnow(), dataset_id, from_status),
+        )
+        self.conn.commit()
+        return affected.rowcount > 0
+
     def delete_dataset(self, dataset_id: str) -> bool:
         """Mark a dataset deleted and cascade-delete its ingestion history.
 

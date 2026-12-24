@@ -16,6 +16,20 @@ from dataclasses import dataclass, field as dc_field
 from typing import Any, Dict, FrozenSet, List, Optional, Set
 
 from financial_mcp.datasets.models import CapabilityProfile, CapabilityStatus
+from financial_mcp.schema.mapper import REQUIRED_CANONICAL, OPTIONAL_CANONICAL
+
+#: Source-side canonical field set the capability layer tracks.
+#: Derived from :data:`financial_mcp.schema.mapper.REQUIRED_CANONICAL`
+#: and :data:`financial_mcp.schema.mapper.OPTIONAL_CANONICAL` so a new
+#: canonical field added to the mapper automatically appears in
+#: ``CapabilityProfile.missing_fields`` without a hand-written copy.
+#:
+#: Phase 6.2.3.1: this was previously a 12-element literal duplicated
+#: inside :func:`compute_profile`; it is now a module-level constant
+#: derived from the mapper so the two cannot drift apart.
+SOURCE_CANONICAL_ALL: frozenset = frozenset(
+    REQUIRED_CANONICAL + OPTIONAL_CANONICAL
+)
 
 
 # ---------------------------------------------------------------------------
@@ -87,6 +101,13 @@ class PromptRequirements:
     tool_requirements: FrozenSet[str]  # tool names this prompt depends on
     mandatory: FrozenSet[str] = frozenset()
     notes: str = ""
+    # Phase 6.2.2: branch-specific tool dependencies for prompts whose
+    # execution path selects a tool subset at runtime.  When set, the
+    # pre-computed prompts[entry] in the CapabilityProfile is the
+    # *superset* status (union of all branches).  The live check
+    # (check_prompt_capability) evaluates only the selected branch.
+    explicit_month_tools: Optional[FrozenSet[str]] = None
+    no_month_tools: Optional[FrozenSet[str]] = None
 
 
 PROMPT_REQUIREMENTS: Dict[str, PromptRequirements] = {
@@ -100,7 +121,17 @@ PROMPT_REQUIREMENTS: Dict[str, PromptRequirements] = {
         }),
         notes="Monthly report needs date-scoped queries, category breakdown, "
               "and income/expense totals. signed_amount optional (income "
-              "figure falls back to amount when not present).",
+              "figure falls back to amount when not present). "
+              "Branch-aware: explicit month uses query_transactions + "
+              "get_spending_by_category; no month uses get_financial_summary + "
+              "get_spending_by_category.",
+        # Phase 6.2.2: branch-specific dependencies
+        explicit_month_tools=frozenset({
+            "query_transactions", "get_spending_by_category",
+        }),
+        no_month_tools=frozenset({
+            "get_financial_summary", "get_spending_by_category",
+        }),
     ),
     "spending_analysis": PromptRequirements(
         prompt="spending_analysis",
@@ -261,6 +292,7 @@ def compute_profile(
     *,
     allow_subunit: bool = False,
     signed_coverage: Optional[Dict[str, str]] = None,
+    transaction_month_coverage: Optional[List[str]] = None,
 ) -> CapabilityProfile:
     """Compute and return a :class:`CapabilityProfile` for *dataset_id*.
 
@@ -268,6 +300,12 @@ def compute_profile(
     signed_amount value coverage per transaction type.  Pass it whenever
     converted documents are available (the ingestion flow always has
     them); the legacy source-only call path may omit it.
+
+    *transaction_month_coverage* (L3) is a list of "YYYY-MM" strings
+    indicating which calendar months are present in the transaction data.
+    The monthly_report prompt uses this to warn about months with no data.
+    Omit it when the coverage information is not available (the field
+    defaults to an empty list on the resulting profile).
     """
     available = derive_capabilities(
         profile, mapping,
@@ -276,21 +314,10 @@ def compute_profile(
     )
 
     available_fields: List[str] = sorted(
-        f for f in (
-            "transaction_date", "transaction_type", "amount", "signed_amount",
-            "category", "sub_category", "source_account",
-            "destination_account", "description", "parent_category",
-            "pay_cycle", "transaction_id",
-        )
+        f for f in SOURCE_CANONICAL_ALL
         if f in available or _field_present(profile, mapping, f)
     )
-    all_fields = [
-        "transaction_date", "transaction_type", "amount", "signed_amount",
-        "category", "sub_category", "source_account",
-        "destination_account", "description", "parent_category",
-        "pay_cycle", "transaction_id",
-    ]
-    missing_fields = [f for f in all_fields if f not in available_fields]
+    missing_fields = [f for f in sorted(SOURCE_CANONICAL_ALL) if f not in available_fields]
 
     tools: Dict[str, CapabilityStatus] = {}
     for name, tool_req in TOOL_REQUIREMENTS.items():
@@ -351,5 +378,6 @@ def compute_profile(
         missing_fields=missing_fields,
         tools=tools,
         prompts=prompts,
+        transaction_month_coverage=list(transaction_month_coverage) if transaction_month_coverage else [],
         computed_at=computed_at,
     )

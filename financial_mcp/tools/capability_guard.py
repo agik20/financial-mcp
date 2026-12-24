@@ -7,7 +7,7 @@ safe to import from anywhere.
 """
 
 import json
-from typing import Any, Dict, Optional
+from typing import Any, Dict, FrozenSet, Optional
 
 from financial_mcp.datasets.manager import DatasetManager, DatasetNotFound
 from financial_mcp.datasets.models import DatasetStatus
@@ -172,10 +172,46 @@ def guard_response(guard: Optional[Dict[str, Any]], dataset_id: Optional[str]) -
 def check_prompt_capability(
     dataset_id: str,
     prompt_name: str,
+    month: str = "",
 ) -> Optional[Dict[str, Any]]:
-    """Same contract as :func:`check_tool_capability` for prompts."""
+    """Same contract as :func:`check_tool_capability` for prompts.
+
+    L2: also gates on dataset status via :func:`require_dataset` so
+    prompts are rejected for non-queryable statuses with a structured
+    guard dict instead of a raw exception.
+
+    *eligible* statuses: CREATED, ACTIVE
+    *rejected* statuses: PROFILING, MAPPING_REQUIRED, VALIDATED,
+        INGESTING, FAILED, DELETING, DELETED
+    (see :func:`require_dataset` for the canonical guard logic)
+
+    Phase 6.2.2 — branch-aware evaluation: when *month* is non-empty and
+    the prompt has branch-specific tool requirements, only the selected
+    branch's dependencies are evaluated.  An unavailable dependency in
+    the *unselected* branch does not degrade the result.
+    """
     if not dataset_id:
         return None
+    # L2: canonical status gate — identical to the guard used by tools
+    status_guard = require_dataset(dataset_id, prompt_name)
+    if status_guard is not None:
+        # Normalise the canonical status-gate guard into the guard shape
+        # the prompt handler understands ("status" key).  The raw
+        # require_dataset dict uses "error" for the code; the handler
+        # checks guard["status"] == "unsupported" to trigger the
+        # rejection text.  Both error types (dataset_not_found and
+        # dataset_not_active) map to "unsupported" — the handler
+        # prints the "message" field either way.
+        code = status_guard.get("error", "unknown")
+        return {
+            "status": "unsupported",
+            "prompt": prompt_name,
+            "dataset_id": dataset_id,
+            "error": code,
+            "status_detail": status_guard.get("status", ""),
+            "missing_capabilities": [],
+            "message": status_guard.get("message", f"dataset error: {code}"),
+        }
     mgr = _manager()
     try:
         dataset = mgr.get_dataset(dataset_id)
@@ -196,7 +232,13 @@ def check_prompt_capability(
             "missing_capabilities": [],
             "message": "No capability profile computed yet; ingest first.",
         }
+    # Phase 6.2.2: branch-aware evaluation.  For prompts that have
+    # branch-specific tool requirements, evaluate only the selected
+    # branch's tools instead of the pre-computed superset status.
     entry = profile.prompt_status(prompt_name)
+    branch_tools = _branch_tools(prompt_name, month, profile)
+    if branch_tools is not None:
+        entry = _evaluate_branch(entry, branch_tools, profile, dataset.dataset_id)
     if entry.status == "supported":
         return None
     return {
@@ -206,6 +248,67 @@ def check_prompt_capability(
         "missing_capabilities": entry.missing_capabilities,
         "message": entry.reason or "",
     }
+
+
+def _branch_tools(
+    prompt_name: str,
+    month: str,
+    profile,
+):
+    """Return the branch-specific tool set for *prompt_name* when a
+    branch is selected, or ``None`` when the prompt has no branch
+    requirements (use the pre-computed entry as-is)."""
+    from financial_mcp.schema.capability import PROMPT_REQUIREMENTS
+    pret = PROMPT_REQUIREMENTS.get(prompt_name)
+    if pret is None:
+        return None
+    if month:
+        return pret.explicit_month_tools
+    else:
+        return pret.no_month_tools
+
+
+def _evaluate_branch(
+    entry,
+    branch_tools,
+    profile,
+    dataset_id: str,
+):
+    """Re-evaluate *entry* considering only *branch_tools*.
+
+    An unavailable dependency in the unselected branch does not degrade
+    the result.  A shared dependency (in both branches) still degrades
+    both.
+    """
+    if not branch_tools:
+        return entry
+    # Determine which tools in the branch are unavailable and why.
+    statuses: Dict[str, str] = {}
+    missing: list = []
+    for tool_name in branch_tools:
+        t_entry = profile.tool_status(tool_name)
+        statuses[tool_name] = t_entry.status
+        if t_entry.status != "supported":
+            missing.extend(t_entry.missing_capabilities)
+    if "unsupported" in statuses.values():
+        unavailable = [t for t, s in statuses.items() if s == "unsupported"]
+        return type(entry)(
+            status="unsupported",
+            missing_capabilities=sorted(set(missing)),
+            reason=f"tools unavailable: {', '.join(sorted(unavailable))}",
+        )
+    if "partial" in statuses.values():
+        partial = [t for t, s in statuses.items() if s == "partial"]
+        return type(entry)(
+            status="partial",
+            missing_capabilities=sorted(set(missing)),
+            reason=f"dependent tools partial: {', '.join(sorted(partial))}",
+        )
+    return type(entry)(
+        status="supported",
+        missing_capabilities=[],
+        reason=entry.reason,
+    )
 
 
 def check_optional_filter_capability(
