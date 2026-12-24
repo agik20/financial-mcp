@@ -80,11 +80,11 @@ class TestRepository:
 
     def test_update_dataset_persists_capability_profile(self, repo):
         from financial_mcp.datasets.models import CapabilityProfile, CapabilityStatus
+        from tests.profile_factory import make_profile
         ds = repo.create_dataset(dataset_name="P", currency="IDR")
-        profile = CapabilityProfile(
-            dataset_id=ds.dataset_id,
+        profile = make_profile(
+            ds.dataset_id,
             available_fields=["amount"],
-            missing_fields=["category"],
             tools={"get_all_transactions": CapabilityStatus(status="supported")},
             prompts={},
         )

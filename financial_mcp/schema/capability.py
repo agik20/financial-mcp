@@ -301,11 +301,19 @@ def compute_profile(
     converted documents are available (the ingestion flow always has
     them); the legacy source-only call path may omit it.
 
-    *transaction_month_coverage* (L3) is a list of "YYYY-MM" strings
-    indicating which calendar months are present in the transaction data.
-    The monthly_report prompt uses this to warn about months with no data.
-    Omit it when the coverage information is not available (the field
-    defaults to an empty list on the resulting profile).
+    *transaction_month_coverage* (L3, Phase 6.2.4 Defect A) is a list of
+    "YYYY-MM" strings indicating which calendar months are present in the
+    transaction data.  The monthly_report prompt uses this to warn about
+    months with no data.
+
+    ``None`` and ``[]`` are **distinct** and must not be collapsed:
+
+    - ``None`` → the producer never ran → ``coverage_computed=False``
+      (state UNKNOWN); the persisted list is ``[]``.
+    - ``[]``   → the producer ran and found no valid transaction months →
+      ``coverage_computed=True`` (state CONFIRMED_EMPTY).
+    - ``["2025-01", ...]`` → producer ran → ``coverage_computed=True``
+      (state KNOWN).
     """
     available = derive_capabilities(
         profile, mapping,
@@ -372,12 +380,25 @@ def compute_profile(
     import datetime
     computed_at = datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%SZ")
 
+    # Phase 6.2.4 (Defect A): ``None`` (producer never ran → UNKNOWN) and
+    # ``[]`` (producer ran, no valid months → CONFIRMED_EMPTY) must NOT be
+    # collapsed into the same persisted state.  ``coverage_computed`` is the
+    # discriminator; the list itself is normalised to a sorted list of
+    # distinct month strings either way.
+    coverage_computed = transaction_month_coverage is not None
+    coverage_months = (
+        sorted(set(transaction_month_coverage))
+        if transaction_month_coverage
+        else []
+    )
+
     return CapabilityProfile(
         dataset_id=dataset_id,
         available_fields=available_fields,
         missing_fields=missing_fields,
         tools=tools,
         prompts=prompts,
-        transaction_month_coverage=list(transaction_month_coverage) if transaction_month_coverage else [],
+        transaction_month_coverage=coverage_months,
+        coverage_computed=coverage_computed,
         computed_at=computed_at,
     )

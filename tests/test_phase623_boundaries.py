@@ -54,6 +54,7 @@ from financial_mcp.schema.mapper import ColumnMapping, REQUIRED_CANONICAL, OPTIO
 import financial_mcp.tools.datasets as tools_ds
 import financial_mcp.tools.capability_guard as cg
 import financial_mcp.server as srv
+from tests.profile_factory import make_profile
 
 
 def _mcp_tool(fn_name: str):
@@ -91,8 +92,8 @@ def _make_active_ds(mgr: DatasetManager, name: str = "ac") -> Dataset:
     mgr.mark_validated(ds.dataset_id)
     mgr.ingest_start(ds.dataset_id)
     mgr.mark_active(ds.dataset_id, "idx_a", "ds_a_alias", 100)
-    prof = CapabilityProfile(
-        dataset_id=ds.dataset_id,
+    prof = make_profile(
+        ds.dataset_id,
         tools={
             "query_transactions": CapabilityStatus(status="supported"),
             "get_spending_by_category": CapabilityStatus(status="supported"),
@@ -436,8 +437,8 @@ class TestL3RecomputePath:
     def test_explicit_coverage_replaces_stored_value(self, tmp_path):
         mgr = _mgr(tmp_path)
         ds = self._make_ds_with_mapping(mgr, "ac04")
-        prof = CapabilityProfile(
-            dataset_id=ds.dataset_id,
+        prof = make_profile(
+            ds.dataset_id,
             transaction_month_coverage=["2025-01"],
         )
         ds2 = mgr.get_dataset(ds.dataset_id)
@@ -458,8 +459,8 @@ class TestL3RecomputePath:
         not wipe an existing coverage value."""
         mgr = _mgr(tmp_path)
         ds = self._make_ds_with_mapping(mgr, "ac04-keep")
-        prof = CapabilityProfile(
-            dataset_id=ds.dataset_id,
+        prof = make_profile(
+            ds.dataset_id,
             transaction_month_coverage=["2024-11", "2024-12"],
         )
         ds2 = mgr.get_dataset(ds.dataset_id)
@@ -500,8 +501,8 @@ class TestMonthlyNoDataWarning:
         mgr.mark_validated(ds.dataset_id)
         mgr.ingest_start(ds.dataset_id)
         mgr.mark_active(ds.dataset_id, "idx_m", "ds_m_alias", 100)
-        prof = CapabilityProfile(
-            dataset_id=ds.dataset_id,
+        prof = make_profile(
+            ds.dataset_id,
             tools={
                 "query_transactions": CapabilityStatus(status="supported"),
                 "get_spending_by_category": CapabilityStatus(status="supported"),

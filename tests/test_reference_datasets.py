@@ -430,8 +430,9 @@ def test_check_prompt_capability_eligible_statuses_pass(mgr, monkeypatch):
     mgr.ingest_start(ds.dataset_id)
     mgr.mark_active(ds.dataset_id, "idx_t", "alias_t", 10)
     assert mgr.get_dataset(ds.dataset_id).status == DatasetStatus.ACTIVE
-    full_prof = CapabilityProfile(
-        dataset_id=ds.dataset_id,
+    from tests.profile_factory import make_profile
+    full_prof = make_profile(
+        ds.dataset_id,
         tools={
             "query_transactions": CapabilityStatus(status="supported"),
             "get_spending_by_category": CapabilityStatus(status="supported"),
@@ -689,7 +690,7 @@ def test_ingest_result_conversion_stats_structure(monkeypatch):
     so skipped rows are never silently discarded."""
     from financial_mcp.ingest import IngestResult, ingest_dataset_csv
 
-    def fake_run_ingest(data_path, *, dataset_id=None, allow_subunit=False):
+    def fake_run_ingest(data_path, *, dataset_id=None, allow_subunit=False, **kw):
         return IngestResult(success=True, expected_docs=0, indexed_docs=0)
 
     monkeypatch.setattr("financial_mcp.ingest.run_ingest", fake_run_ingest)
@@ -719,7 +720,7 @@ def test_ingest_result_conversion_stats_no_skips():
     import financial_mcp.ingest as _ing
     from financial_mcp.ingest import IngestResult, ingest_dataset_csv
 
-    def fake_run_ingest(data_path, *, dataset_id=None, allow_subunit=False):
+    def fake_run_ingest(data_path, *, dataset_id=None, allow_subunit=False, **kw):
         return IngestResult(success=True, expected_docs=0, indexed_docs=0)
 
     orig = _ing.run_ingest

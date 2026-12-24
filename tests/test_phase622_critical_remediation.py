@@ -34,6 +34,7 @@ from financial_mcp.schema.capability import compute_profile
 from financial_mcp.schema.coverage import compute_transaction_month_coverage
 from financial_mcp.schema.mapper import ColumnMapping, REQUIRED_CANONICAL, OPTIONAL_CANONICAL
 from financial_mcp.schema.profiler import FileProfile
+from tests.profile_factory import make_profile
 
 
 # ---------------------------------------------------------------------------
@@ -162,37 +163,57 @@ class TestCoverageUnknownVsEmpty:
     """
 
     def test_none_coverage_is_not_available(self, tmp_path):
-        """Legacy profile with transaction_month_coverage=[] but
-        _coverage_months returns None when field was never stored."""
+        """UNKNOWN state: coverage_computed=False → _coverage_months
+        returns None even though the stored list is empty.
+
+        Phase 6.2.4 (Defect A): the state is carried by the explicit
+        ``coverage_computed`` flag, NOT by list emptiness.  A legacy
+        profile (flag False) is UNKNOWN."""
         mgr = _mgr(tmp_path)
         ds = mgr.create_dataset(name="ac06-none")
-        # A profile with empty coverage set — but the field exists in the
-        # profile, so the stored value is the empty set.  _coverage_months
-        # distinguishes: set() → returns None (unknown), not a set().
-        prof = CapabilityProfile(
-            dataset_id=ds.dataset_id,
-            transaction_month_coverage=[],  # empty — producer found no months
+        prof = make_profile(
+            ds.dataset_id,
+            transaction_month_coverage=[],
+            coverage_computed=False,  # UNKNOWN — producer never ran
         )
         ds.capability_profile = prof
         mgr.update_dataset(ds)
 
-        # Reload — the stored value is the empty set
         mgr2 = _mgr(tmp_path)
         loaded = mgr2.get_dataset(ds.dataset_id)
-        # server.py _coverage_months: set() → returns None (unknown)
         import financial_mcp.server as srv
         import financial_mcp.tools.capability_guard as cg
         cg._manager._inst = mgr2
         result = srv._coverage_months(ds.dataset_id)
-        # Empty set is stored; _coverage_months returns None for empty/unknown
-        assert result is None, f"expected None for empty coverage, got {result!r}"
+        assert result is None, f"expected None for unknown coverage, got {result!r}"
+        assert not srv._coverage_available(ds.dataset_id)
+
+    def test_confirmed_empty_coverage_is_set_but_not_available(self, tmp_path):
+        """CONFIRMED_EMPTY state: coverage_computed=True + [] → set(),
+        but ``_coverage_available`` is still False (no confirmed month)."""
+        mgr = _mgr(tmp_path)
+        ds = mgr.create_dataset(name="ac06-confirmed-empty")
+        prof = make_profile(
+            ds.dataset_id,
+            transaction_month_coverage=[],
+            coverage_computed=True,  # producer ran, found no valid dates
+        )
+        ds.capability_profile = prof
+        mgr.update_dataset(ds)
+
+        mgr2 = _mgr(tmp_path)
+        import financial_mcp.server as srv
+        import financial_mcp.tools.capability_guard as cg
+        cg._manager._inst = mgr2
+        result = srv._coverage_months(ds.dataset_id)
+        assert result == set(), f"expected empty set, got {result!r}"
         assert not srv._coverage_available(ds.dataset_id)
 
     def test_known_months_are_available(self, tmp_path):
         mgr = _mgr(tmp_path)
         ds = mgr.create_dataset(name="ac06-known")
-        prof = CapabilityProfile(
-            dataset_id=ds.dataset_id,
+        prof = make_profile(
+            ds.dataset_id,
             transaction_month_coverage=["2025-01", "2025-02", "2025-03"],
         )
         ds.capability_profile = prof
@@ -216,8 +237,8 @@ class TestCoverageUnknownVsEmpty:
         mgr.ingest_start(ds.dataset_id)
         mgr.mark_active(ds.dataset_id, "idx_x", "ds_x_alias", 100)
         # No coverage in the profile
-        prof = CapabilityProfile(
-            dataset_id=ds.dataset_id,
+        prof = make_profile(
+            ds.dataset_id,
             tools={
                 "query_transactions": CapabilityStatus(status="supported"),
                 "get_spending_by_category": CapabilityStatus(status="supported"),
@@ -256,8 +277,8 @@ class TestCoveragePersistenceRoundTrip:
         mgr = _mgr(tmp_path)
         ds = mgr.create_dataset(name="ac07-roundtrip")
         months = ["2025-01", "2025-02"]
-        prof = CapabilityProfile(
-            dataset_id=ds.dataset_id,
+        prof = make_profile(
+            ds.dataset_id,
             transaction_month_coverage=months,
         )
         ds.capability_profile = prof
@@ -288,8 +309,8 @@ class TestCoveragePersistenceRoundTrip:
                                     "delimiter": ",",
                                 })
         # Persist a known coverage
-        prof = CapabilityProfile(
-            dataset_id=ds.dataset_id,
+        prof = make_profile(
+            ds.dataset_id,
             transaction_month_coverage=["2025-06", "2025-07"],
         )
         ds.capability_profile = prof
@@ -317,8 +338,8 @@ class TestCoveragePersistenceRoundTrip:
                                                            "transaction_type": "t"},
                                     "delimiter": ",",
                                 })
-        prof = CapabilityProfile(
-            dataset_id=ds.dataset_id,
+        prof = make_profile(
+            ds.dataset_id,
             transaction_month_coverage=["2025-01"],
         )
         ds.capability_profile = prof
@@ -334,8 +355,8 @@ class TestCoveragePersistenceRoundTrip:
     def test_json_serialization_round_trip(self):
         """CapabilityProfile with transaction_month_coverage must survive
         a JSON serialize → deserialize cycle (the repository path)."""
-        prof = CapabilityProfile(
-            dataset_id="ds_test",
+        prof = make_profile(
+            "ds_test",
             transaction_month_coverage=["2025-01", "2025-02", "2025-03"],
         )
         dumped = json.dumps(prof.model_dump())
@@ -346,8 +367,8 @@ class TestCoveragePersistenceRoundTrip:
     def test_legacy_profile_without_coverage_field(self):
         """A profile serialized before the field was added deserializes
         with an empty list — not None, not a crash."""
-        raw = json.dumps(CapabilityProfile(
-            dataset_id="ds_legacy",
+        raw = json.dumps(make_profile(
+            "ds_legacy",
             tools={},
             prompts={},
         ).model_dump())
@@ -376,8 +397,8 @@ class TestMonthlyWarningLogic:
         mgr.mark_validated(ds.dataset_id)
         mgr.ingest_start(ds.dataset_id)
         mgr.mark_active(ds.dataset_id, "idx_a", "ds_a_alias", 100)
-        prof = CapabilityProfile(
-            dataset_id=ds.dataset_id,
+        prof = make_profile(
+            ds.dataset_id,
             tools={
                 "query_transactions": CapabilityStatus(status="supported"),
                 "get_spending_by_category": CapabilityStatus(status="supported"),

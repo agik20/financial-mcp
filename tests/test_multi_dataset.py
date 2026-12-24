@@ -1221,10 +1221,11 @@ class TestToolExecution:
 
         # Simulate a capability profile without source_account
         from financial_mcp.datasets.models import CapabilityProfile, CapabilityStatus
-        cap = CapabilityProfile(dataset_id=ds_id)
-        cap.available_fields = ["transaction_date", "amount", "category"]
-        cap.missing_fields = ["source_account", "signed_amount",
-                              "destination_account", "parent_category", "pay_cycle"]
+        from tests.profile_factory import make_profile
+        cap = make_profile(
+            ds_id,
+            available_fields=["transaction_date", "amount", "category"],
+        )
         cap.tools = {
             "query_transactions": CapabilityStatus(
                 status="partial",

@@ -38,14 +38,16 @@ def _coverage_months(dataset_id: str) -> Optional[set]:
     """Return the set of ``YYYY-MM`` strings stored in
     ``transaction_month_coverage`` for *dataset_id*.
 
-    Phase 6.2.2 — explicit unknown/empty distinction:
-    - ``None``      → coverage was never computed (legacy profile, no
-                      capability profile at all, or dataset lookup
-                      failed).  A missing month must NOT trigger a
-                      no-data warning: we simply do not know.
-    - ``set()``     → coverage was computed and is legitimately empty
-                      (dataset has no valid transaction dates).
-    - non-empty set → months that have confirmed transaction data.
+    Phase 6.2.4 (Defect A) — the three coverage states are distinguished
+    by the explicit ``coverage_computed`` flag, not by list emptiness:
+
+    - ``None``      → ``coverage_computed`` is False (producer never ran,
+                      legacy profile, no profile, or lookup failed) →
+                      UNKNOWN.  No no-data warning is emitted.
+    - ``set()``     → ``coverage_computed`` is True and the list is empty →
+                      CONFIRMED_EMPTY (the producer ran, no valid dates).
+    - non-empty set → ``coverage_computed`` is True and months are present
+                      → KNOWN.
     """
     try:
         from financial_mcp.tools.capability_guard import _manager
@@ -53,25 +55,19 @@ def _coverage_months(dataset_id: str) -> Optional[set]:
         cap = ds.capability_profile
         if cap is None:
             return None  # profile not computed yet → unknown
-        months = cap.transaction_month_coverage
-        # CapabilityProfile field defaults to [] (legacy: never computed
-        # or explicitly empty).  Distinguish:
-        # - [] with no known coverage producer → unknown (None)
-        # - [] explicitly set by the producer → empty (set())
-        # The CapabilityProfile field cannot distinguish these two
-        # cases because both serialise to [].  The safe default: treat
-        # [] as unknown → no false warning.  A populated list is
-        # authoritative: those months DO have data.
-        return set(months) if months else None
+        # Explicit computed-state discriminator: no empty-list ambiguity.
+        if not getattr(cap, "coverage_computed", False):
+            return None  # UNKNOWN — producer never ran
+        return set(cap.transaction_month_coverage)
     except Exception:
         return None
 
 
 def _coverage_available(dataset_id: str) -> bool:
-    """Return True only when the dataset has a *known non-empty*
-    ``transaction_month_coverage`` — i.e. the coverage was computed and
-    contains at least one confirmed month.  ``None`` (unknown) and
-    ``set()`` (legitimately empty) both return False."""
+    """Return True only when the dataset's coverage is KNOWN — i.e.
+    ``coverage_computed`` is True and at least one confirmed month is
+    present.  ``None`` (unknown) and ``set()`` (confirmed empty) both
+    return False."""
     months = _coverage_months(dataset_id)
     return months is not None and len(months) > 0
 

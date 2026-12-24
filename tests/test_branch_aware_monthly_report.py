@@ -60,7 +60,8 @@ def _profile_with_tool_statuses(
         }
     else:
         prompts = {"monthly_report": CapabilityStatus(status="supported")}
-    return CapabilityProfile(dataset_id=dataset_id, tools=tools, prompts=prompts)
+    from tests.profile_factory import make_profile
+    return make_profile(dataset_id, tools=tools, prompts=prompts)
 
 
 class TestBranchAwareMonthlyReport:

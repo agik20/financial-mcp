@@ -445,13 +445,23 @@ class DatasetManager:
                 for src in source_cols
             ],
         )
-        # Phase 6.2.2: preserve the existing stored transaction_month_coverage
-        # when the caller does not supply a new value (None).  This prevents
-        # a plain recompute (MCP tool path without in-memory docs) from
-        # silently wiping a previously computed coverage.
-        _effective_month_coverage = transaction_month_coverage
-        if _effective_month_coverage is None and dataset.capability_profile is not None:
-            _effective_month_coverage = dataset.capability_profile.transaction_month_coverage
+        # Phase 6.2.4 (Defect A): preserve BOTH the prior list AND the prior
+        # computed-state when the caller supplies no new coverage (None).
+        #
+        # The state matters because ``None`` and ``[]`` mean different
+        # things to compute_profile: ``None`` → UNKNOWN, ``[]`` →
+        # CONFIRMED_EMPTY.  A legacy profile (coverage_computed=False, [])
+        # must stay UNKNOWN on a plain recompute — it must NOT be promoted
+        # to CONFIRMED_EMPTY just because the stored list happens to be [].
+        prior = dataset.capability_profile
+        if transaction_month_coverage is not None:
+            _effective_month_coverage: Optional[List[str]] = transaction_month_coverage
+        elif prior is not None and getattr(prior, "coverage_computed", False):
+            _effective_month_coverage = list(prior.transaction_month_coverage)
+        else:
+            # No new coverage and no prior computed state → UNKNOWN.
+            _effective_month_coverage = None
+
         cap_profile: CapabilityProfile = compute_profile(
             dataset.dataset_id,
             synthetic_profile,

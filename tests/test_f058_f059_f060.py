@@ -398,7 +398,7 @@ class TestPersistedConfigPropagation:
 
         seen = {}
 
-        def fake_run_ingest(data_path, *, dataset_id=None, allow_subunit=None):
+        def fake_run_ingest(data_path, *, dataset_id=None, allow_subunit=None, **kw):
             seen["allow_subunit"] = allow_subunit
             return mod.IngestResult()
 

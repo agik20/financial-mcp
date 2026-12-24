@@ -47,10 +47,10 @@ def _load_root():
 
 
 def _cap(dataset_id):
-    return CapabilityProfile(
-        dataset_id=dataset_id,
+    from tests.profile_factory import make_profile
+    return make_profile(
+        dataset_id,
         available_fields=["transaction_date", "amount"],
-        missing_fields=[],
         tools={}, prompts={},
         computed_at="2026-01-01T00:00:00Z",
     )

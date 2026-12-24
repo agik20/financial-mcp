@@ -883,6 +883,7 @@ def run_ingest(
     *,
     dataset_id: Optional[str] = None,
     allow_subunit: Optional[bool] = None,
+    transaction_month_coverage: Optional[List[str]] = None,
 ) -> IngestResult:
     """Execute the full staging ingestion workflow.
 
@@ -943,6 +944,11 @@ def run_ingest(
     from financial_mcp.datasets.manager import DatasetNotFound
 
     result = IngestResult()
+    # Phase 6.2.4 (Defect A): the caller's producer value is authoritative
+    # for the recomputation below.  Set it on the result up-front so
+    # ``_run_capability_recomputation`` sees it *before* the profile is
+    # persisted — never rely on an assignment after the return.
+    result.transaction_month_coverage = transaction_month_coverage
     dataset_currency = ""
     if dataset_id:
         # F-058: resolve the authoritative persisted configuration before
@@ -1661,7 +1667,16 @@ def ingest_dataset_csv(
         # F-060: run_ingest now owns the authoritative post-ingestion
         # capability recomputation — the inline block that used to live
         # here is gone; exactly one flow updates the profile.
-        result = run_ingest(tmp_path, dataset_id=dataset_id, allow_subunit=allow_subunit)
+        # Phase 6.2.4 (Defect A): pass the producer value INTO run_ingest
+        # so _run_capability_recomputation sees it BEFORE the profile is
+        # persisted (previously assigned only after the return → the
+        # recomputation always saw None).
+        result = run_ingest(
+            tmp_path,
+            dataset_id=dataset_id,
+            allow_subunit=allow_subunit,
+            transaction_month_coverage=_tx_month_coverage,
+        )
         result.conversion_stats = {
             "rows_total": stats["rows_total"],
             "rows_converted": stats["rows_converted"],
@@ -1674,7 +1689,11 @@ def ingest_dataset_csv(
             "allow_subunit": stats["allow_subunit"],
         }
         result.signed_coverage = _signed_coverage
-        result.transaction_month_coverage = _tx_month_coverage
+        # ``result.transaction_month_coverage`` is already set by
+        # run_ingest from the value passed in above (Phase 6.2.4 Defect A);
+        # re-assign defensively for the mocked/patched-run_ingest case.
+        if result.transaction_month_coverage is None:
+            result.transaction_month_coverage = _tx_month_coverage
         return result
     finally:
         os.unlink(tmp_path)
