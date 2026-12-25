@@ -274,6 +274,11 @@ class IngestResult:
     #  file_hash, id_strategy, currency, allow_subunit}
     conversion_stats: Optional[Dict[str, Any]] = None
 
+    # Phase 6.3.1 (P1): outcome of persisting the resolved column_mapping
+    # from ingest_dataset_csv: "persisted", "preserved_manual",
+    # "caller_supplied", "not_found", or "failed: <reason>".
+    mapping_persistence: Optional[str] = None
+
 
 @dataclass
 class SwitchOutcome:
@@ -1143,13 +1148,36 @@ def run_ingest(
         # record BEFORE any bulk write or alias change, so a crash
         # mid-ingestion leaves enough intent to identify the orphaned
         # staging index during recovery.
+        #
+        # Phase 6.3.1 (P0): this persistence is a PRECONDITION for the
+        # bulk write, not a best-effort side note.  Both failure modes
+        # abort the run before the first bulk write or alias switch:
+        #   - a raised repository exception (``note_staging_index`` throws)
+        #   - a False return (the record was not in_progress / not found)
+        # Without a durable staging name the record cannot drive recovery,
+        # so proceeding would recreate the very gap this phase closes.
         if dataset_id and ingestion_id:
+            staging_persisted = False
+            staging_error = ""
             try:
-                _dataset_manager().note_staging_index(ingestion_id, staging)
+                staging_persisted = bool(
+                    _dataset_manager().note_staging_index(ingestion_id, staging)
+                )
             except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "Phase 6.3: could not persist staging index on record "
-                    "%s: %s", ingestion_id, exc,
+                staging_error = f"{type(exc).__name__}: {exc}"
+                logger.error(
+                    "Phase 6.3.1: could not persist staging index on record "
+                    "%s: %s", ingestion_id, staging_error,
+                )
+            if not staging_persisted:
+                detail = staging_error or (
+                    "note_staging_index returned False (record is not "
+                    "in_progress or does not exist)"
+                )
+                raise RuntimeError(
+                    f"staging metadata persistence failed for ingestion "
+                    f"{ingestion_id!r}: {detail}; aborting before bulk "
+                    f"ingestion and alias switching"
                 )
 
         # --- Step 4: Bulk ingest ---
@@ -1598,6 +1626,59 @@ def _load_dataset_documents_from_payload(
 
 
 
+def _persist_resolved_mapping(
+    dataset_id: str,
+    mapping: "Any",
+    hints: Dict[str, str],
+    mapping_source: str,
+) -> str:
+    """Persist the resolved column mapping + value-type hints (Phase 6.3.1 P1).
+
+    Policy ``fill_if_empty``: an existing non-empty ``column_mapping`` is a
+    manually configured mapping and is never overwritten — the guarded SQL
+    UPDATE decides atomically.  ``value_type_hints`` are filled when still
+    empty, even when the mapping was preserved.
+
+    Returns ``"persisted"``, ``"preserved_manual"``, ``"not_found"``, or
+    ``"failed: <reason>"``.  Never raises: the ingest proceeds with the
+    in-memory mapping regardless.
+    """
+    try:
+        if not dataset_id:
+            return "not_found"
+        to_dict = getattr(mapping, "to_dict", None)
+        if callable(to_dict):
+            mapping_dict = to_dict()
+        else:
+            mapping_dict = {
+                "source_to_canonical": dict(
+                    getattr(mapping, "source_to_canonical", {}) or {}
+                ),
+                "canonical_to_source": dict(
+                    getattr(mapping, "canonical_to_source", {}) or {}
+                ),
+                "issues": [],
+                "auto": bool(getattr(mapping, "auto", False)),
+            }
+        if not mapping_dict.get("canonical_to_source"):
+            return "not_found"
+        policy = _dataset_manager().repo.persist_resolved_mapping(
+            dataset_id, mapping_dict, hints or None,
+        )
+        logger.info(
+            "Phase 6.3.1: resolved mapping (%s) for dataset %s: %s",
+            mapping_source, dataset_id, policy,
+        )
+        return policy
+    except Exception as _exc:  # noqa: BLE001
+        logger.warning(
+            "F4/Phase 6.3.1: could not persist resolved mapping + "
+            "value_type_hints for dataset %s: %s",
+            dataset_id, _exc,
+        )
+        return f"failed: {_exc}"
+
+
 def ingest_dataset_csv(
     csv_path: str,
     dataset_id: str,
@@ -1671,6 +1752,8 @@ def ingest_dataset_csv(
         currency = currency or "IDR"
         allow_subunit = allow_subunit or False
 
+    mapping_source = "caller"
+    hints: Dict[str, str] = {}
     if mapping is None or not getattr(mapping, "canonical_to_source", None):
         # F-064: treat an empty/skeleton ColumnMapping the same as "no
         # mapping" — otherwise convert_csv resolves no fields and every row
@@ -1686,22 +1769,26 @@ def ingest_dataset_csv(
                 mapping=resolved,
             )
         mapping = resolved
+        mapping_source = "auto"
         # F4 fix: capture source-column type hints now, while the CSV is
         # still profiled in hand.  Later live recompute paths
         # (run_ingest / recompute_capabilities) never re-read the CSV,
         # so these are the only hints they will see.
-        try:
-            _mgr = _dataset_manager()
-            _ds = _mgr.get_dataset(dataset_id)
-            _ds.value_type_hints = {
-                c["name"]: c["value_type_hint"] for c in profile.columns
-            }
-            _mgr.update_dataset(_ds)
-        except Exception as _exc:  # noqa: BLE001
-            logger.warning(
-                "F4: could not persist value_type_hints for dataset %s: %s",
-                dataset_id, _exc,
-            )
+        hints = {
+            c["name"]: c["value_type_hint"]
+            for c in (getattr(profile, "columns", None) or [])
+            if isinstance(c, dict) and "name" in c
+        }
+
+    # Phase 6.3.1 (P1): persist the RESOLVED column_mapping (auto-generated
+    # or caller-supplied) BEFORE capability recomputation, which rebuilds
+    # its synthetic profile from the stored mapping and would otherwise
+    # fail with "no stored column_mapping" or see an empty mapping.
+    # Policy ``fill_if_empty``: a manually configured non-empty mapping is
+    # NEVER overwritten; the repository write is guarded atomically in SQL.
+    result_mapping_policy = _persist_resolved_mapping(
+        dataset_id, mapping, hints, mapping_source,
+    )
 
     docs, stats = convert_csv(
         csv_path,
@@ -1818,6 +1905,7 @@ def ingest_dataset_csv(
             "allow_subunit": stats["allow_subunit"],
         }
         result.signed_coverage = _signed_coverage
+        result.mapping_persistence = result_mapping_policy
         # ``result.transaction_month_coverage`` is already set by
         # run_ingest from the value passed in above (Phase 6.2.4 Defect A);
         # re-assign defensively for the mocked/patched-run_ingest case.

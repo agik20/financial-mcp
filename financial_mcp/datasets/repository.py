@@ -373,6 +373,161 @@ class DatasetRepository:
         self.conn.commit()
         return cur.rowcount > 0
 
+    def start_ingestion_atomic(
+        self,
+        dataset_id: str,
+        source_filename: str = "",
+        file_hash: str = "",
+        previous_index: Optional[str] = None,
+    ) -> tuple[Optional[str], Optional[str]]:
+        """Atomically transition a dataset to INGESTING and open its
+        durable ``in_progress`` ingestion record (Phase 6.3.1, P0).
+
+        The status update and the ``ingestion_history`` INSERT run inside
+        ONE SQLite transaction.  A crash (or any SQLite error) between the
+        two writes rolls the whole transaction back, so an INGESTING
+        dataset can never exist without the attempt record that owns it.
+
+        A dataset in FAILED is walked through FAILED -> VALIDATED ->
+        INGESTING inside the same transaction (the state machine has no
+        direct FAILED -> INGESTING edge).  Every status update is guarded
+        by the status it replaces, so two concurrent starts cannot both
+        win: the loser gets ``(None, reason)`` with no write applied.
+
+        Returns:
+            ``(ingestion_id, None)`` when the attempt started, or
+            ``(None, reason)`` when it was rejected or rolled back.
+        """
+        ingestion_id = f"ing_{secrets.token_hex(6)}"
+        now = _utcnow()
+        try:
+            with self.conn:
+                row = self.conn.execute(
+                    "SELECT status FROM datasets WHERE dataset_id=?",
+                    (dataset_id,),
+                ).fetchone()
+                if row is None:
+                    return None, f"dataset {dataset_id!r} not found"
+                status = row["status"]
+                if status in ("deleting", "deleted"):
+                    return None, (
+                        f"cannot start ingestion for dataset in status {status!r}"
+                    )
+                if status == "ingesting":
+                    # Phase 6.3.1 (P0): an attempt is already running.  The
+                    # guarded UPDATE below would otherwise match the same
+                    # status it writes ('ingesting' -> 'ingesting') and let
+                    # a second concurrent attempt win.  Reject here, before
+                    # any write or Elasticsearch state is touched.
+                    return None, (
+                        f"concurrent ingestion attempt detected for dataset "
+                        f"{dataset_id!r}; this attempt was rejected before any "
+                        "Elasticsearch state was touched"
+                    )
+                if status == "failed":
+                    cur = self.conn.execute(
+                        "UPDATE datasets SET status='validated', updated_at=? "
+                        "WHERE dataset_id=? AND status='failed'",
+                        (now, dataset_id),
+                    )
+                    if cur.rowcount == 0:
+                        return None, (
+                            "concurrent state change while retrying from FAILED"
+                        )
+                    status = "validated"
+                cur = self.conn.execute(
+                    "UPDATE datasets SET status='ingesting', updated_at=? "
+                    "WHERE dataset_id=? AND status=?",
+                    (now, dataset_id, status),
+                )
+                if cur.rowcount == 0:
+                    return None, (
+                        f"concurrent ingestion attempt detected for dataset "
+                        f"{dataset_id!r}; this attempt was rejected before any "
+                        "Elasticsearch state was touched"
+                    )
+                self.conn.execute(
+                    """INSERT INTO ingestion_history
+                       (ingestion_id, dataset_id, source_filename, file_hash,
+                        staging_index, previous_index, document_count, status,
+                        error_message, created_at, completed_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        ingestion_id,
+                        dataset_id,
+                        source_filename,
+                        file_hash,
+                        "",                 # staging unknown until the ES probe
+                        previous_index,     # durable previous-active intent (C.2)
+                        0,
+                        "in_progress",
+                        None,
+                        now,
+                        None,
+                    ),
+                )
+            return ingestion_id, None
+        except sqlite3.Error as exc:
+            # ``with self.conn`` already rolled the transaction back.
+            return None, f"failed to record ingestion attempt: {exc}"
+
+    def persist_resolved_mapping(
+        self,
+        dataset_id: str,
+        mapping_dict: Dict[str, Any],
+        value_type_hints: Optional[Dict[str, str]] = None,
+    ) -> str:
+        """Persist an auto-resolved column mapping ONLY when the dataset has
+        no mapping yet (Phase 6.3.1, P1 — policy ``fill_if_empty``).
+
+        A manually configured (non-empty) ``column_mapping`` is never
+        overwritten by an auto-generated one; the guarded SQL UPDATE makes
+        the decision atomic so a concurrent manual write cannot be clobbered.
+
+        Returns one of:
+            ``"persisted"``        — the mapping was written;
+            ``"preserved_manual"`` — a non-empty mapping already existed;
+            ``"not_found"``        — no such dataset.
+
+        ``value_type_hints`` are filled independently when the stored hints
+        are still empty (F4), so preserving a manual mapping never drops
+        the type hints captured at profiling time.
+        """
+        now = _utcnow()
+        with self.conn:
+            cur = self.conn.execute(
+                """UPDATE datasets
+                     SET column_mapping=?,
+                         value_type_hints=?,
+                         updated_at=?
+                   WHERE dataset_id=?
+                     AND (column_mapping IS NULL
+                          OR column_mapping IN ('', '{}', 'null'))""",
+                (
+                    json.dumps(mapping_dict),
+                    json.dumps(value_type_hints or {}),
+                    now,
+                    dataset_id,
+                ),
+            )
+            if cur.rowcount > 0:
+                return "persisted"
+            exists = self.conn.execute(
+                "SELECT 1 FROM datasets WHERE dataset_id=?", (dataset_id,)
+            ).fetchone()
+            if not exists:
+                return "not_found"
+            if value_type_hints:
+                self.conn.execute(
+                    """UPDATE datasets
+                         SET value_type_hints=?, updated_at=?
+                       WHERE dataset_id=?
+                         AND (value_type_hints IS NULL
+                              OR value_type_hints IN ('', '{}', 'null'))""",
+                    (json.dumps(value_type_hints), now, dataset_id),
+                )
+        return "preserved_manual"
+
     def update_ingestion_staging(
         self,
         ingestion_id: str,
@@ -504,7 +659,8 @@ class DatasetRepository:
 
     def ingestion_history(self, dataset_id: str) -> List[IngestionRecord]:
         rows = self.conn.execute(
-            "SELECT * FROM ingestion_history WHERE dataset_id=? ORDER BY created_at DESC",
+            "SELECT * FROM ingestion_history WHERE dataset_id=? "
+            "ORDER BY created_at DESC, rowid DESC",
             (dataset_id,),
         ).fetchall()
         return [_row_to_ingestion(r) for r in rows]
