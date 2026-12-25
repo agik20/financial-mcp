@@ -279,6 +279,15 @@ class IngestResult:
     # "caller_supplied", "not_found", or "failed: <reason>".
     mapping_persistence: Optional[str] = None
 
+    # Phase 6.3.2: overall metadata consistency of a confirmed ingestion.
+    # "consistent": ES succeeded AND the mapping was persisted (or a manual
+    # mapping was preserved, or no mapping write applies) AND dataset
+    # metadata + capability profile were written.  "inconsistent": ES
+    # succeeded but mapping persistence failed (capability recomputation
+    # was skipped) or metadata/capability writes failed.  None when the
+    # confirmed success path was not reached (or no dataset_id supplied).
+    metadata_consistency: Optional[str] = None
+
 
 @dataclass
 class SwitchOutcome:
@@ -917,6 +926,7 @@ def run_ingest(
     allow_subunit: Optional[bool] = None,
     transaction_month_coverage: Optional[List[str]] = None,
     ingestion_id: Optional[str] = None,
+    mapping_persistence: Optional[str] = None,
 ) -> IngestResult:
     """Execute the full staging ingestion workflow.
 
@@ -1243,9 +1253,38 @@ def run_ingest(
                 # The recomputation re-reads the freshly persisted
                 # active_alias via _dataset_manager(), so it queries the
                 # correct alias even for first-time ingestion.
-                result.capability_recomputation = _run_capability_recomputation(
-                    dataset_id,
-                    transaction_month_coverage=result.transaction_month_coverage,
+                #
+                # Phase 6.3.2: a failed/absent mapping write means the
+                # stored mapping is stale or empty — recomputing against
+                # it would silently describe the old schema.  Skip the
+                # recomputation and report the inconsistency; the ES
+                # ingestion outcome (success/indexed_docs/alias) stands.
+                if mapping_persistence is not None and (
+                    mapping_persistence.startswith("failed:")
+                    or mapping_persistence == "not_found"
+                ):
+                    result.capability_recomputation = (
+                        "skipped: mapping persistence failed "
+                        f"({mapping_persistence})"
+                    )
+                else:
+                    result.capability_recomputation = (
+                        _run_capability_recomputation(
+                            dataset_id,
+                            transaction_month_coverage=(
+                                result.transaction_month_coverage
+                            ),
+                        )
+                    )
+                # Phase 6.3.2: "consistent" requires the dataset metadata
+                # write to have succeeded AND the capability recomputation
+                # to have run successfully.  A skipped recomputation (e.g.
+                # mapping persistence failed) is inconsistent.
+                result.metadata_consistency = (
+                    "consistent"
+                    if result.metadata_persistence == "ok"
+                    and result.capability_recomputation == "ok"
+                    else "inconsistent"
                 )
             return result
 
@@ -1892,6 +1931,7 @@ def ingest_dataset_csv(
             dataset_id=dataset_id,
             allow_subunit=allow_subunit,
             transaction_month_coverage=_tx_month_coverage,
+            mapping_persistence=result_mapping_policy,
         )
         result.conversion_stats = {
             "rows_total": stats["rows_total"],
