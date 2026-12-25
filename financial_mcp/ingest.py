@@ -274,9 +274,11 @@ class IngestResult:
     #  file_hash, id_strategy, currency, allow_subunit}
     conversion_stats: Optional[Dict[str, Any]] = None
 
-    # Phase 6.3.1 (P1): outcome of persisting the resolved column_mapping
-    # from ingest_dataset_csv: "persisted", "preserved_manual",
-    # "caller_supplied", "not_found", or "failed: <reason>".
+    # Phase 6.3.1 (P1) / 6.3.3: outcome of persisting the resolved
+    # column_mapping from ingest_dataset_csv: "persisted" (no previous
+    # mapping), "refreshed_auto" (an automatic mapping was replaced),
+    # "preserved_manual" (a manual mapping was kept), "not_found", or
+    # "failed: <reason>".
     mapping_persistence: Optional[str] = None
 
     # Phase 6.3.2: overall metadata consistency of a confirmed ingestion.
@@ -1671,16 +1673,25 @@ def _persist_resolved_mapping(
     hints: Dict[str, str],
     mapping_source: str,
 ) -> str:
-    """Persist the resolved column mapping + value-type hints (Phase 6.3.1 P1).
+    """Persist the resolved column mapping + value-type hints (Phase 6.3.1
+    P1, ownership-aware since Phase 6.3.3).
 
-    Policy ``fill_if_empty``: an existing non-empty ``column_mapping`` is a
-    manually configured mapping and is never overwritten — the guarded SQL
-    UPDATE decides atomically.  ``value_type_hints`` are filled when still
-    empty, even when the mapping was preserved.
+    Policy ``ownership``: ownership is the stored mapping's ``auto`` flag,
+    decided atomically inside the repository's SQLite transaction:
 
-    Returns ``"persisted"``, ``"preserved_manual"``, ``"not_found"``, or
-    ``"failed: <reason>"``.  Never raises: the ingest proceeds with the
-    in-memory mapping regardless.
+    - empty stored mapping → ``"persisted"``;
+    - stored automatic mapping (``auto: true``) → replaced by the newly
+      resolved mapping → ``"refreshed_auto"``;
+    - stored manual mapping (``auto: false``) → never overwritten →
+      ``"preserved_manual"``.
+
+    ``value_type_hints`` are filled when still empty even when a manual
+    mapping is preserved.
+
+    Returns ``"persisted"``, ``"refreshed_auto"``, ``"preserved_manual"``,
+    ``"not_found"``, or ``"failed: <reason>"``.  Never raises: the ingest
+    proceeds with the in-memory mapping regardless, and ``run_ingest``
+    gates capability recomputation on the returned policy.
     """
     try:
         if not dataset_id:
@@ -1823,8 +1834,10 @@ def ingest_dataset_csv(
     # or caller-supplied) BEFORE capability recomputation, which rebuilds
     # its synthetic profile from the stored mapping and would otherwise
     # fail with "no stored column_mapping" or see an empty mapping.
-    # Policy ``fill_if_empty``: a manually configured non-empty mapping is
-    # NEVER overwritten; the repository write is guarded atomically in SQL.
+    # Phase 6.3.3 (ownership): a stored manual mapping (auto=False) is
+    # NEVER overwritten; a stored automatic mapping (auto=True) is
+    # refreshed; an empty mapping is filled.  The decision is atomic in
+    # SQLite (guarded UPDATE, no app-side read-then-write).
     result_mapping_policy = _persist_resolved_mapping(
         dataset_id, mapping, hints, mapping_source,
     )

@@ -477,23 +477,35 @@ class DatasetRepository:
         mapping_dict: Dict[str, Any],
         value_type_hints: Optional[Dict[str, str]] = None,
     ) -> str:
-        """Persist an auto-resolved column mapping ONLY when the dataset has
-        no mapping yet (Phase 6.3.1, P1 — policy ``fill_if_empty``).
+        """Persist a resolved column mapping with ownership-aware policy
+        (Phase 6.3.3).
 
-        A manually configured (non-empty) ``column_mapping`` is never
-        overwritten by an auto-generated one; the guarded SQL UPDATE makes
-        the decision atomic so a concurrent manual write cannot be clobbered.
+        Ownership is the stored mapping's ``auto`` flag, and the decision
+        runs inside ONE SQLite transaction with the ownership predicate in
+        each UPDATE's WHERE clause (no app-side read-then-write):
+
+        - empty / NULL stored mapping → written (``"persisted"``);
+        - stored automatic mapping (``auto: true``) → replaced by the newly
+          resolved mapping (``"refreshed_auto"``);
+        - stored manual mapping (``auto: false`` or missing) → never
+          overwritten (``"preserved_manual"``).
+
+        A manual mapping committed concurrently can never be clobbered: the
+        refresh UPDATE re-evaluates ``auto`` inside SQLite after acquiring
+        the write lock, so it matches zero rows once the row is manual.
 
         Returns one of:
-            ``"persisted"``        — the mapping was written;
-            ``"preserved_manual"`` — a non-empty mapping already existed;
+            ``"persisted"``        — no previous mapping; written;
+            ``"refreshed_auto"``   — an automatic mapping was replaced;
+            ``"preserved_manual"`` — an existing manual mapping was kept;
             ``"not_found"``        — no such dataset.
 
-        ``value_type_hints`` are filled independently when the stored hints
-        are still empty (F4), so preserving a manual mapping never drops
-        the type hints captured at profiling time.
+        ``value_type_hints`` are replaced on persist/refresh; when an
+        existing manual mapping is preserved they are filled only when still
+        empty (F4), so the profiling-time type hints are never dropped.
         """
         now = _utcnow()
+        hints_json = json.dumps(value_type_hints) if value_type_hints else None
         with self.conn:
             cur = self.conn.execute(
                 """UPDATE datasets
@@ -512,6 +524,21 @@ class DatasetRepository:
             )
             if cur.rowcount > 0:
                 return "persisted"
+            # Refresh only when the stored mapping is automatic.  json_valid
+            # is checked first because json_extract raises on malformed JSON.
+            cur = self.conn.execute(
+                """UPDATE datasets
+                     SET column_mapping=?,
+                         value_type_hints=COALESCE(?, value_type_hints),
+                         updated_at=?
+                   WHERE dataset_id=?
+                     AND CASE WHEN json_valid(column_mapping)
+                              THEN json_extract(column_mapping, '$.auto')
+                         END = 1""",
+                (json.dumps(mapping_dict), hints_json, now, dataset_id),
+            )
+            if cur.rowcount > 0:
+                return "refreshed_auto"
             exists = self.conn.execute(
                 "SELECT 1 FROM datasets WHERE dataset_id=?", (dataset_id,)
             ).fetchone()
