@@ -348,6 +348,57 @@ class DatasetRepository:
         self.conn.commit()
         return cur.rowcount > 0
 
+    def conditional_transition(
+        self,
+        dataset_id: str,
+        from_status: str,
+        to_status: str,
+    ) -> bool:
+        """Atomic status transition guarded by *from_status* (Phase 6.3).
+
+        Executes ``UPDATE ... SET status=to_status WHERE dataset_id=? AND
+        status=from_status`` so two concurrent ingestion starts cannot
+        both win: the second sees zero rows affected (stale read → no-op).
+
+        Returns True when the row was updated, False when the status had
+        already changed.  This is the write-side guard for the
+        read-assert-write races the manager's lifecycle methods used to
+        have (Phase 6.3 audit defect D8).
+        """
+        cur = self.conn.execute(
+            "UPDATE datasets SET status=?, updated_at=? "
+            "WHERE dataset_id=? AND status=?",
+            (to_status, _utcnow(), dataset_id, from_status),
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def update_ingestion_staging(
+        self,
+        ingestion_id: str,
+        staging_index: str,
+    ) -> bool:
+        """Persist the real staging-index name on an in-progress record
+        (Phase 6.3, ES/SQLite saga property C.1/C.2).
+
+        The record is created with ``staging_index=''`` because the name
+        is not known until the ES connection is probed.  This update runs
+        immediately after the staging index is created and BEFORE any bulk
+        write or alias change, so a crash mid-ingestion leaves enough
+        durable intent to identify (and, where authorized, clean up) the
+        orphaned staging index.
+
+        Guarded by ``status='in_progress'`` so a completed record is never
+        rewritten.  Returns True when the row was updated.
+        """
+        cur = self.conn.execute(
+            "UPDATE ingestion_history SET staging_index=? "
+            "WHERE ingestion_id=? AND status='in_progress'",
+            (staging_index, ingestion_id),
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
+
     def conditional_fail(
         self,
         dataset_id: str,

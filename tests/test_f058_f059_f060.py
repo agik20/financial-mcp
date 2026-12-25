@@ -909,16 +909,19 @@ class TestCapabilityRecomputationLifecycle:
         )
         assert result.success is True
         assert result.metadata_persistence == "ok"
-        # Now prove the failure path: mark_active raising must not fail
-        # the ingestion and must surface in the result.
+        # Now prove the failure path: the metadata write raising must not
+        # fail the ingestion and must surface in the result.  Phase 6.3:
+        # the success path persists via finish_ingestion_success ->
+        # repo.conditional_activate (never mark_active), so that is the
+        # seam to make fail.
         (tmp_path / "db2").mkdir()
         db2, ds2 = _make_dataset(tmp_path / "db2", allow_subunit=True)
         mgr2 = DatasetManager(db_path=db2)
 
-        def _boom(did, active_index="", active_alias="", doc_count=0):
+        def _boom(dataset_id, **kwargs):
             raise RuntimeError("sqlite database is locked")
 
-        monkeypatch.setattr(mgr2, "mark_active", _boom)
+        monkeypatch.setattr(mgr2.repo, "conditional_activate", _boom)
         monkeypatch.setattr(mod, "_dataset_manager", lambda: mgr2)
         es2 = FakeESClient()
         monkeypatch.setattr(mod, "create_es_client", lambda: es2)
@@ -973,14 +976,16 @@ class TestCapabilityRecomputationLifecycle:
         assert result.capability_recomputation is None
         assert result.config_resolution is None
 
-    def test_failed_preflight_does_not_update_metadata(
+    def test_failed_preflight_records_failed_attempt(
         self, tmp_path, monkeypatch
     ):
         """A preflight failure on a freshly created dataset (empty
-        active_alias, status=CREATED) must not mark it active: the
+        active_alias, status=CREATED) must never mark it active.  The
         persisted config is still resolved (allow_subunit=True selects the
-        flexible preflight), the dataset stays CREATED, and metadata and
-        recomputation outcomes stay unset."""
+        flexible preflight); Phase 6.3 opens the durable ingestion record
+        before preflight, so the failure is recorded terminally: the
+        record closes as failed, the dataset goes INGESTING -> FAILED, and
+        recomputation stays unset."""
         import financial_mcp.ingest as mod
         import financial_mcp.es_client as ec
 
@@ -998,11 +1003,17 @@ class TestCapabilityRecomputationLifecycle:
         assert result.success is False
         assert "preflight" in (result.error or "")
         assert result.config_resolution is not None
-        assert result.metadata_persistence is None
+        # Phase 6.3: the attempt is durably recorded (record closed as
+        # failed + dataset INGESTING -> FAILED); "ok" is the terminal-
+        # resolution outcome, not a claim that ingestion succeeded.
+        assert result.metadata_persistence == "ok"
+        assert result.ingestion_id is not None
         assert result.capability_recomputation is None
         reloaded = mgr.get_dataset(ds.dataset_id)
-        assert reloaded.status == "created"
+        assert reloaded.status == "failed"
         assert reloaded.active_alias is None
+        history = mgr.ingestion_history(ds.dataset_id)
+        assert history[0].status == "failed"
 
     def test_failed_preflight_does_not_recompute(self, tmp_path, monkeypatch):
         """A preflight failure never reaches the recomputation step."""

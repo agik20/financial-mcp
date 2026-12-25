@@ -918,10 +918,11 @@ class TestReconciliation:
         assert mgr.get_dataset(ds.dataset_id).status == "active"
         mgr.repo.close()
 
-    def test_ambiguous_alias_does_not_auto_recover(self):
-        """When the alias target does NOT match the staging index,
-        reconcile must NOT auto-recover — it returns 'ambiguous' and
-        leaves the dataset in INGESTING for manual operator action."""
+    def test_alias_on_previous_index_restores_previous_state(self):
+        """Phase 6.3: an in_progress record whose alias positively targets
+        the previous index proves the switch never took effect — reconcile
+        resolves the failed attempt, closes the record, and restores the
+        previous ACTIVE state instead of leaving the dataset stuck."""
         mgr = self._make_manager()
         self._mgr = mgr
         ds = mgr.create_dataset(name="rec-2", source_filename="y.csv", currency="IDR")
@@ -931,8 +932,8 @@ class TestReconciliation:
             staging_index="financial-y-2025", previous_index="financial-y-2024",
             document_count=50,
         )
-        # Resolver: alias targets the OLD index (ambiguous — alias switch
-        # may not have happened, or was rolled back)
+        # Resolver: alias still serves the OLD index — positive proof the
+        # alias switch never happened.
         from financial_mcp.es_client import dataset_alias
         alias = dataset_alias(ds.dataset_id)
         def resolver(ali):
@@ -940,8 +941,34 @@ class TestReconciliation:
 
         results = mgr.reconcile_stuck_ingestions(resolver)
         assert len(results) == 1
-        assert results[0]["action"] == "ambiguous"
+        assert results[0]["action"] == "recovered"
         assert "financial-y-2024" in results[0]["detail"]
+        final = mgr.get_dataset(ds.dataset_id)
+        assert final.status == "active"
+        assert final.active_index == "financial-y-2024"
+        assert final.active_alias == alias
+        history = mgr.ingestion_history(ds.dataset_id)
+        assert history[0].status == "failed"
+        mgr.repo.close()
+
+    def test_ambiguous_alias_does_not_auto_recover(self):
+        """When the alias target cannot be resolved (ES down / alias
+        absent), reconcile must NOT auto-recover — it returns 'ambiguous'
+        and leaves the dataset in INGESTING for manual operator action."""
+        mgr = self._make_manager()
+        self._mgr = mgr
+        ds = mgr.create_dataset(name="rec-2b", source_filename="y.csv", currency="IDR")
+        mgr.mark_validated(ds.dataset_id)
+        ing_id = mgr.begin_ingestion(
+            ds.dataset_id, source_filename="y.csv", file_hash="h",
+            staging_index="financial-y-2025", previous_index="financial-y-2024",
+            document_count=50,
+        )
+        # Resolver: alias lookup fails (returns None) — genuinely ambiguous;
+        # Phase 6.3 never drives state from an unresolvable lookup.
+        results = mgr.reconcile_stuck_ingestions(lambda ali: None)
+        assert len(results) == 1
+        assert results[0]["action"] == "ambiguous"
         # Dataset must still be INGESTING — no auto-recovery
         assert mgr.get_dataset(ds.dataset_id).status == "ingesting"
         mgr.repo.close()

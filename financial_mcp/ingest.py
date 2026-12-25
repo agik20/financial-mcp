@@ -254,7 +254,15 @@ class IngestResult:
     # (active_index / active_alias / document_count / last_ingested_at)
     # that runs only after a confirmed alias switch + final verification:
     # "ok", or "failed: <reason>".  None when no dataset_id was supplied.
+    # Phase 6.3: also carries the terminal-resolution outcome of FAILED
+    # attempts ("ok" = record closed + previous state restored/FAILED) and
+    # the "left for recovery" marker for ambiguous switch outcomes.
     metadata_persistence: Optional[str] = None
+
+    # Phase 6.3: the durable ingestion_history record this attempt owns.
+    # Set for every attempt that started (contract B.3); None for
+    # rejected attempts and the dataset-less legacy path.
+    ingestion_id: Optional[str] = None
 
     # Stages that ran cleanly.
     stages: List[str] = field(default_factory=list)
@@ -356,6 +364,25 @@ def _resolve_alias_target(
     if alias in aliases:
         return only_key
     return None
+
+
+def resolve_alias_target(alias: str) -> Optional[str]:
+    """Public recovery helper (Phase 6.3): return the physical index the
+    live Elasticsearch alias *alias* currently targets, or ``None`` when
+    the alias is absent or the lookup fails.  Used by the
+    ``reconcile_ingestions`` MCP tool so recovery always inspects the
+    actual alias target — never stale SQLite metadata — without the
+    tool owning an ES client itself."""
+    client = create_es_client()
+    if client is None:
+        return None
+    try:
+        return _resolve_alias_target(client, alias)
+    except Exception:  # noqa: BLE001 — unresolvable is ambiguous by contract
+        return None
+    finally:
+        if hasattr(client, "close"):
+            client.close()
 
 
 def _existing_index_names(client: Elasticsearch) -> set:
@@ -884,6 +911,7 @@ def run_ingest(
     dataset_id: Optional[str] = None,
     allow_subunit: Optional[bool] = None,
     transaction_month_coverage: Optional[List[str]] = None,
+    ingestion_id: Optional[str] = None,
 ) -> IngestResult:
     """Execute the full staging ingestion workflow.
 
@@ -940,6 +968,19 @@ def run_ingest(
     outcomes, and post-switch verification failures never mark the
     dataset active; the outcome is reported in
     :attr:`IngestResult.metadata_persistence`.
+
+    Phase 6.3 lifecycle ownership: with *dataset_id*, run_ingest owns
+    the full ingestion lifecycle — a guarded transition to INGESTING
+    plus a durable ``in_progress`` ingestion record (via
+    :meth:`DatasetManager.start_ingestion`, or the caller-passed
+    *ingestion_id* when ``ingest_dataset_csv`` already opened it), the
+    staging name persisted on the record before any bulk write, and a
+    terminal resolution on every path: SUCCESS closes the record and
+    conditionally activates the dataset; unambiguous failures close the
+    record and restore the previous ACTIVE state (B.5) or transition to
+    FAILED; ambiguous switch outcomes stay INGESTING with an open record
+    so :meth:`DatasetManager.reconcile_stuck_ingestions` can resolve
+    them against the live alias (C.3/C.7).
     """
     from financial_mcp.datasets.manager import DatasetNotFound
 
@@ -983,6 +1024,46 @@ def run_ingest(
         }
         alias = dataset_alias(dataset_id)
         prefix = dataset_index_prefix(dataset_id)
+
+        # --- Phase 6.3 (B/C): guarded lifecycle begin -------------------
+        # run_ingest is the single chokepoint that owns the ingestion
+        # lifecycle.  ingest_dataset_csv may pass an already-open
+        # *ingestion_id* (it opens the record before conversion so pre-ES
+        # failures are durable too); the JSON path opens it here.
+        previous_index = ds.active_index
+        previous_alias = ds.active_alias
+        previous_doc_count = ds.document_count
+        if ingestion_id is None:
+            ingestion_id, start_err = mgr.start_ingestion(
+                dataset_id,
+                source_filename=os.path.basename(data_path),
+            )
+            if ingestion_id is None:
+                # Concurrent attempt won, or the state machine refuses the
+                # transition — no ES state was touched, nothing to record.
+                result.error = f"ingestion start rejected: {start_err}"
+                logger.error(result.error)
+                return result
+        result.ingestion_id = ingestion_id
+
+        def _finalize_failure(error_msg: str) -> None:
+            """Close the attempt as FAILED (record + dataset status).
+
+            Only ever called when the alias switch was NOT confirmed, so
+            the previous ACTIVE state is restored (B.5) or the dataset
+            transitions INGESTING -> FAILED (first ingest)."""
+            try:
+                outcome = _dataset_manager().finish_ingestion_failure(
+                    dataset_id,
+                    ingestion_id or "",
+                    error_msg,
+                    previous_index=previous_index,
+                    previous_alias=previous_alias,
+                    previous_doc_count=previous_doc_count,
+                )
+                result.metadata_persistence = outcome
+            except Exception as exc:  # noqa: BLE001
+                result.metadata_persistence = f"failed: {exc}"
     else:
         alias, prefix = ES_INDEX, None  # type: ignore[assignment]
         if allow_subunit is None:
@@ -1020,12 +1101,16 @@ def run_ingest(
     except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
         result.error = f"preflight failed: {exc}"
         logger.error(result.error)
+        if dataset_id and ingestion_id:
+            _finalize_failure(result.error)
         return result
 
     client: Optional[Elasticsearch] = create_es_client()
     if client is None:
         result.error = "could not connect to Elasticsearch"
         logger.error(result.error)
+        if dataset_id and ingestion_id:
+            _finalize_failure(result.error)
         return result
 
     staging = ""
@@ -1054,6 +1139,18 @@ def run_ingest(
             )
         result.staging_index = staging
         result.stages.append("create_staging")
+        # Phase 6.3 (C.1/C.2): persist the staging name on the durable
+        # record BEFORE any bulk write or alias change, so a crash
+        # mid-ingestion leaves enough intent to identify the orphaned
+        # staging index during recovery.
+        if dataset_id and ingestion_id:
+            try:
+                _dataset_manager().note_staging_index(ingestion_id, staging)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Phase 6.3: could not persist staging index on record "
+                    "%s: %s", ingestion_id, exc,
+                )
 
         # --- Step 4: Bulk ingest ---
         indexed = _bulk_ingest(client, staging, documents, result.expected_docs)
@@ -1086,30 +1183,32 @@ def run_ingest(
                 alias, staging, result.indexed_docs,
                 previous or "(none)", result.previous_index_kept,
             )
-            # F-060.1: persist the authoritative active metadata exactly
-            # once, only when the switch is confirmed AND final
-            # verification passed.  Uncertain outcomes
+            # F-060.1 / Phase 6.3 (C.4-C.6): persist the authoritative
+            # active metadata exactly once, only when the switch is
+            # confirmed AND final verification passed.  Uncertain outcomes
             # (update_outcome_unknown / postcondition_failed) fall through
             # to the error path below and must NOT mark the dataset active.
-            # Because run_ingest() is the single chokepoint every ingestion
-            # entrypoint funnels into, this one call covers
-            # ingest_dataset_csv() and the reference script as well.
-            if dataset_id:
+            # Saga ordering: the ingestion record is completed FIRST, then
+            # the dataset row is conditionally activated — a crash between
+            # the two leaves exactly the INGESTING+completed state that
+            # reconcile_stuck_ingestions resolves against the live alias.
+            if dataset_id and ingestion_id:
                 try:
-                    _dataset_manager().mark_active(
-                        dataset_id,
-                        active_index=staging,
-                        active_alias=alias,
-                        doc_count=result.indexed_docs,
+                    result.metadata_persistence = (
+                        _dataset_manager().finish_ingestion_success(
+                            dataset_id,
+                            ingestion_id,
+                            active_index=staging,
+                            active_alias=alias,
+                            doc_count=result.indexed_docs,
+                        )
                     )
-                    metadata = "ok"
                 except Exception as exc:  # noqa: BLE001
                     logger.error(
                         "F-060.1: metadata persistence failed for dataset "
                         "%s: %s", dataset_id, exc,
                     )
-                    metadata = f"failed: {exc}"
-                result.metadata_persistence = metadata
+                    result.metadata_persistence = f"failed: {exc}"
                 # F-060: authoritative automatic capability update, once,
                 # after the alias switch + final verification against the
                 # newly active alias (never the unverified staging index).
@@ -1183,6 +1282,21 @@ def run_ingest(
         )
         result.previous_index_kept = True
         logger.error(result.error)
+
+        if dataset_id and ingestion_id:
+            if can_cleanup_staging:
+                # Definitive rejection: the alias was never updated
+                # server-side, so the attempt unambiguously failed.
+                _finalize_failure(result.error)
+            else:
+                # Phase 6.3 (C.3): ambiguous outcome — deliberately left
+                # INGESTING with an open record; reconcile_stuck_ingestions
+                # resolves it against the live alias (never stale SQLite).
+                result.metadata_persistence = (
+                    f"left for recovery: alias switch outcome "
+                    f"{outcome.state!r} is ambiguous; run the "
+                    f"reconcile_ingestions tool to resolve"
+                )
         return result
     except Exception as exc:
         result.error = f"{type(exc).__name__}: {exc}"
@@ -1218,6 +1332,17 @@ def run_ingest(
                 "Previous index %s is preserved for rollback.",
                 current, previous or "(none)",
             )
+            if dataset_id and ingestion_id:
+                # Phase 6.3 (C.11): the switch itself was confirmed but the
+                # run failed after it (e.g. final verification).  The alias
+                # moved, so the previous state must NOT be blindly restored
+                # — the attempt stays INGESTING + open for recovery to
+                # resolve against the live alias.
+                result.metadata_persistence = (
+                    "left for recovery: confirmed switch followed by a "
+                    "post-switch failure; both indexes preserved; run the "
+                    "reconcile_ingestions tool to resolve"
+                )
         else:
             # Failure BEFORE the alias switch (preflight, create, bulk,
             # verify_staging, or the switch attempt itself failed before
@@ -1236,6 +1361,10 @@ def run_ingest(
                     "process (concurrent run or creation failure)",
                     staging or "(not created)",
                 )
+            if dataset_id and ingestion_id:
+                # Unambiguous pre-switch failure — close the attempt and
+                # restore the previous ACTIVE state (B.5) or mark FAILED.
+                _finalize_failure(result.error)
         return result
     finally:
         client.close()

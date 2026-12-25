@@ -6,9 +6,9 @@ I/O dependency so the manager can be tested with a temp SQLite DB.
 """
 
 import os
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from financial_mcp.datasets.lifecycle import assert_transition
+from financial_mcp.datasets.lifecycle import InvalidTransition, assert_transition
 from financial_mcp.datasets.models import Dataset, DatasetStatus, IngestionRecord
 from financial_mcp.datasets.repository import DatasetRepository, _DEFAULT_DB_PATH
 from financial_mcp.datasets.models import CapabilityProfile
@@ -92,22 +92,42 @@ class DatasetManager:
         if ds.status == DatasetStatus.ACTIVE and ds.active_index == active_index and ds.active_alias == active_alias:
             return ds
         assert_transition(ds.status, DatasetStatus.ACTIVE)
-        ds.status = DatasetStatus.ACTIVE
-        ds.active_index = active_index
-        ds.active_alias = active_alias
-        ds.document_count = doc_count
+        # Phase 6.3 (D8): conditional write — a concurrent transition that
+        # moved the dataset out of the status we just read must not be
+        # overwritten by this stale read-assert-write.  The SQL guard makes
+        # the transition atomic; the re-read classifies the loss.
         from datetime import datetime, timezone
-        ds.last_ingested_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        self.repo.update_dataset(ds)
-        return ds
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        ok = self.repo.conditional_activate(
+            dataset_id,
+            from_status=ds.status,
+            active_index=active_index,
+            active_alias=active_alias,
+            document_count=doc_count,
+            last_ingested_at=now,
+        )
+        if not ok:
+            fresh = self.get_dataset(dataset_id)
+            if (fresh.status == DatasetStatus.ACTIVE
+                    and fresh.active_index == active_index
+                    and fresh.active_alias == active_alias):
+                return fresh  # concurrent writer reached the same state
+            raise InvalidTransition(fresh.status, DatasetStatus.ACTIVE)
+        return self.get_dataset(dataset_id)
 
     def mark_failed(self, dataset_id: str, reason: str = "") -> Dataset:
         ds = self.get_dataset(dataset_id)
         assert_transition(ds.status, DatasetStatus.FAILED)
-        ds.status = DatasetStatus.FAILED
-        ds.description = (ds.description + f"\n[failed: {reason}]" if reason else ds.description)
-        self.repo.update_dataset(ds)
-        return ds
+        # Phase 6.3 (D8): conditional write, same rationale as mark_active.
+        ok = self.repo.conditional_fail(
+            dataset_id, from_status=ds.status, reason=reason,
+        )
+        if not ok:
+            fresh = self.get_dataset(dataset_id)
+            if fresh.status == DatasetStatus.FAILED:
+                return fresh  # concurrent writer already failed it
+            raise InvalidTransition(fresh.status, DatasetStatus.FAILED)
+        return self.get_dataset(dataset_id)
 
     def ingest_start(self, dataset_id: str) -> Dataset:
         """Transition to INGESTING.  Call before starting the ES staging flow."""
@@ -116,6 +136,196 @@ class DatasetManager:
         ds.status = DatasetStatus.INGESTING
         self.repo.update_dataset(ds)
         return ds
+
+    # -- Phase 6.3: guarded ingestion lifecycle ----------------------------
+    #
+    # run_ingest() is the single chokepoint that owns the lifecycle; the
+    # methods below are the guarded primitives it drives.  The register
+    # scripts no longer wrap ingestions with begin_ingestion()/
+    # complete_ingestion() — doing both produced duplicate orchestration
+    # and left the canonical CLI path (python -m financial_mcp.ingest
+    # --csv) with no lifecycle at all (Phase 6.3 audit defects D1/D2/D7).
+
+    def start_ingestion(
+        self,
+        dataset_id: str,
+        source_filename: str = "",
+        file_hash: str = "",
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """Guarded begin of one ingestion attempt (Phase 6.3, contract B).
+
+        Atomically transitions the dataset to INGESTING and opens a
+        durable ``in_progress`` ingestion record carrying the
+        *previous active index* as recovery intent (saga property C.2).
+        Every transition is a conditional SQL update guarded by the
+        status that was just read, so two concurrent attempts for the
+        same dataset can never both win (B.8): the loser is rejected
+        here, before any Elasticsearch state is touched.
+
+        Retry semantics (B/E): a dataset in FAILED is walked through
+        FAILED -> VALIDATED -> INGESTING, matching the existing state
+        machine (FAILED -> INGESTING is not a legal transition).
+
+        Returns:
+            ``(ingestion_id, None)`` on success, or
+            ``(None, reason)`` when the attempt must not start.
+
+        The record's ``staging_index`` starts empty (the name is unknown
+        until the ES probe) and is filled in via
+        :meth:`DatasetRepository.update_ingestion_staging` before any
+        bulk write or alias change.
+        """
+        ds = self.get_dataset(dataset_id)
+        status = ds.status
+        if status in (DatasetStatus.DELETING, DatasetStatus.DELETED):
+            return None, f"cannot start ingestion for dataset in status {status!r}"
+        if status == DatasetStatus.FAILED:
+            # Retry after a failed attempt — each step conditional so a
+            # concurrent writer is never overwritten.
+            if not self.repo.conditional_transition(
+                dataset_id, DatasetStatus.FAILED, DatasetStatus.VALIDATED,
+            ):
+                return None, "concurrent state change while retrying from FAILED"
+            status = DatasetStatus.VALIDATED
+        if not self.repo.conditional_transition(
+            dataset_id, status, DatasetStatus.INGESTING,
+        ):
+            return None, (
+                f"concurrent ingestion attempt detected for dataset "
+                f"{dataset_id!r}; this attempt was rejected before any "
+                "Elasticsearch state was touched"
+            )
+        ingestion_id = self.repo.record_ingestion(
+            dataset_id,
+            source_filename,
+            file_hash,
+            "",              # staging unknown until the ES probe
+            ds.active_index,  # durable previous-active intent (C.2)
+            0,
+        )
+        return ingestion_id, None
+
+    def note_staging_index(self, ingestion_id: str, staging_index: str) -> bool:
+        """Persist the staging-index name on an open ingestion record
+        (Phase 6.3, C.1/C.2).
+
+        Called by :func:`financial_mcp.ingest.run_ingest` immediately
+        after the staging index is created and BEFORE any bulk write or
+        alias change, so a crash mid-ingestion leaves enough durable
+        intent to identify the orphaned staging index during recovery.
+
+        Delegates to :meth:`DatasetRepository.update_ingestion_staging`;
+        returns True when the row was updated (False for a completed
+        record or unknown id).
+        """
+        return self.repo.update_ingestion_staging(ingestion_id, staging_index)
+
+    def finish_ingestion_success(
+        self,
+        dataset_id: str,
+        ingestion_id: str,
+        active_index: str,
+        active_alias: str,
+        doc_count: int,
+    ) -> str:
+        """Terminal resolution of a successful attempt (C.4-C.6).
+
+        Saga ordering: the ingestion record is completed FIRST, then the
+        dataset row is conditionally activated.  A crash between the two
+        leaves ``status=ingesting`` plus a completed record whose staging
+        index the alias already targets — exactly the state
+        :meth:`reconcile_stuck_ingestions` resolves by inspecting the
+        actual alias (SQLite state is never trusted blindly).
+
+        Returns ``"ok"`` or ``"failed: <reason>"``; the ingestion's ES
+        success is never downgraded by a metadata failure — the
+        discrepancy is left recoverable instead.
+        """
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        try:
+            self.repo.complete_ingestion(
+                ingestion_id, "completed",
+                staging_index=active_index, document_count=doc_count,
+            )
+            ok = self.repo.conditional_activate(
+                dataset_id,
+                from_status=DatasetStatus.INGESTING,
+                active_index=active_index,
+                active_alias=active_alias,
+                document_count=doc_count,
+                last_ingested_at=now,
+            )
+            if ok:
+                return "ok"
+            fresh = self.get_dataset(dataset_id)
+            if (fresh.status == DatasetStatus.ACTIVE
+                    and fresh.active_index == active_index
+                    and fresh.active_alias == active_alias):
+                return "ok"  # concurrent writer reached the same state
+            return (
+                f"failed: dataset status changed concurrently to "
+                f"{fresh.status!r}; left INGESTING for reconcile_stuck_ingestions"
+            )
+        except Exception as exc:  # noqa: BLE001 — report, never fail the ingest
+            return f"failed: {exc}"
+
+    def finish_ingestion_failure(
+        self,
+        dataset_id: str,
+        ingestion_id: str,
+        error: str,
+        previous_index: Optional[str] = None,
+        previous_alias: Optional[str] = None,
+        previous_doc_count: int = 0,
+    ) -> str:
+        """Terminal resolution of a failed attempt (B.5).
+
+        The record is completed as ``failed`` first.  Then, when the
+        alias switch never completed and the dataset had a previous
+        active state, that state is **restored** — the dataset keeps
+        serving its old data and is NOT marked failed.  First-ingestion
+        failures transition INGESTING -> FAILED.  Never called for
+        ambiguous switch outcomes (those stay INGESTING + in_progress
+        for recovery to resolve against the live alias).
+
+        Returns ``"ok"`` or ``"failed: <reason>"``.
+        """
+        try:
+            self.repo.complete_ingestion(ingestion_id, "failed", error)
+            ds = self.get_dataset(dataset_id)
+            if previous_index:
+                # Restore the previous ACTIVE state: the alias still
+                # serves the old index, so the dataset is not failed.
+                from datetime import datetime, timezone
+                now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                ok = self.repo.conditional_activate(
+                    dataset_id,
+                    from_status=DatasetStatus.INGESTING,
+                    active_index=previous_index,
+                    active_alias=previous_alias or "",
+                    document_count=previous_doc_count,
+                    last_ingested_at=ds.last_ingested_at or now,
+                )
+            else:
+                ok = self.repo.conditional_fail(
+                    dataset_id, from_status=DatasetStatus.INGESTING, reason=error,
+                )
+            if ok:
+                return "ok"
+            fresh = self.get_dataset(dataset_id)
+            if previous_index:
+                if (fresh.status == DatasetStatus.ACTIVE
+                        and fresh.active_index == previous_index):
+                    return "ok"
+            elif fresh.status == DatasetStatus.FAILED:
+                return "ok"
+            return (
+                f"failed: dataset status changed concurrently to "
+                f"{fresh.status!r}; left INGESTING for reconcile_stuck_ingestions"
+            )
+        except Exception as exc:  # noqa: BLE001 — report, never mask the error
+            return f"failed: {exc}"
 
     # -- deletion ----------------------------------------------------------
 
@@ -191,14 +401,26 @@ class DatasetManager:
     ) -> List[Dict[str, Any]]:
         """Detect and reconcile datasets stuck in INGESTING status.
 
-        A dataset is *stuck* when its status is INGESTING but the last
-        ingestion record is in a terminal state (completed or failed) —
-        meaning the alias switch and bulk indexing finished but the
-        SQLite status update never ran (e.g. the process crashed after
-        the ES alias switch succeeded).
+        A dataset is *stuck* when its status is INGESTING but the run
+        that owns the attempt is gone.  Phase 6.3 extends the decision
+        tree to every record state:
 
-        This method is **safe to call at any time**, including on
-        server startup.  It takes a *read-only* alias resolver callable
+        - no record at all → pre-attempt crash → conditional_fail;
+        - ``in_progress`` record → crash mid-attempt → the alias decides:
+          targets staging → ACTIVE + record completed; positively
+          targets the previous index → failed attempt (previous ACTIVE
+          state restored, or FAILED on first ingest);
+        - ``completed`` record → the switch ran but the SQLite status
+          update never did → alias==staging → ACTIVE;
+        - ``failed`` record → status never resolved → alias positively
+          targets previous/None-consistent state → restore/fail.
+
+        An unresolvable alias lookup (resolver returns ``None``) is
+        ALWAYS ambiguous — no state change is ever driven by a failed
+        lookup (the pinned 6.2.2 fail-safe contract).
+
+        This method is **safe to call at any time**.  It takes a
+        *read-only* alias resolver callable
         (``alias -> active_index_or_None``) so the caller controls which
         ES backend is queried; the manager itself makes no ES connection.
 
@@ -231,7 +453,11 @@ class DatasetManager:
                 continue
 
             history = self.repo.ingestion_history(ds.dataset_id)
-            last_ing = history[-1] if history else None
+            # Phase 6.3 (D4): ingestion_history is ordered created_at DESC,
+            # so the NEWEST attempt is history[0].  The pre-6.3 code read
+            # history[-1] — the OLDEST record — so any dataset with more
+            # than one attempt reconciled against a stale staging index.
+            last_ing = history[0] if history else None
             if last_ing is None:
                 # INGESTING but no ingestion record at all — pre-ingest
                 # crash; safe to transition to FAILED (no ES state changed).
@@ -262,62 +488,254 @@ class DatasetManager:
                     })
                 continue
 
-            # INGESTING with a terminal ingestion record: the alias switch
-            # may have succeeded before the SQLite update failed.
+            # INGESTING with an ingestion record: the actual Elasticsearch
+            # alias is the ONLY ground truth (Phase 6.3, contract E — a
+            # record's status alone never proves anything).
             alias = dataset_alias(ds.dataset_id)
             actual_target = resolve_alias_target(alias)
             expected_target = last_ing.staging_index
+            previous = last_ing.previous_index or ds.active_index
 
-            if actual_target == expected_target:
-                # Unambiguous: alias already points to the new index.
-                # Use conditional_activate to atomically guard the
-                # INGESTING→ACTIVE transition against a concurrent write.
-                from datetime import datetime, timezone
-                now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                ok = self.repo.conditional_activate(
-                    ds.dataset_id,
-                    from_status=DatasetStatus.INGESTING,
-                    active_index=actual_target or "",
-                    active_alias=alias,
-                    document_count=last_ing.document_count,
-                    last_ingested_at=now,
-                )
-                if ok:
-                    results.append({
-                        "dataset_id": ds.dataset_id,
-                        "action": "recovered",
-                        "detail": (
-                            f"alias {alias!r} targets {actual_target!r} "
-                            f"(staging); marked ACTIVE"
-                        ),
-                    })
+            if last_ing.status == "completed":
+                if actual_target == expected_target:
+                    # Unambiguous: alias already points to the new index.
+                    # Use conditional_activate to atomically guard the
+                    # INGESTING→ACTIVE transition against a concurrent write.
+                    from datetime import datetime, timezone
+                    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    ok = self.repo.conditional_activate(
+                        ds.dataset_id,
+                        from_status=DatasetStatus.INGESTING,
+                        active_index=actual_target or "",
+                        active_alias=alias,
+                        document_count=last_ing.document_count,
+                        last_ingested_at=now,
+                    )
+                    if ok:
+                        results.append({
+                            "dataset_id": ds.dataset_id,
+                            "action": "recovered",
+                            "detail": (
+                                f"alias {alias!r} targets {actual_target!r} "
+                                f"(staging); marked ACTIVE"
+                            ),
+                        })
+                    else:
+                        results.append({
+                            "dataset_id": ds.dataset_id,
+                            "action": "ambiguous",
+                            "detail": (
+                                f"alias {alias!r} targets {actual_target!r} but "
+                                f"the dataset state has already changed "
+                                f"(concurrent recovery); skipped to avoid "
+                                f"overwriting newer state."
+                            ),
+                        })
                 else:
-                    # The dataset was already moved out of INGESTING by
-                    # another process before our update ran.
+                    # Ambiguous: alias does not point to the expected staging
+                    # index (or lookup failed).  No automatic recovery.
                     results.append({
                         "dataset_id": ds.dataset_id,
                         "action": "ambiguous",
                         "detail": (
-                            f"alias {alias!r} targets {actual_target!r} but "
-                            f"the dataset state has already changed "
-                            f"(concurrent recovery); skipped to avoid "
-                            f"overwriting newer state."
+                            f"alias {alias!r} targets {actual_target!r}, "
+                            f"expected staging index {expected_target!r}. "
+                            f"Operator should inspect the alias and call "
+                            f"rollback_alias() or mark_active() manually."
                         ),
                     })
+                continue
+
+            if last_ing.status == "in_progress":
+                # Phase 6.3 (E/D6): crash mid-attempt.  The run died before
+                # its own terminal write; the alias decides the outcome.
+                if expected_target and actual_target == expected_target:
+                    # The switch was applied server-side before the crash.
+                    # shortcut: document_count is unknown without a live
+                    # query; the record's value (0 for records begun by
+                    # start_ingestion) is used until the next re-ingest.
+                    from datetime import datetime, timezone
+                    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    ok = self.repo.conditional_activate(
+                        ds.dataset_id,
+                        from_status=DatasetStatus.INGESTING,
+                        active_index=expected_target,
+                        active_alias=alias,
+                        document_count=last_ing.document_count or ds.document_count,
+                        last_ingested_at=now,
+                    )
+                    if ok:
+                        self.repo.complete_ingestion(
+                            last_ing.ingestion_id, "completed",
+                            "recovered by reconcile_stuck_ingestions: alias "
+                            "already targets the staging index",
+                            staging_index=expected_target,
+                        )
+                        results.append({
+                            "dataset_id": ds.dataset_id,
+                            "action": "recovered",
+                            "detail": (
+                                f"crash mid-attempt; alias {alias!r} already "
+                                f"targets staging {expected_target!r}; "
+                                f"marked ACTIVE and record completed"
+                            ),
+                        })
+                    else:
+                        results.append({
+                            "dataset_id": ds.dataset_id,
+                            "action": "ambiguous",
+                            "detail": (
+                                "alias targets the staging index but dataset "
+                                "state changed concurrently; skipped to avoid "
+                                "overwriting newer state."
+                            ),
+                        })
+                elif actual_target is not None and actual_target == previous:
+                    # The switch never took effect (the resolver positively
+                    # confirms the alias still serves the previous index).
+                    # The attempt failed; resolve the status.
+                    detail = self._resolve_failed_attempt(
+                        ds, last_ing, previous, alias,
+                        reason="crash mid-attempt; alias never moved to the "
+                               "staging index",
+                    )
+                    results.append({
+                        "dataset_id": ds.dataset_id,
+                        "action": "recovered",
+                        "detail": detail,
+                    })
+                else:
+                    # Alias unresolvable (None — ES down or alias absent) or
+                    # pointing somewhere unknown — never guess; the pinned
+                    # 6.2.2 contract treats an unresolvable lookup as
+                    # ambiguous, so no state change is ever driven by a
+                    # failed lookup.  Operator must inspect; a supervised
+                    # force-fail is available via the reconcile tool's
+                    # force_fail_ids parameter.
+                    results.append({
+                        "dataset_id": ds.dataset_id,
+                        "action": "ambiguous",
+                        "detail": (
+                            f"alias {alias!r} targets {actual_target!r}; "
+                            f"expected staging {expected_target!r} or "
+                            f"previous {previous!r}. Operator should "
+                            f"inspect the alias manually."
+                        ),
+                    })
+                continue
+
+            # last_ing.status == "failed": the run closed the record as
+            # failed but crashed before resolving the dataset status.
+            if actual_target is not None and actual_target == previous:
+                detail = self._resolve_failed_attempt(
+                    ds, last_ing, previous, alias,
+                    reason="failed attempt; dataset status never resolved",
+                )
+                results.append({
+                    "dataset_id": ds.dataset_id,
+                    "action": "recovered",
+                    "detail": detail,
+                })
             else:
-                # Ambiguous: alias does not point to the expected staging
-                # index (or lookup failed).  No automatic recovery.
+                # Record says failed but the alias disagrees — never
+                # auto-resolve a contradiction.
                 results.append({
                     "dataset_id": ds.dataset_id,
                     "action": "ambiguous",
                     "detail": (
-                        f"alias {alias!r} targets {actual_target!r}, "
-                        f"expected staging index {expected_target!r}. "
-                        f"Operator should inspect the alias and call "
-                        f"rollback_alias() or mark_active() manually."
+                        f"record says failed but alias {alias!r} targets "
+                        f"{actual_target!r}; operator should inspect the "
+                        f"alias manually."
                     ),
                 })
         return results
+
+    def _resolve_failed_attempt(
+        self,
+        ds: "Dataset",
+        last_ing: "IngestionRecord",
+        previous: Optional[str],
+        alias: str,
+        *,
+        reason: str,
+    ) -> str:
+        """Complete an attempt known to have failed (alias ground truth
+        confirms the switch never took effect).  Restores the previous
+        ACTIVE state when one existed (B.5); otherwise transitions
+        INGESTING -> FAILED.  Closes the record when it is still open.
+        Never deletes any physical index (C.9)."""
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if last_ing.status == "in_progress":
+            self.repo.complete_ingestion(last_ing.ingestion_id, "failed", reason)
+        if previous:
+            ok = self.repo.conditional_activate(
+                ds.dataset_id,
+                from_status=DatasetStatus.INGESTING,
+                active_index=previous,
+                active_alias=ds.active_alias or alias,
+                document_count=ds.document_count,
+                last_ingested_at=ds.last_ingested_at or now,
+            )
+            if ok:
+                return (
+                    f"{reason}; alias still serves previous index "
+                    f"{previous!r}; dataset restored to ACTIVE"
+                )
+        else:
+            ok = self.repo.conditional_fail(
+                ds.dataset_id,
+                from_status=DatasetStatus.INGESTING,
+                reason=reason,
+            )
+            if ok:
+                return f"{reason}; dataset marked FAILED"
+        fresh = self.get_dataset(ds.dataset_id)
+        return (
+            f"{reason}; dataset state changed concurrently to "
+            f"{fresh.status!r}; no write performed"
+        )
+
+    def force_fail_stuck_ingestion(
+        self,
+        dataset_id: str,
+        reason: str = "operator force-fail of a stuck ingestion",
+    ) -> Tuple[bool, str]:
+        """Supervised escape hatch for a stuck-INGESTING dataset whose
+        alias is unresolvable (Phase 6.3, contract E).
+
+        Automatic recovery deliberately never changes state when the
+        alias lookup fails (the pinned 6.2.2 fail-safe contract), so a
+        first-ingestion crash that happened before any alias existed can
+        leave INGESTING + ambiguous forever — and INGESTING blocks both
+        deletion and retry.  This method is the operator's explicit,
+        human-supervised resolution: it conditionally transitions
+        INGESTING -> FAILED and closes any open in_progress record as
+        failed.  It never touches Elasticsearch or deletes any index.
+
+        Idempotent: returns (False, reason) when the dataset is no longer
+        INGESTING (already resolved — no write performed).
+        """
+        ds = self.get_dataset(dataset_id)
+        if ds.status != DatasetStatus.INGESTING:
+            return False, (
+                f"dataset {dataset_id!r} is {ds.status!r}, not INGESTING; "
+                "nothing to force-fail"
+            )
+        ok = self.repo.conditional_fail(
+            dataset_id, from_status=DatasetStatus.INGESTING, reason=reason,
+        )
+        if not ok:
+            return False, (
+                f"dataset {dataset_id!r} changed state concurrently; "
+                "no write performed"
+            )
+        history = self.repo.ingestion_history(dataset_id)
+        if history and history[0].status == "in_progress":
+            self.repo.complete_ingestion(
+                history[0].ingestion_id, "failed", reason,
+            )
+        return True, f"dataset {dataset_id!r} force-failed from INGESTING"
 
     # -- capabilities ---------------------------------------------------
 
