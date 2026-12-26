@@ -6,6 +6,7 @@ I/O dependency so the manager can be tested with a temp SQLite DB.
 """
 
 import os
+import sqlite3
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from financial_mcp.datasets.lifecycle import InvalidTransition, assert_transition
@@ -488,8 +489,9 @@ class DatasetManager:
           non-CSV/legacy records keep the prior recovery behavior, while a
           CSV record remains INGESTING until its durable capability state is
           completed;
-        - ``completed`` record → alias==staging; CSV records activate only
-          when capability recomputation is durably completed;
+        - ``completed`` record → alias==staging; a CSV with pending/failed
+          capabilities first repairs active metadata while remaining
+          INGESTING, and activates only after durable capability completion;
         - ``failed`` record → status never resolved → alias positively
           targets previous/None-consistent state → restore/fail.
 
@@ -505,8 +507,8 @@ class DatasetManager:
         For each stuck dataset:
         1. The actual ES alias target is inspected via *resolve_alias_target*.
         2. If the alias target matches the last ingestion's staging index,
-           the dataset is unambiguously in the new-index state →
-           :meth:`mark_active` is called to complete the transition.
+           CSV active metadata is conditionally repaired; activation still
+           requires durable capability completion.
         3. If the alias target does NOT match (or cannot be determined),
            the dataset is left in INGESTING and a diagnostic is returned
            so an operator can run :func:`rollback_alias` manually.
@@ -650,20 +652,67 @@ class DatasetManager:
             previous = last_ing.previous_index or ds.active_index
 
             if last_ing.status == "completed":
-                if actual_target == expected_target:
+                if expected_target and actual_target == expected_target:
                     if last_ing.capability_status in ("pending", "failed"):
                         reason = (
                             last_ing.capability_error
                             if last_ing.capability_status == "failed"
                             else "recomputation has not completed"
                         )
+                        from datetime import datetime, timezone
+                        metadata_time = (
+                            last_ing.completed_at
+                            or last_ing.created_at
+                            or datetime.now(timezone.utc).strftime(
+                                "%Y-%m-%dT%H:%M:%SZ"
+                            )
+                        )
+                        try:
+                            metadata_saved = (
+                                self.repo
+                                .conditional_set_completed_ingestion_metadata(
+                                    ds.dataset_id,
+                                    ingestion_id=last_ing.ingestion_id,
+                                    active_index=expected_target,
+                                    active_alias=alias,
+                                    document_count=last_ing.document_count,
+                                    last_ingested_at=metadata_time,
+                                )
+                            )
+                        except sqlite3.Error as exc:
+                            results.append({
+                                "dataset_id": ds.dataset_id,
+                                "action": "pending",
+                                "detail": (
+                                    f"alias {alias!r} targets verified staging "
+                                    f"{expected_target!r}, but active metadata "
+                                    f"could not be persisted: {exc}. Dataset "
+                                    "remains INGESTING and capability state is "
+                                    f"{last_ing.capability_status}; operator "
+                                    "intervention is required."
+                                ),
+                            })
+                            continue
+                        if not metadata_saved:
+                            results.append({
+                                "dataset_id": ds.dataset_id,
+                                "action": "ambiguous",
+                                "detail": (
+                                    "alias targets the recorded staging index, "
+                                    "but the dataset or latest ingestion changed "
+                                    "concurrently; active metadata was not "
+                                    "overwritten."
+                                ),
+                            })
+                            continue
                         results.append({
                             "dataset_id": ds.dataset_id,
                             "action": "pending",
                             "detail": (
-                                f"alias {alias!r} targets staging "
-                                f"{actual_target!r}, but capability "
-                                f"recomputation is "
+                                f"alias {alias!r} targets verified staging "
+                                f"{expected_target!r}; active index, alias, "
+                                f"document count, and timestamp were persisted. "
+                                f"Capability recomputation is "
                                 f"{last_ing.capability_status}: {reason}; "
                                 "dataset remains INGESTING. Automatic recovery "
                                 "will not bypass recomputation; operator "

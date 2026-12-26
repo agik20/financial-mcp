@@ -2,6 +2,12 @@
 
 Terbaru di atas, terlama di bawah.
 
+### Fix #59 — Phase 6.3.6: completed-record recovery metadata closure
+
+| Tanggal | File | Masalah | Akar | Fix | Verifikasi | Pelajaran | Log Keyword | Deploy |
+|---------|------|---------|------|-----|------------|-----------|-------------|--------|
+| 2026-12-26 | `financial_mcp/datasets/repository.py`, `financial_mcp/datasets/manager.py`, `tests/test_phase636_completed_record_metadata_recovery.py` (baru, 8 test), `docs/PHASE_6_3_6_COMPLETED_RECORD_RECOVERY_METADATA_CLOSURE_REPORT.md` (baru) | P1: crash after `complete_ingestion()` but before active metadata persistence left completed CSV history with pending/failed capabilities and stale active-index metadata. Recovery verified the staging alias but returned without repairing metadata. | The `completed` + staging-alias branch handled capability gating before attempting metadata persistence. | (1) After alias confirmation, recovery conditionally persists staging index, alias, document count, and durable completion timestamp while retaining `INGESTING`. (2) SQLite guard requires unchanged INGESTING status and the same latest completed pending/failed ingestion. (3) Capability state/error remain unchanged; recovery never activates this path. (4) Failed writes and concurrent state changes return diagnostics without overwriting newer metadata. (5) Ambiguous alias outcomes cause no metadata update. | `uv run python -m pytest tests/ -q` → **1061 passed**, 1 existing anyio deprecation warning; `uv run python -m mypy financial_mcp/` → Success, 25 files; `git diff --check` → clean. POSIX Docker: stdio portability + Phase 6.3.6 tests → **13 passed**. No lint configured. | Verify ES alias before persisting metadata, then use a lifecycle/version guard in SQLite. Do not infer capability completion from alias state, and do not treat the SQLite metadata write as atomic with Elasticsearch. | Phase 6.3.6, completed ingestion, active metadata, recovery, alias verification, pending capabilities, 1061 passed | n/a (not merged) |
+
 ### Fix #58 — Phase 6.3.5: recovery-aware capability completion
 
 | Tanggal | File | Masalah | Akar | Fix | Verifikasi | Pelajaran | Log Keyword | Deploy |

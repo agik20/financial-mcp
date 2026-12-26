@@ -458,6 +458,59 @@ class DatasetRepository:
         self.conn.commit()
         return cur.rowcount > 0
 
+    def conditional_set_completed_ingestion_metadata(
+        self,
+        dataset_id: str,
+        ingestion_id: str,
+        active_index: str,
+        active_alias: str,
+        document_count: int,
+        last_ingested_at: str,
+    ) -> bool:
+        """Persist alias-verified metadata for the latest incomplete CSV attempt.
+
+        The dataset must still be INGESTING, and the matching completed
+        ingestion with pending/failed capability state must still be the
+        latest attempt. Repeated calls write the same verified state.
+        """
+        with self.conn:
+            cur = self.conn.execute(
+                """UPDATE datasets
+                     SET active_index=?, active_alias=?, document_count=?,
+                         last_ingested_at=?,
+                         updated_at=CASE
+                             WHEN active_index IS NOT ?
+                               OR active_alias IS NOT ?
+                               OR document_count IS NOT ?
+                               OR last_ingested_at IS NOT ?
+                             THEN ? ELSE updated_at END
+                   WHERE dataset_id=? AND status='ingesting'
+                     AND EXISTS (
+                         SELECT 1 FROM ingestion_history AS current_ingestion
+                          WHERE current_ingestion.ingestion_id=?
+                            AND current_ingestion.dataset_id=?
+                            AND current_ingestion.status='completed'
+                            AND current_ingestion.capability_status
+                                IN ('pending', 'failed')
+                            AND current_ingestion.staging_index=?
+                            AND current_ingestion.ingestion_id=(
+                                SELECT newest.ingestion_id
+                                  FROM ingestion_history AS newest
+                                 WHERE newest.dataset_id=?
+                                 ORDER BY newest.created_at DESC, newest.rowid DESC
+                                 LIMIT 1
+                            )
+                     )""",
+                (
+                    active_index, active_alias, document_count,
+                    last_ingested_at, active_index, active_alias,
+                    document_count, last_ingested_at, _utcnow(),
+                    dataset_id, ingestion_id, dataset_id, active_index,
+                    dataset_id,
+                ),
+            )
+        return cur.rowcount > 0
+
     def conditional_transition(
         self,
         dataset_id: str,
