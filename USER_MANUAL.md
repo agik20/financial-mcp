@@ -1,357 +1,273 @@
-# User Manual: Financial MCP Server
+# Financial MCP User Manual
 
-## Overview
+This manual covers local setup, dataset registration, CSV ingestion, and use of the Financial MCP tools and prompts. The server communicates with an MCP client over stdio; it does not host an LLM or provide an HTTP dashboard.
 
-MCP server untuk querying data transaksi finansial pribadi yang disimpan di
-Elasticsearch. Memungkinkan LLM (Claude, dll.) bertanya data keuangan dalam
-bahasa alami.
+## 1. Prerequisites and installation
 
-## Project Structure
+Install:
 
-```
-financial-mcp/
-├── financial_mcp/
-│   ├── __init__.py
-│   ├── config.py                 # Alias name, index prefix, data paths
-│   ├── es_client.py              # Client sync/async + query helper + 12-field canonical mapping
-│   ├── schema/                   # CSV profiling, mapping, canonical conversion
-│   │   ├── converter.py          # CSV → canonical 12-field documents
-│   ├── ingest.py                 # Staging-index workflow: create → load → verify → alias switch
-│   ├── models.py                 # Pydantic models (QueryTransactionParams)
-│   ├── server.py                 # FastMCP entry point + prompts
-│   └── tools/
-│       ├── transactions.py       # get_all_transactions, query_transactions
-│       └── analytics.py          # get_spending_by_category, get_financial_summary
-├── tests/                        # 98 pytest tests (mocked ES, no live cluster)
-├── docs/
-│   └── USER_MANUAL.md
-├── data/
-│   ├── Personal Finance  - Transactions.csv    # Data menta (JANGAN di-push)
-│   └── Personal Finance  - Transactions.json   # Hasil konversi
-├── pyproject.toml
-└── README.md
+- Python 3.10 or newer
+- [`uv`](https://docs.astral.sh/uv/)
+- Docker Desktop with Docker Compose, for the included local Elasticsearch service
+- Claude Desktop or another MCP client that supports stdio MCP servers
+
+In PowerShell, clone and prepare the project:
+
+```powershell
+git clone https://github.com/agik20/financial-mcp.git
+Set-Location financial-mcp
+uv sync --locked
+Copy-Item .env.example .env
 ```
 
-> **Catatan:** Nama file CSV secara sengaja mengandung dua spasi
-> (`Finance  -`) — jangan "perbaiki" ini.
+The SQLite registry defaults to `datasets.sqlite3` in the project root. It is created when the application first needs the registry. Keep it private and backed up with the care appropriate for financial metadata.
 
-## Prerequisites
+## 2. Configure Elasticsearch
 
-- Python 3.10+
-- Elasticsearch 8.x di `http://localhost:9200`
-- `uv` (package manager, disarankan) atau `pip`
+For local development, start the included single-node Elasticsearch service:
 
-## Installation
-
-```bash
-# Opsi 1: uv (disarankan)
-uv venv
-.venv\Scripts\activate        # Windows
-uv add "elasticsearch>=8.0.0,<9.0.0" "mcp[cli]" "pydantic>=2.12.5" "pandas>=2.0.0"
-
-# Opsi 2: pip
-pip install "elasticsearch>=8.0.0,<9.0.0" "mcp[cli]" "pydantic>=2.12.5" "pandas>=2.0.0"
+```powershell
+docker compose up -d
+Invoke-RestMethod -Uri http://localhost:9200/_cluster/health
 ```
 
-## Environment Variables
+The development service uses Elasticsearch 8.17.0, disables authentication, and binds to `127.0.0.1:9200`. It is not suitable for a publicly or LAN-exposed deployment.
 
-| Var        | Wajib? | Default                 | Keterangan                          |
-|------------|--------|-------------------------|-------------------------------------|
-| `ES_HOST`  | Tidak  | `http://localhost:9200` | Alamat Elasticsearch                |
-| `ES_API_KEY` | Tidak | _(kosong)_             | API key auth (isi jika ES butuh)   |
+The project-root `.env` file supports:
 
-## Data Setup
-
-### 1. Registrasi + Ingest dataset CSV (pipeline kanonik)
-
-```bash
-python register_reference_datasets.py
-python -m scripts.ingest_reference_datasets
+```dotenv
+ES_HOST=http://localhost:9200
+ES_API_KEY=
 ```
 
-Mengambil dataset terdaftar, memprofil CSV, memetakan kolom otomatis,
-mengkonversi ke dokumen kanonik 12-field via
-`financial_mcp.schema.converter.convert_csv`, lalu menjalankan
-workflow staging → alias switch → verifikasi → rekapitulasi capability.
+`ES_API_KEY` is optional for an unauthenticated local instance. For a secured Elasticsearch deployment, set its URL and API key as appropriate. Shell environment variables override values in `.env`. Do not commit credentials.
 
-### 2. Ingest ke Elasticsearch
+## 3. Configure Claude Desktop on Windows
 
-```bash
-python -m financial_mcp.ingest
+After installing dependencies, the project interpreter is normally at `.venv\Scripts\python.exe`. Open Claude Desktop's configuration file:
+
+```powershell
+notepad "$env:APPDATA\Claude\claude_desktop_config.json"
 ```
 
-**Aman terhadap data live.** Ingest tidak pernah menghapus index yang sedang
-aktif. Alur kerja:
-
-1. **Preflight** — validasi seluruh JSON sebelum menyentuh Elasticsearch.
-2. **Create staging index** — index fisik baru (`financial-transactions-YYYYMMDD-HHMMSS`) dibuat.
-3. **Bulk load** — semua dokumen di-index ke staging; partial failure aborts.
-4. **Verify** — count + spot-fetch + health check pada staging index.
-5. **Atomic alias switch** — alias `financial-transactions-active` dipindah
-   ke index baru dalam satu `update_aliases` call.
-6. **Final verify** — alias target dan document count dikonfirmasikan.
-
-Index fisik lama **tidak pernah dihapus otomatis** — operator bisa manual
-rollback kapan saja.
-
-Output sukses:
-
-```text
-OK  alias=financial-transactions-active staging=financial-transactions-20260101-120000-00 previous=None docs=106
-```
-
-## Menjalankan MCP Server
-
-```bash
-python -m financial_mcp.server
-```
-
-Server berjalan via stdio — tidak ada port HTTP. Dipanggil oleh MCP
-client (Claude Desktop, Claude Code, dsb.).
-
-## Konfigurasi Claude Desktop
-
-File: `%APPDATA%\Claude\claude_desktop_config.json` (Windows)
+Add an MCP server entry, replacing the example project path with the absolute path on your computer:
 
 ```json
 {
   "mcpServers": {
-    "financial": {
-      "command": "python",
-      "args": ["-m", "financial_mcp.server"],
-      "cwd": "C:/path/to/financial-mcp",
-      "env": {
-        "ES_HOST": "http://localhost:9200"
-      }
+    "financial-mcp": {
+      "command": "C:\\path\\to\\financial-mcp\\.venv\\Scripts\\python.exe",
+      "args": ["-m", "financial_mcp.server"]
     }
   }
 }
 ```
 
-> `cwd` penting agar Python bisa resolve import `financial_mcp` package.
-
-## Tools Tersedia
-
-| Tool | Deskripsi |
-|------|-----------|
-| `get_all_transactions` | 50 transaksi terbaru (sorted desc by `transaction_date`) |
-| `query_transactions` | Filter `type`/`category`/`source_account`/tanggal + optional `aggregation` (daily/weekly/monthly) |
-| `get_spending_by_category` | Breakdown per kategori: total, %, jumlah tx, rata-rata |
-| `get_financial_summary` | `total_income` (sum `signed_amount` Income), `total_expense` (sum `amount` Expense), `net_cash_flow` (= income − expense, Transfers dikecualikan), top 10 kategori, `total_documents` |
-
-## Parameter `query_transactions`
-
-| Param            | Tipe                        | Keterangan |
-|------------------|-----------------------------|------------|
-| `start_date`     | `YYYY-MM-DD`                | Filter tanggal awal (field `transaction_date`) |
-| `end_date`       | `YYYY-MM-DD`                | Filter tanggal akhir (field `transaction_date`) |
-| `type`           | `Expense` / `Income` / `Transfer` | Filter type transaksi |
-| `category`       | string                      | Filter kategori, misal `"Food & Drink"` |
-| `source_account` | string                      | Filter akun sumber, misal `"BNI"` |
-| `source_name`    | string *(legacy)*           | Alias lama untuk `source_account`; akan digabung ke `source_account` secara otomatis |
-| `aggregation`    | `daily` / `weekly` / `monthly` | Jika diisi, return time-series; jika kosong return raw records |
-| `limit`          | int (default 50, min 1, max 10000) | Maks. record saat tanpa aggregation; nilai di luar rentang atau `None` ditolak |
-
-## Prompts Terdaftar
-
-- **`monthly_report`** (optional `month`: `YYYY-MM`) — instruksi untuk
-  membuat laporan bulanan lengkap.
-- **`spending_analysis`** (`start_date`, `end_date`) — analisis pola
-  pengeluaran mingguan + breakdown kategori.
-- **`cashflow_check`** (tanpa argumen) — cek kesehatan cashflow:
-  overview + tren bulanan.
-
-## Troubleshooting
-
-1. **ES tidak terhubung** — pastikan Elasticsearch berjalan:
-   ```bash
-   curl http://localhost:9200/_cluster/health
-   ```
-2. **Tidak ada data** — jalankan `python -m financial_mcp.ingest`
-3. **Import error saat menjalankan server** — pastikan venv aktif dan
-   package terinstal: `pip install -e .`
-4. **File CSV tidak ditemukan** — periksa path di `financial_mcp/config.py`;
-   nama file mengandung dua spasi secara sengaja
-5. **Nilai uang salah / tidak masuk akal** — bug `clean_currency`
-   untuk format desimal Indonesia (`Rp 1.234,56`) belum di-fix
-   (lihat `PROJECT_ANALYSIS.md` → F-02); gunakan data CSV dengan
-   format bulat (`Rp 1.234.567`) sampai fix diterapkan
-
-## Rollback After Failed Ingestion
-
-Jika final verify gagal setelah alias switch berhasil, **kedua index
-fisik dipertahankan** — tidak ada yang dihapus secara otomatis.
-
-Gunakan `rollback_alias()` untuk memindahkan alias kembali ke index lama:
-
-```python
-from financial_mcp.ingest import rollback_alias
-from financial_mcp.es_client import create_es_client
-
-client = create_es_client()
-rollback_alias(
-    client=client,
-    new_index="financial-transactions-20260101-120000-00",  # staging index baru
-    previous_index="financial-transactions-20251201-080000-00",  # index lama
-)
-client.close()
-```
-
-> Rollback bersifat atomik (`update_aliases` dalam satu call). Kedua
-> index fisik tetap ada; hapus staging index secara manual setelah
-> mengonfirmasi data.
-
-## Reset Data
-
-Ingest workflow **tidak pernah** menghapus index lama secara otomatis.
-Jika Anda memang ingin menghapus seluruh data dan memulai ulang:
-
-```bash
-# 1. Lihat alias saat ini
-curl http://localhost:9200/_aliases?filter_path=*.aliases
-
-# 2. (Opsional) Hapus index fisik lama secara manual
-#    Ganti <index-name> dengan nama fisik dari langkah 1
-curl -X DELETE "http://localhost:9200/<index-name>"
-
-# 3. Jalankan ingest untuk membangun ulang
-python -m financial_mcp.ingest
-```
-
-> **Catatan:** Index lama dipertahankan sengaja sehingga Anda bisa rollback
-> kapan saja. Jangan hapus index yang masih ditargetkan alias
-> `financial-transactions-active` tanpa backup.
-
-## Security
-
-- Setup lokal saja, jangan expose ke network publik
-- Jika Elasticsearch butuh auth, isi `ES_API_KEY` di environment
-- Pertimbangkan regulasi privasi data (UU PDP / GDPR jika relevan)
-
-## Testing
-
-Semua test berjalan dengan mocked Elasticsearch client — tidak perlu
-cluster live.
-
-```bash
-# Jalankan semua test
-pytest tests/ -v
-
-# Jalankan test suite tertentu
-pytest tests/test_ingest.py -v
-pytest tests/test_transactions.py -v
-pytest tests/test_es_client.py -v
-```
-
-## Running Type Checks
-
-```bash
-mypy financial_mcp/
-```
-
----
-
-*Last updated: 2026-11-20*
-
-## Net Cash Flow — Konvensi
-
-```
-net_cash_flow = total_income − total_expense
-```
-
-Transfer (jenis `Transfer`) **dikecualikan** dari ketiga angka di atas.
-Transfer adalah perpindahan antar akun milik sendiri — tidak mengubah
-posisi cashflow keseluruhan.
-
-| Tipe | `amount` | `signed_amount` | Termasuk dalam net? |
-|---|---|---|---|
-| `Income` | magnitude (≥ 0) | positif atau 0 | Ya (income) |
-| `Expense` | magnitude (≥ 0) | negatif atau 0 | Ya (expense) |
-| `Transfer` | magnitude (> 0) | selalu negatif | Tidak |
-
-## Kontrak Nilai Moneter (F-003)
-
-Semua nilai uang yang dikembalikan oleh MCP server ini adalah **bilangan
-bulat IDR** (`int`), bukan float.
-
-### Mengapa perlu
-
-Elasticsearch mengembalikan hasil agregasi (`sum`, `value_count`) sebagai
-IEEE-754 `float64`. Untuk magnitude di atas `2^53 − 1`
-(9.007.199.254.740.991), float64 tidak lagi bisa membedakan bilangan
-bertetangga — nilainya jadi salah tanpa error apa pun.
-
-### Lapisan koersi (`financial_mcp/tools/money.py`)
-
-Setiap nilai moneter divalidasi **fail-closed** sebelum dikirim:
-
-| Diterima | Ditolak |
-|---|---|
-| `int` (angka presisi penuh) | `bool` (`True`/`False`) |
-| float integral dengan `abs ≤ 2^53 − 1` | float pecahan (`1.5`, `0.0001`) |
-| | `NaN`, `inf`, `-inf` |
-| | float dengan `abs > 2^53 − 1` |
-| | `None`, `str`, `bytes`, `Decimal`, tipe lain |
-
-Nilai yang ditolak **tidak** menghasilkan hasil parsial dan tidak
-pernah masuk ke pesan error atau log.
-
-### Rata-rata per transaksi (`avg_per_tx`)
-
-`avg_per_tx` dihitung di sisi server, bukan di Elasticsearch:
-
-```
-avg_per_tx = total // tx_count        # jika total % tx_count != 0
-avg_per_tx = total / tx_count         # jika habis dibagi
-```
-
-Pembulatan tie (sisanya tepat setengah) memakai aturan **half-to-even**
-(banker's rounding): `5/2 → 2`, `7/2 → 4`, `1/2 → 0`, `3/2 → 2`.
-Jika `tx_count == 0`, `avg_per_tx` bernilai `0`.
-
-Seluruh aritmetika memakai integer — tidak ada round-trip float, jadi
-hasilnya selalu eksak.
-
-### Pesan error
-
-Jika suatu nilai tidak lolos koersi, tool mengembalikan:
+If Elasticsearch settings are not in the project-root `.env`, provide them in the entry's `env` object:
 
 ```json
-{ "error": "monetary value failed validation: total_income" }
+"env": {
+  "ES_HOST": "http://localhost:9200",
+  "ES_API_KEY": "your-key"
+}
 ```
 
-Hanya nama field yang disebut; nilai yang ditolak tidak pernah
-ditampilkan. Field yang bisa muncul di pesan ini:
-`total_income`, `total_expense`, `grand_total`, `top_categories.total`,
-`categories.total`, `tx_count`, `categories.tx_count`.
+Keep secrets out of shared configuration files. Save the JSON and fully restart Claude Desktop. The MCP server starts as a child process when the client connects; it does not open a browser page or listen on an HTTP port.
 
-### `tx_count` di time-series
+You can also start it directly from the project root:
 
-Pada `query_transactions` dengan `aggregation`, `tx_count` kini
-dijamin `int` (sebelumnya bisa muncul sebagai float64 dari ES).
+```powershell
+uv run python -m financial_mcp.server
+```
 
-### Kontrak Count (`coerce_count`) — terpisah dari kontrak moneter (Fix #3)
+This runs the stdio server in the current terminal. To use it in an MCP client, configure that client to launch the process rather than typing commands into its stdio stream.
 
-Nilai hitungan (sekarang hanya `tx_count` dan `categories.tx_count`)
-divalidasi dengan validator khusus `coerce_count`, **bukan**
-`coerce_monetary`. Alasannya: `value_count` Elasticsearch selalu
-mengembalikan `long`, dan jumlah transaksi tidak terikat batas
-presisi float64 — count bisa sah jauh di atas 2^53 tanpa
-kekhawatiran presisi.
+## 4. Register a dataset
 
-| Diterima | Ditolak |
-|---|---|
-| `int` ≥ 0 (berapapun besarnya) | `int` negatif |
-| float integral ≥ 0, finit | `bool` (`True`/`False`) |
-| | float pecahan |
-| | `NaN`, `inf`, `-inf` |
-| | `None`, `str`, `bytes`, `Decimal`, tipe lain |
+In the connected MCP client, call `create_dataset` with a name and the dataset's actual currency. For example:
 
-Jadi: `coerce_count(2**53 + 1)` diterima; `coerce_monetary(2**53 + 1)`
-sebagai float **ditolak**. Ini sengaja — dua semantik, dua validator.
+```text
+create_dataset(
+  name="Personal transactions",
+  description="Imported bank transactions",
+  source_filename="transactions.csv",
+  currency="USD",
+  allow_subunit=true
+)
+```
 
-### `total_documents` di `get_financial_summary`
+The tool returns a generated ID such as `ds_a1b2c3d4e5f67890`. Use that exact ID for ingestion and all subsequent financial queries. The dataset starts in `created` state.
 
-`total_documents` berasal dari `hits.total.value` — hitungan, bukan
-nilai moneter. Ia **tidak** melewati lapisan koersi apa pun;
-disimpan apa adanya dari respons ES. Ini bukan konvensi moneter.
+`currency` defaults to `IDR` when omitted. Choose it deliberately. Set `allow_subunit=true` when the currency data needs decimal/subunit precision. If you later change currency or subunit handling, use `update_dataset` and re-ingest; updating SQLite metadata does not retroactively change an existing Elasticsearch index.
+
+Use `list_datasets` to find IDs. Use `get_dataset_info` to inspect a dataset's status, active index/alias, mapping, and stored capability profile.
+
+## 5. Ingest a CSV
+
+The CSV command uses the dataset registry and the full CSV pipeline:
+
+```powershell
+uv run python -m financial_mcp.ingest `
+  --csv `
+  --dataset-id ds_a1b2c3d4e5f67890 `
+  --data-path "C:\data\transactions.csv"
+```
+
+The pipeline profiles the CSV, attempts automatic column mapping, converts and validates rows, stages documents in a dataset-specific Elasticsearch index, verifies the staging data, switches the dataset alias, recomputes capabilities, and records the lifecycle outcome. It uses the currency and `allow_subunit` saved for the dataset.
+
+The CSV command has no generic `--dry-run` option. Do not add `--currency`, `--allow-subunit`, or `--no-allow-subunit` unless the supplied value matches the dataset's stored configuration; mismatches are rejected. The legacy `--force-global-alias` flag is for compatibility and is not the supported path for new datasets.
+
+The profile and automatic mapper recognize common transaction column names. Date, amount, and transaction type are required for ingestion; other fields may be absent and affect capability support. If the source headers are ambiguous or required fields are missing, the pipeline raises a mapping error before Elasticsearch indexing. There is no interactive MCP mapping editor. For an application-specific mapping, the Python API provides `profile_file`, `auto_map`, `resolve_ambiguities`, `ColumnMapping`, and `ingest_dataset_csv` under `financial_mcp.schema` and `financial_mcp.ingest`.
+
+After a successful run, check:
+
+1. `get_dataset_info(dataset_id)` for `active` status, alias, index, document count, and capability profile.
+2. `get_dataset_ingestion_history(dataset_id)` for the single attempt's status, document count, and any recorded error.
+3. `get_dataset_capabilities(dataset_id)` for per-tool and per-prompt support.
+
+The CLI exits unsuccessfully when ingestion fails. A failure before an alias switch is recorded and the previous active dataset is retained when one exists. If an alias-switch outcome is ambiguous, the attempt can remain in `ingesting` for safe recovery rather than claiming success.
+
+## 6. Optional reference-dataset scripts
+
+The repository includes scripts for its reference datasets, not for arbitrary CSV paths. Their source CSVs are not distributed or tracked. The scripts expect local files with these exact paths:
+
+- `data/Daily Household Transactions.csv`
+- `data/Data_Finance_6_Bulan.csv`
+- `data/Financ - Transactions.csv`
+
+With those files present, the root script can preview processing without writing SQLite, Elasticsearch, or ingestion history, or register/ingest them:
+
+```powershell
+uv run python register_reference_datasets.py --dry-run
+uv run python register_reference_datasets.py
+```
+
+`--skip-ingest` registers or refreshes metadata without writing to Elasticsearch. `scripts/register_bc_only.py` handles only the B/C reference files and intentionally excludes the Daily Household Transactions dataset:
+
+```powershell
+uv run python scripts/register_bc_only.py --dry-run
+```
+
+`scripts/ingest_reference_datasets.py --dry-run` previews conversion for reference datasets already registered. These fixed-input scripts should not be used as a generic user-data importer.
+
+## 7. Dataset lifecycle, mappings, and capabilities
+
+The registry may show these lifecycle states:
+
+| Status | Meaning |
+| --- | --- |
+| `created` | Dataset metadata exists; no completed ingestion is required yet. |
+| `profiling` | Source structure is being analyzed. |
+| `mapping_required` | A usable source-to-canonical mapping needs resolution. |
+| `validated` | Dataset metadata and mapping are ready for ingestion. |
+| `ingesting` | An ingestion attempt is in progress or needs recovery investigation. |
+| `active` | The dataset has an active Elasticsearch alias and completed ingestion metadata. |
+| `failed` | The initial ingestion failed; inspect history and retry after correcting the cause. |
+| `deleting` / `deleted` | Deletion is being finalized / the dataset is no longer queryable. |
+
+CSV ingestion stores its authoritative column mapping and source type hints in SQLite. Capability recomputation uses that persisted mapping and the ingested data. The profile reports available and missing canonical fields, supported/partial/unsupported tools and prompts, and transaction-month coverage when it has been computed.
+
+Inspect capabilities with `get_dataset_capabilities`. `recompute_capabilities` is available for an already-ingested dataset with an active alias; normal CSV ingestion also recomputes capabilities as part of its lifecycle. A monthly report prompt can warn when known month coverage does not include the requested month. Unknown coverage is not the same as confirmed empty coverage.
+
+The dataset tools do not provide a manual mapping-edit operation. If automatic mapping is ambiguous, resolve it through the Python mapping/ingestion API before indexing. Do not manually edit the SQLite mapping or mark a dataset active to bypass validation.
+
+## 8. Available MCP tools
+
+Use `list_datasets` to find a dataset ID before calling financial tools. Every financial query tool requires an explicit, valid, registered dataset ID; there is no implicit global-alias fallback.
+
+### Transaction and analytics tools
+
+| Tool | Purpose and main inputs |
+| --- | --- |
+| `get_all_transactions` | Returns the most recent 50 transactions for `dataset_id`. |
+| `query_transactions` | Raw records or date aggregation. Inputs include `dataset_id`, inclusive `start_date` / `end_date` (`YYYY-MM-DD`), `type` (`Expense`, `Income`, or `Transfer`), `category`, `source_account` (legacy `source_name` is also accepted), `aggregation` (`daily`, `weekly`, `monthly`), and `limit` (1-10,000; default 50). |
+| `get_spending_by_category` | Category totals for a dataset. Accepts the query filters; `type` defaults to `Expense`. |
+| `get_financial_summary` | Income, expense, net cash flow, and expense-category totals for `dataset_id`. Transfers are excluded from consolidated cash-flow figures. |
+
+### Dataset tools
+
+| Tool | Purpose |
+| --- | --- |
+| `create_dataset` | Register a dataset and return its generated ID. |
+| `list_datasets` | List datasets; deleted records are excluded by default. |
+| `get_dataset_info` | Inspect dataset metadata and capability profile. |
+| `get_dataset_capabilities` | Inspect per-tool and per-prompt support and missing fields. |
+| `get_dataset_ingestion_history` | Inspect recent ingestion attempts. |
+| `update_dataset` | Update name, description, currency, or subunit handling. |
+| `recompute_capabilities` | Recompute capabilities from the active dataset and live Elasticsearch coverage. |
+| `delete_dataset` | Mark a dataset deleted and purge registry history; it does not delete Elasticsearch indexes. |
+
+For tools that accept a parameter object, `query_transactions` example:
+
+```json
+{
+  "dataset_id": "ds_a1b2c3d4e5f67890",
+  "start_date": "2025-01-01",
+  "end_date": "2025-01-31",
+  "type": "Expense",
+  "aggregation": "weekly",
+  "limit": 100
+}
+```
+
+Dates are inclusive and must use `YYYY-MM-DD`. A capability guard may reject an unsupported operation or return a warning when support is partial.
+
+## 9. Available MCP prompts
+
+Prompts produce instructions for the LLM running in the MCP client; they are not independent model calls.
+
+| Prompt | Inputs | Behavior |
+| --- | --- | --- |
+| `monthly_report` | Required `dataset_id`; optional `month` in `YYYY-MM` format. | Requests a report for the selected month or current month, scopes the suggested queries to that month, and warns when known coverage excludes it. |
+| `spending_analysis` | Required `dataset_id`, `start_date`, and `end_date`. | Requests date-range transaction trends and a category breakdown. |
+| `cashflow_check` | Required `dataset_id`. | Requests a cash-flow summary and monthly trend for that dataset. |
+
+The prompts apply capability checks and include warnings for partial support. They require the same explicit dataset selection as financial query tools.
+
+## 10. Troubleshooting
+
+| Symptom | Checks |
+| --- | --- |
+| Elasticsearch connection error | Confirm `docker compose ps`, check `http://localhost:9200/_cluster/health`, and verify `ES_HOST`. |
+| Authentication/authorization error | Verify the API key and Elasticsearch privileges. Do not disable security on a network-exposed service. |
+| Dataset not found or invalid ID | Call `list_datasets` and copy the generated ID exactly; IDs use the `ds_` prefix and lowercase characters. |
+| Dataset is not queryable | Check `get_dataset_info`; ingestion lifecycle states such as `ingesting`, `failed`, or `deleting` are not queryable. |
+| Mapping error or zero usable rows | Check CSV headers and required date, amount, and transaction-type fields; inspect mapping issues and resolve ambiguous source columns before retrying. |
+| Tool or prompt unsupported | Call `get_dataset_capabilities`; ingest valid source fields or review the missing-field reason. |
+| Monthly prompt says no data | Check the requested month against the profile's transaction-month coverage; a warning is not a fabricated zero-valued report. |
+| Ingestion remains `ingesting` | Inspect ingestion history and the dataset's Elasticsearch alias before acting. Do not manually change SQLite status or delete indexes. See recovery notes below. |
+
+## 11. Recovery and operational limits
+
+SQLite and Elasticsearch do not share a distributed transaction. Ingestion history and lifecycle states make outcomes inspectable and support recovery, but they cannot guarantee both systems commit atomically.
+
+If an alias switch or a later metadata step has an ambiguous outcome:
+
+1. Stop starting another ingestion for that dataset.
+2. Inspect `get_dataset_info`, `get_dataset_ingestion_history`, and the dataset alias target in Elasticsearch.
+3. Do not assume SQLite alone proves which physical index is serving data, and do not delete either candidate index while the alias outcome is unclear.
+4. Use the `DatasetManager.reconcile_stuck_ingestions` Python API with an Elasticsearch alias resolver when the actual alias can be inspected. This recovery API is not exposed as an MCP tool or CLI command. Ambiguous cases may require an operator to inspect the alias and follow the diagnostic before any manual rollback.
+
+An unambiguous failure before an alias switch is recorded as failed; an existing active dataset is restored when possible. The previous physical index is retained for recovery. Old physical indexes are not automatically cleaned up. Deleting a dataset is a registry operation and does not remove its Elasticsearch indexes. Back up the SQLite registry and Elasticsearch data independently.
+
+## 12. Security considerations
+
+- Financial CSV files, generated indexes, `.env`, API keys, and SQLite databases are sensitive. Restrict local file and backup permissions.
+- The included Elasticsearch container has no authentication. Keep its port bound to loopback and do not expose it to an untrusted network.
+- The server passes tool results to the MCP client. The client may send selected context to its configured LLM provider; review that provider's data-use, retention, and privacy controls.
+- Use TLS and least-privilege credentials for remote Elasticsearch deployments.
+- Avoid placing financial data or credentials in shared prompts, logs, screenshots, or source control.
+
+## 13. Tests and project files
+
+From the project root, run:
+
+```powershell
+uv sync --locked --group dev
+uv run python -m pytest tests/ -q
+uv run python -m mypy financial_mcp/
+```
+
+CI runs the tests and mypy on Python 3.14 and performs a Gitleaks scan. No separate lint tool is configured in the project.
+
+See the [README](README.md) for the product overview, [CHANGELOG](CHANGELOG.md) for public milestones, and [LICENSE](LICENSE) for licensing terms.
