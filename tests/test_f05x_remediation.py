@@ -19,6 +19,7 @@ Covers:
          ingest success is preserved and reported separately from any
          capability-update failure
 """
+from tests.dataset_fixture import persist_dataset_fixture
 
 import json
 import pytest
@@ -46,6 +47,12 @@ def _disable_capability_guard(monkeypatch):
     monkeypatch.setattr(cg, "check_tool_capability", lambda did, tool: None)
     monkeypatch.setattr(mod, "check_tool_capability", lambda did, tool: None)
     monkeypatch.setattr(txn_mod, "check_tool_capability", lambda did, tool: None)
+    # Phase 6.1.1: query-path tests use synthetic dataset IDs not present
+    # in a real registry.  Bypass only the registry existence check here;
+    # the dedicated enforcement tests in tests/test_dataset_isolation.py
+    # exercise require_dataset for real.
+    monkeypatch.setattr(mod, "require_dataset", lambda did, tool: None)
+    monkeypatch.setattr(txn_mod, "require_dataset", lambda did, tool: None)
 
 
 # ---------------------------------------------------------------------------
@@ -83,7 +90,7 @@ class TestAllowSubunitPersistence:
         ds = mgr.create_dataset(name="u")
         assert ds.allow_subunit is False
         ds.allow_subunit = True
-        mgr.update_dataset(ds)
+        persist_dataset_fixture(mgr.repo, ds)
         reloaded = DatasetManager(db_path=db).get_dataset(ds.dataset_id)
         assert reloaded.allow_subunit is True
 
@@ -191,7 +198,7 @@ class TestTimeSeriesTxCountAndIncomeSource:
         )]
         result, _ = await self._run(
             mcp, monkeypatch, buckets,
-            QueryTransactionParams(aggregation="daily"),
+            QueryTransactionParams(dataset_id='ds_test', aggregation="daily"),
         )
         row = result["data"][0]
         assert row["total_income"] == 1000
@@ -216,7 +223,7 @@ class TestTimeSeriesTxCountAndIncomeSource:
         )]
         result, _ = await self._run(
             mcp, monkeypatch, buckets,
-            QueryTransactionParams(aggregation="daily"),
+            QueryTransactionParams(dataset_id='ds_test', aggregation="daily"),
         )
         row = result["data"][0]
         assert row["total_income"] == 500, (
@@ -240,7 +247,7 @@ class TestTimeSeriesTxCountAndIncomeSource:
         )]
         result, _ = await self._run(
             mcp, monkeypatch, buckets,
-            QueryTransactionParams(aggregation="daily"),
+            QueryTransactionParams(dataset_id='ds_test', aggregation="daily"),
         )
         row = result["data"][0]
         assert row["total_income"] == 0
@@ -264,7 +271,7 @@ class TestTimeSeriesTxCountAndIncomeSource:
         )]
         result, _ = await self._run(
             mcp, monkeypatch, buckets,
-            QueryTransactionParams(aggregation="daily", type="Income"),
+            QueryTransactionParams(dataset_id='ds_test', aggregation="daily", type="Income"),
         )
         row = result["data"][0]
         assert row["tx_count"] == 5
@@ -282,7 +289,7 @@ class TestTimeSeriesTxCountAndIncomeSource:
         )]
         result, _ = await self._run(
             mcp, monkeypatch, buckets,
-            QueryTransactionParams(aggregation="daily", type="Expense"),
+            QueryTransactionParams(dataset_id='ds_test', aggregation="daily", type="Expense"),
         )
         row = result["data"][0]
         assert row["tx_count"] == 4
@@ -297,7 +304,7 @@ class TestTimeSeriesTxCountAndIncomeSource:
         buckets = [self._bucket("2026-01-01")]
         _, captured = await self._run(
             mcp, monkeypatch, buckets,
-            QueryTransactionParams(aggregation="daily"),
+            QueryTransactionParams(dataset_id='ds_test', aggregation="daily"),
         )
         raw = json.dumps(captured["query"])
         assert '"tx_count"' not in raw, (
@@ -319,7 +326,7 @@ class TestTimeSeriesTxCountAndIncomeSource:
         )]
         result, _ = await self._run(
             mcp, monkeypatch, buckets,
-            QueryTransactionParams(aggregation="daily"),
+            QueryTransactionParams(dataset_id='ds_test', aggregation="daily"),
         )
         assert result["data"][0]["tx_count"] == 5
 
@@ -666,7 +673,7 @@ class TestIncomeAggregationExcludesTransfers:
         tool = mcp._tool_manager._tools["query_transactions"].fn
         result = json.loads(
             await tool(QueryTransactionParams(
-                aggregation="daily", type="Income",
+                dataset_id='ds_test', aggregation="daily", type="Income",
             ))
         )
         assert "error" not in result
@@ -706,7 +713,7 @@ class TestTransferTypeFilterTxCount:
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
         tool = mcp._tool_manager._tools["query_transactions"].fn
         return json.loads(await tool(QueryTransactionParams(
-            aggregation="daily", type="Transfer",
+            dataset_id='ds_test', aggregation="daily", type="Transfer",
         )))
 
     @pytest.mark.asyncio
@@ -743,7 +750,7 @@ class TestTransferTypeFilterTxCount:
             monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
             tool = mcp._tool_manager._tools["query_transactions"].fn
             result = json.loads(await tool(QueryTransactionParams(
-                aggregation="daily",
+                dataset_id='ds_test', aggregation="daily",
             )))
             assert result["data"][0]["tx_count"] == 5, (
                 "F-053: tx_count must be identical for equivalent logical "
@@ -781,7 +788,7 @@ class TestRecomputeCapabilities:
         )
         ds.column_mapping = cm.to_dict()
         ds.active_alias = "financial-test-active"
-        mgr.update_dataset(ds)
+        persist_dataset_fixture(mgr.repo, ds)
         return mgr, ds
 
     def test_recompute_persists_profile(self, tmp_path):

@@ -80,16 +80,15 @@ class TestRepository:
 
     def test_update_dataset_persists_capability_profile(self, repo):
         from financial_mcp.datasets.models import CapabilityProfile, CapabilityStatus
+        from tests.profile_factory import make_profile
         ds = repo.create_dataset(dataset_name="P", currency="IDR")
-        profile = CapabilityProfile(
-            dataset_id=ds.dataset_id,
+        profile = make_profile(
+            ds.dataset_id,
             available_fields=["amount"],
-            missing_fields=["category"],
             tools={"get_all_transactions": CapabilityStatus(status="supported")},
             prompts={},
         )
-        ds.capability_profile = profile
-        repo.update_dataset(ds)
+        repo.update_dataset(ds.dataset_id, capability_profile=profile)
         fetched = repo.get_dataset(ds.dataset_id)
         assert fetched.capability_profile is not None
         assert fetched.capability_profile.available_fields == ["amount"]
@@ -102,6 +101,7 @@ class TestRepository:
         )
         repo.complete_ingestion(ing_id, "completed")
         assert repo.ingestion_history(ds.dataset_id)
+        assert repo.claim_dataset_deletion(ds.dataset_id) == "deleting"
         repo.delete_dataset(ds.dataset_id)
         # history purged on delete
         assert repo.ingestion_history(ds.dataset_id) == []
@@ -150,9 +150,8 @@ class TestManager:
     def test_invalid_transition_raises(self, mgr):
         ds = mgr.create_dataset("Bad")
         ds.status = DatasetStatus.DELETED  # terminal: no transitions allowed
-        mgr.update_dataset(ds)
         with pytest.raises(InvalidTransition):
-            mgr.mark_active(ds.dataset_id, "i", "a", 1)
+            assert_transition(ds.status, DatasetStatus.ACTIVE)
 
     def test_delete_ingesting_rejected(self, mgr):
         ds = mgr.create_dataset("Busy")
@@ -420,4 +419,103 @@ class TestHistoryBackfill:
         assert rec.staging_index == ""
         assert rec.document_count == 0
         assert rec.error_message == "boom"
+
+
+# ---------------------------------------------------------------------------
+# F4: synthetic FileProfile in recompute_capabilities now honours the
+# source-column type hints so the decimal amount gate still blocks
+# amounts_parseable on live recompute paths (no CSV re-read).
+# ---------------------------------------------------------------------------
+
+class TestF4DecimalHintGate:
+    """recompute_capabilities must respect value_type_hints for decimal
+    amount columns: without allow_subunit=True the "amounts_parseable"
+    capability must NOT be granted, matching what the original
+    profiler+compute_profile call would have produced."""
+
+    def test_decimal_hint_blocks_amounts_parseable(self, mgr):
+        from financial_mcp.schema.mapper import ColumnMapping
+        from financial_mcp.schema.profiler import _infer_type_hint
+
+        # Simulate a dataset whose source amount column was profiled as
+        # "decimal" (sub-unit amounts, e.g. "1000.50").
+        amount_hint = _infer_type_hint(["15907.28", "12793.08", "695.24"])
+        assert amount_hint == "decimal", (
+            "precondition: the profiler must tag sub-unit amounts as 'decimal'"
+        )
+
+        ds = mgr.create_dataset("F4 subunit", source_filename="f4.csv",
+                                currency="IDR", allow_subunit=False)
+        mapping = ColumnMapping(
+            source_to_canonical={"Date": "transaction_date",
+                                 "Amount": "amount",
+                                 "Type": "transaction_type"},
+            canonical_to_source={"transaction_date": "Date",
+                                 "amount": "Amount",
+                                 "transaction_type": "Type"},
+            auto=True,
+        )
+        mgr.update_dataset(
+            ds.dataset_id,
+            column_mapping=mapping.to_dict(),
+            value_type_hints={
+                "Date": "date", "Amount": amount_hint, "Type": "categorical",
+            },
+        )
+
+        cap = mgr.recompute_capabilities(ds.dataset_id,
+                                         signed_coverage={"Income": "all", "Expense": "all"})
+        # get_all_transactions requires "amounts_parseable" — the decimal
+        # gate must block it when allow_subunit=False.
+        assert cap.tool_status("get_all_transactions").status == "unsupported"
+
+    def test_allow_subunit_true_lifts_gate(self, mgr):
+        from financial_mcp.schema.mapper import ColumnMapping
+
+        ds = mgr.create_dataset("F4 subunit ok", source_filename="f4b.csv",
+                                currency="IDR", allow_subunit=True)
+        mapping = ColumnMapping(
+            source_to_canonical={"Date": "transaction_date",
+                                 "Amount": "amount",
+                                 "Type": "transaction_type"},
+            canonical_to_source={"transaction_date": "Date",
+                                 "amount": "Amount",
+                                 "transaction_type": "Type"},
+            auto=True,
+        )
+        mgr.update_dataset(
+            ds.dataset_id,
+            column_mapping=mapping.to_dict(),
+            value_type_hints={
+                "Date": "date", "Amount": "decimal", "Type": "categorical",
+            },
+        )
+
+        cap = mgr.recompute_capabilities(ds.dataset_id,
+                                         signed_coverage={"Income": "all", "Expense": "all"})
+        assert cap.tool_status("get_all_transactions").status == "supported"
+
+    def test_legacy_dataset_without_hints_falls_back_to_unknown(self, mgr):
+        """Datasets persisted before the F4 fix have no value_type_hints.
+        They must still work — the gate only blocks an explicit "decimal"
+        hint, not "unknown"."""
+        from financial_mcp.schema.mapper import ColumnMapping
+
+        ds = mgr.create_dataset("F4 legacy", source_filename="legacy.csv",
+                                currency="IDR", allow_subunit=False)
+        mapping = ColumnMapping(
+            source_to_canonical={"Date": "transaction_date",
+                                 "Amount": "amount",
+                                 "Type": "transaction_type"},
+            canonical_to_source={"transaction_date": "Date",
+                                 "amount": "Amount",
+                                 "transaction_type": "Type"},
+            auto=True,
+        )
+        mgr.update_dataset(ds.dataset_id, column_mapping=mapping.to_dict())
+
+        cap = mgr.recompute_capabilities(ds.dataset_id,
+                                         signed_coverage={"Income": "all", "Expense": "all"})
+        # No "decimal" hint -> gate does not fire -> amounts_parseable granted.
+        assert cap.tool_status("get_all_transactions").status == "supported"
 

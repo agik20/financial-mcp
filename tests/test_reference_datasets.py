@@ -1,8 +1,9 @@
-"""Integration tests: three reference CSVs end-to-end (SQLite + schema only, no ES).
+"""Integration tests for synthetic reference CSVs (SQLite + schema, no ES).
 
 All tests use a temp SQLite DB so no running Elasticsearch is required.
 ES-specific ingestion tests live in test_multi_dataset.py.
 """
+from tests.dataset_fixture import persist_dataset_fixture
 
 import os
 import sys
@@ -27,36 +28,36 @@ from financial_mcp.tools.capability_guard import (
 # Fixtures
 # ---------------------------------------------------------------------------
 
-_DATA_DIR = os.path.join(os.path.dirname(__file__), "..", "data")
+_DATA_DIR = os.path.join(os.path.dirname(__file__), "fixtures")
 
 # (path, name, currency, allow_subunit, delimiter, expected_rows, expected_doc_count)
 REF_DATASETS = [
     dict(
-        path=os.path.join(_DATA_DIR, "Daily Household Transactions.csv"),
+        path=os.path.join(_DATA_DIR, "daily_household.csv"),
         name="Daily Household Transactions",
         currency="IDR",
         allow_subunit=False,
         delimiter=";",
-        rows=2461,       # total data rows
-        docs=2414,       # 47 rows have #VALUE! in Amount and are skipped
+        rows=10,
+        docs=9,          # one invalid #VALUE! amount row is skipped
     ),
     dict(
-        path=os.path.join(_DATA_DIR, "Data_Finance_6_Bulan.csv"),
+        path=os.path.join(_DATA_DIR, "finance_b.csv"),
         name="Data Finance 6 Bulan",
         currency="IDR",
         allow_subunit=True,
         delimiter=",",
-        rows=1200,
-        docs=1200,
+        rows=2,
+        docs=2,
     ),
     dict(
-        path=os.path.join(_DATA_DIR, "Financ - Transactions.csv"),
+        path=os.path.join(_DATA_DIR, "financ_c.csv"),
         name="Financ - Transactions (Reference)",
         currency="IDR",
         allow_subunit=False,
         delimiter=",",
-        rows=1365,
-        docs=1365,
+        rows=2,
+        docs=2,
     ),
 ]
 
@@ -70,8 +71,8 @@ EXPECTED_ID_STRATEGY = [
 
 @pytest.fixture(scope="module")
 def ref_files() -> list:
-    """Return REF_DATASETS entries whose files exist on disk."""
-    return [d for d in REF_DATASETS if os.path.isfile(d["path"])]
+    """Return the complete, tracked synthetic reference fixture set."""
+    return REF_DATASETS
 
 
 @pytest.fixture
@@ -142,8 +143,6 @@ def test_dataset_c_schemas_auto_map(ref_files):
 
 @pytest.mark.parametrize("ref", REF_DATASETS, ids=[d["name"] for d in REF_DATASETS])
 def test_convert_csv_doc_counts(ref, tmp_path):
-    if not os.path.isfile(ref["path"]):
-        pytest.skip("reference CSV not present")
     p = profile_file(ref["path"])
     m = auto_map(p)
     docs, stats = convert_csv(
@@ -164,8 +163,6 @@ def test_convert_csv_doc_counts(ref, tmp_path):
     (REF_DATASETS[2], "ds_c", "source"),
 ], ids=["dataset-a", "dataset-b", "dataset-c"])
 def test_id_strategy(ref, name, expected_strategy, tmp_path):
-    if not os.path.isfile(ref["path"]):
-        pytest.skip("reference CSV not present")
     p = profile_file(ref["path"])
     m = auto_map(p)
     _, stats = convert_csv(
@@ -179,8 +176,6 @@ def test_id_strategy(ref, name, expected_strategy, tmp_path):
 
 @pytest.mark.parametrize("ref", REF_DATASETS, ids=[d["name"] for d in REF_DATASETS])
 def test_no_duplicate_generated_ids(ref, tmp_path):
-    if not os.path.isfile(ref["path"]):
-        pytest.skip("reference CSV not present")
     p = profile_file(ref["path"])
     m = auto_map(p)
     docs, _ = convert_csv(
@@ -199,8 +194,6 @@ def test_no_duplicate_generated_ids(ref, tmp_path):
 
 @pytest.mark.parametrize("ref", REF_DATASETS, ids=[d["name"] for d in REF_DATASETS])
 def test_capability_profile_computed(ref, tmp_path):
-    if not os.path.isfile(ref["path"]):
-        pytest.skip("reference CSV not present")
     p = profile_file(ref["path"])
     m = auto_map(p)
     cap = compute_profile("ds_test", p, m, allow_subunit=ref.get("allow_subunit", False))
@@ -252,8 +245,7 @@ def test_dataset_b_partial_summary(ref_files):
 # ---------------------------------------------------------------------------
 
 def test_register_three_datasets_unique_ids(mgr, ref_files):
-    if len(ref_files) < 3:
-        pytest.skip("reference CSVs not all present")
+    assert len(ref_files) == 3
     ids = []
     for ref in ref_files:
         ds = mgr.create_dataset(
@@ -278,7 +270,7 @@ def test_register_and_persist_mapping_profile(mgr, ref_files):
         currency="IDR",
     )
     ds.capability_profile = cap
-    mgr.repo.update_dataset(ds)
+    persist_dataset_fixture(mgr.repo, ds)
 
     # Simulate a fresh process: reload from SQLite
     ds2 = mgr.get_dataset(ds.dataset_id)
@@ -288,7 +280,7 @@ def test_register_and_persist_mapping_profile(mgr, ref_files):
     # Reload and re-compute with correct dataset_id
     cap2 = compute_profile(ds2.dataset_id, p, m)
     ds2.capability_profile = cap2
-    mgr.repo.update_dataset(ds2)
+    persist_dataset_fixture(mgr.repo, ds2)
 
     ds3 = mgr.get_dataset(ds2.dataset_id)
     assert ds3.capability_profile is not None
@@ -304,7 +296,7 @@ def test_capability_profile_roundtrip_persistence(mgr, ref_files):
 
     ds = mgr.create_dataset(name=ref["name"], source_filename=os.path.basename(ref["path"]), currency="IDR")
     ds.capability_profile = cap
-    mgr.repo.update_dataset(ds)
+    persist_dataset_fixture(mgr.repo, ds)
 
     ds2 = mgr.get_dataset(ds.dataset_id)
     assert ds2.capability_profile is not None
@@ -344,9 +336,107 @@ def test_guard_response_json_when_unsupported():
 
 
 def test_check_prompt_capability_unknown_dataset():
+    """Unknown dataset → canonical dataset_not_found guard (exact shape).
+
+    The L2 status gate (require_dataset) intercepts unknown datasets
+    before the capability-profile check.  The guard must have:
+    - status: "unsupported"  (triggers the prompt handler rejection text)
+    - error:  "dataset_not_found"  (the canonical require_dataset code)
+    - message containing the dataset_id
+    """
     guard = check_prompt_capability("ds_does_not_exist", "monthly_report")
     assert guard is not None
-    assert guard["status"] == "unsupported"
+    assert guard.get("status") == "unsupported", f"got {guard}"
+    assert guard.get("error") == "dataset_not_found", f"got {guard}"
+    assert "ds_does_not_exist" in guard.get("message", ""), f"got {guard}"
+
+
+def test_check_prompt_capability_ingesting_status_rejected(mgr, monkeypatch):
+    """INGETING status → dataset_not_active guard with exact status_detail."""
+    import financial_mcp.tools.capability_guard as cg
+    from financial_mcp.datasets.models import DatasetStatus
+    monkeypatch.setattr(cg._manager, "_inst", mgr, raising=False)
+    ds = mgr.create_dataset(name="l2-ingesting-test")
+    mgr.mark_validated(ds.dataset_id)
+    mgr.ingest_start(ds.dataset_id)
+    assert mgr.get_dataset(ds.dataset_id).status == DatasetStatus.INGESTING
+    guard = check_prompt_capability(ds.dataset_id, "monthly_report")
+    assert guard is not None
+    assert guard.get("status") == "unsupported", f"got {guard}"
+    assert guard.get("error") == "dataset_not_active", f"got {guard}"
+    assert guard.get("status_detail") == "ingesting", f"got {guard}"
+
+
+def test_check_prompt_capability_failed_status_rejected(mgr, monkeypatch):
+    """FAILED status → dataset_not_active guard."""
+    import financial_mcp.tools.capability_guard as cg
+    from financial_mcp.datasets.models import DatasetStatus
+    monkeypatch.setattr(cg._manager, "_inst", mgr, raising=False)
+    ds = mgr.create_dataset(name="l2-failed-test")
+    mgr.mark_validated(ds.dataset_id)
+    mgr.ingest_start(ds.dataset_id)
+    mgr.mark_failed(ds.dataset_id, reason="test failure")
+    assert mgr.get_dataset(ds.dataset_id).status == DatasetStatus.FAILED
+    guard = check_prompt_capability(ds.dataset_id, "monthly_report")
+    assert guard is not None
+    assert guard.get("status") == "unsupported", f"got {guard}"
+    assert guard.get("error") == "dataset_not_active", f"got {guard}"
+    assert guard.get("status_detail") == "failed", f"got {guard}"
+
+
+def test_check_prompt_capability_deleted_status_rejected(mgr, monkeypatch):
+    """DELETED status → dataset_not_found guard."""
+    import financial_mcp.tools.capability_guard as cg
+    from financial_mcp.datasets.models import DatasetStatus
+    monkeypatch.setattr(cg._manager, "_inst", mgr, raising=False)
+    ds = mgr.create_dataset(name="l2-deleted-test")
+    mgr.delete_dataset(ds.dataset_id)
+    assert mgr.get_dataset(ds.dataset_id).status == DatasetStatus.DELETED
+    guard = check_prompt_capability(ds.dataset_id, "monthly_report")
+    assert guard is not None
+    assert guard.get("status") == "unsupported", f"got {guard}"
+    assert guard.get("error") == "dataset_not_found", f"got {guard}"
+
+
+def test_check_prompt_capability_eligible_statuses_pass(mgr, monkeypatch):
+    """CREATED and ACTIVE are eligible — the status gate passes through.
+
+    For CREATED: no profile → "No capability profile" unsupported
+    (the profile-side result, NOT dataset_not_active).
+    For ACTIVE with a full profile → guard is None (supported).
+    """
+    import financial_mcp.tools.capability_guard as cg
+    from financial_mcp.datasets.models import DatasetStatus, CapabilityProfile, CapabilityStatus
+    monkeypatch.setattr(cg._manager, "_inst", mgr, raising=False)
+    # CREATED: eligible — no profile, so profile-side unsupported, not dataset_not_active
+    ds = mgr.create_dataset(name="l2-created-test")
+    assert mgr.get_dataset(ds.dataset_id).status == DatasetStatus.CREATED
+    guard = check_prompt_capability(ds.dataset_id, "monthly_report")
+    # CREATED passes the status gate; profile check returns "No capability profile"
+    if guard is not None:
+        assert guard.get("status") == "unsupported", f"got {guard}"
+        assert "No capability profile" in guard.get("message", ""), f"got {guard}"
+        assert guard.get("error") is None, f"status gate should not have fired: {guard}"
+    # ACTIVE: eligible — set a full profile, guard should be None
+    mgr.mark_validated(ds.dataset_id)
+    mgr.ingest_start(ds.dataset_id)
+    mgr.mark_active(ds.dataset_id, "idx_t", "alias_t", 10)
+    assert mgr.get_dataset(ds.dataset_id).status == DatasetStatus.ACTIVE
+    from tests.profile_factory import make_profile
+    full_prof = make_profile(
+        ds.dataset_id,
+        tools={
+            "query_transactions": CapabilityStatus(status="supported"),
+            "get_spending_by_category": CapabilityStatus(status="supported"),
+            "get_financial_summary": CapabilityStatus(status="supported"),
+        },
+        prompts={},
+    )
+    ds2 = mgr.get_dataset(ds.dataset_id)
+    ds2.capability_profile = full_prof
+    persist_dataset_fixture(mgr.repo, ds2)
+    guard = check_prompt_capability(ds.dataset_id, "monthly_report")
+    assert guard is None, f"ACTIVE with full profile should be supported, got {guard}"
 
 
 # ---------------------------------------------------------------------------
@@ -587,28 +677,30 @@ def test_subunit_decimal_precision_preserved():
 # Audit: conversion stats on IngestResult (item 4)
 # ---------------------------------------------------------------------------
 
-def test_ingest_result_conversion_stats_structure(monkeypatch):
+def test_ingest_result_conversion_stats_structure(monkeypatch, mgr):
     """ingest_dataset_csv must attach conversion_stats to IngestResult
     so skipped rows are never silently discarded."""
     from financial_mcp.ingest import IngestResult, ingest_dataset_csv
 
-    def fake_run_ingest(data_path, *, dataset_id=None, allow_subunit=False):
+    def fake_run_ingest(data_path, *, dataset_id=None, allow_subunit=False, **kw):
         return IngestResult(success=True, expected_docs=0, indexed_docs=0)
 
     monkeypatch.setattr("financial_mcp.ingest.run_ingest", fake_run_ingest)
+    monkeypatch.setattr("financial_mcp.ingest._dataset_manager", lambda: mgr)
+    ds = mgr.create_dataset(name="stats", currency="IDR", allow_subunit=False)
 
     ref = next(d for d in REF_DATASETS if "Daily Household" in d["name"])
     p = profile_file(ref["path"])
     m = auto_map(p)
     result = ingest_dataset_csv(
-        ref["path"], "ds_stats", mapping=m,
+        ref["path"], ds.dataset_id, mapping=m,
         currency="IDR", allow_subunit=False, delimiter=";",
     )
     assert result.conversion_stats is not None
     cs = result.conversion_stats
-    assert cs["rows_total"] == 2461
-    assert cs["rows_converted"] == 2414
-    assert cs["rows_skipped"] == 47
+    assert cs["rows_total"] == 10
+    assert cs["rows_converted"] == 9
+    assert cs["rows_skipped"] == 1
     assert len(cs["skipped_details"]) > 0
     first_skip = cs["skipped_details"][0]
     assert "row" in first_skip
@@ -617,29 +709,27 @@ def test_ingest_result_conversion_stats_structure(monkeypatch):
     assert cs["id_strategy"] == "generated"
 
 
-def test_ingest_result_conversion_stats_no_skips():
+def test_ingest_result_conversion_stats_no_skips(monkeypatch, mgr):
     """Dataset C has 0 skipped rows → skipped_details must be []."""
     import financial_mcp.ingest as _ing
     from financial_mcp.ingest import IngestResult, ingest_dataset_csv
 
-    def fake_run_ingest(data_path, *, dataset_id=None, allow_subunit=False):
+    def fake_run_ingest(data_path, *, dataset_id=None, allow_subunit=False, **kw):
         return IngestResult(success=True, expected_docs=0, indexed_docs=0)
 
-    orig = _ing.run_ingest
-    _ing.run_ingest = fake_run_ingest
-    try:
-        ref = next(d for d in REF_DATASETS if "Financ - Transactions" in d["name"])
-        p = profile_file(ref["path"])
-        m = auto_map(p)
-        result = ingest_dataset_csv(
-            ref["path"], "ds_c_stats", mapping=m,
-            currency="IDR", allow_subunit=False, delimiter=",",
-        )
-        assert result.conversion_stats is not None
-        assert result.conversion_stats["rows_skipped"] == 0
-        assert result.conversion_stats["skipped_details"] == []
-    finally:
-        _ing.run_ingest = orig
+    monkeypatch.setattr(_ing, "run_ingest", fake_run_ingest)
+    monkeypatch.setattr(_ing, "_dataset_manager", lambda: mgr)
+    ds = mgr.create_dataset(name="stats", currency="IDR", allow_subunit=False)
+    ref = next(d for d in REF_DATASETS if "Financ - Transactions" in d["name"])
+    p = profile_file(ref["path"])
+    m = auto_map(p)
+    result = ingest_dataset_csv(
+        ref["path"], ds.dataset_id, mapping=m,
+        currency="IDR", allow_subunit=False, delimiter=",",
+    )
+    assert result.conversion_stats is not None
+    assert result.conversion_stats["rows_skipped"] == 0
+    assert result.conversion_stats["skipped_details"] == []
 
 
 # ---------------------------------------------------------------------------

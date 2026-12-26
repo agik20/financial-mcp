@@ -18,3 +18,9 @@ data/
 
 docs/
 datasets.sqlite3
+datasets_pre_reset.sqlite3
+datasets_registry_old.sqlite3
+scripts/phase5_baseline.py
+scripts/phase5_baseline.json
+scripts/phase5_validate.py
+scripts/phase5_results.json

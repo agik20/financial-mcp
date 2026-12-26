@@ -252,7 +252,12 @@ INDEX_MAPPING_SUBUNIT: Dict[str, Any] = {
     },
 }
 
-REQUIRED_FIELDS = {
+#: 10 fields that must be present in every converted transaction document.
+#: ``currency`` and ``description`` are structurally optional in the
+#: document schema (``description`` may be None; ``currency`` is a
+#: dataset-level configuration, not a per-document guess) and are added
+#: back to the full key-set in :data:`CANONICAL_ALL_FIELDS`.
+REQUIRED_FIELDS = frozenset({
     "transaction_id",
     "transaction_date",
     "category",
@@ -262,10 +267,22 @@ REQUIRED_FIELDS = {
     "destination_account",
     "amount",
     "signed_amount",
-    "currency",
-    "description",
     "pay_cycle",
-}
+})
+
+#: The 12-key canonical document schema every converted transaction must
+#: carry after ``validate_flexible_doc`` runs.  ``type`` (not
+#: ``transaction_type``) is the field name the converter emits; the
+#: source-side mappable field set (which ``capability`` layer tracks)
+#: lives in :data:`financial_mcp.schema.mapper.REQUIRED_CANONICAL` and
+#: :data:`financial_mcp.schema.mapper.OPTIONAL_CANONICAL`.
+#:
+#: ``CANONICAL_ALL_FIELDS - REQUIRED_FIELDS == {"currency", "description"}``.
+#: No other module may keep a private copy of this doc-field set.
+#: Phase 6.2.3.1: ``capability.py`` previously hand-wrote a separate
+#: source-side 12-field list; both are now derived from the named
+#: constants in their respective layers to prevent silent drift.
+CANONICAL_ALL_FIELDS: frozenset = REQUIRED_FIELDS | {"currency", "description"}
 
 # Currency is a dataset-level configuration, not a per-document guess: a
 # dataset registered with currency="" has NO known currency, and
@@ -334,7 +351,7 @@ def validate_dataset_doc(
         if field not in doc:
             raise ValueError(f"{tid}Missing required field '{field}'")
 
-    for field in sorted(doc.keys() - REQUIRED_FIELDS):
+    for field in sorted(doc.keys() - CANONICAL_ALL_FIELDS):
         raise ValueError(f"{tid}Extra field '{field}' is not in the schema")
 
     transaction_id = generate_doc_id(doc)
@@ -427,8 +444,9 @@ def validate_dataset_doc(
             raise ValueError(f"{tid}Expense requires a non-positive signed_amount")
         elif transaction_type == "Transfer" and signed_amount >= 0:
             raise ValueError(f"{tid}Transfer requires a negative signed_amount")
-    if transaction_type == "Transfer" and amount == 0:
-        raise ValueError(f"{tid}Transfer amount must be greater than zero")
+    if transaction_type == "Transfer":
+        if amount == 0:
+            raise ValueError(f"{tid}Transfer amount must be greater than zero")
         if not isinstance(destination_account, str) or not destination_account.strip():
             raise ValueError(
                 f"{tid}Transfer requires a non-empty destination_account"
@@ -473,7 +491,10 @@ def validate_flexible_doc(
     - Core fields (transaction_date, type, amount, transaction_id) must be non-null.
     - type must be Expense / Income / Transfer.
     - amount: non-negative int, or int/Decimal when allow_subunit=True.
-    - signed_amount (when not None): Income>=0, Expense<=0, Transfer<0.
+    - signed_amount (when not None): |signed_amount| must equal amount;
+      Income>=0, Expense<=0, Transfer<0.
+    - Transfer: amount > 0, destination_account required and distinct from
+      source_account (both enforced regardless of signed_amount).
     - transaction_date: strict YYYY-MM-DD.
     - currency: when *currency* is non-empty, must be in ALLOWED_CURRENCIES.
     - No extra keys beyond the canonical schema.
@@ -533,15 +554,14 @@ def validate_flexible_doc(
             from decimal import Decimal as _Dint
             if isinstance(signed, bool) or not isinstance(signed, (int, _Dint)):
                 raise ValueError(f"{tid}signed_amount must be an integer")
+        if abs(signed) != amount:
+            raise ValueError(f"{tid}signed_amount magnitude must equal amount")
         if tx_type == "Income" and signed < 0:
             raise ValueError(f"{tid}Income requires signed_amount >= 0")
         if tx_type == "Expense" and signed > 0:
             raise ValueError(f"{tid}Expense requires signed_amount <= 0")
-        if tx_type == "Transfer":
-            if amount == 0:
-                raise ValueError(f"{tid}Transfer amount must be > 0")
-            if signed >= 0:
-                raise ValueError(f"{tid}Transfer requires a negative signed_amount")
+        if tx_type == "Transfer" and signed >= 0:
+            raise ValueError(f"{tid}Transfer requires a negative signed_amount")
 
     dest = doc["destination_account"]
     if dest is not None and not isinstance(dest, str):
@@ -551,6 +571,19 @@ def validate_flexible_doc(
         raise ValueError(f"{tid}source_account must be a string or null")
     if src is None and tx_type == "Expense":
         raise ValueError(f"{tid}Expense requires a source_account")
+
+    if tx_type == "Transfer":
+        if amount == 0:
+            raise ValueError(f"{tid}Transfer amount must be > 0")
+        # destination_account: when the dataset *has* a destination column
+        # the field must be non-empty; when it does not (Daily Household,
+        # etc.) destination_account is None by design and is not treated
+        # as missing — the capability profile records which datasets have
+        # the field, not the validator.
+        if isinstance(dest, str) and not dest.strip():
+            raise ValueError(f"{tid}Transfer requires a non-empty destination_account")
+        if isinstance(dest, str) and isinstance(src, str) and dest == src.strip():
+            raise ValueError(f"{tid}destination_account must differ from source_account")
 
     if currency:
         doc_currency = doc.get("currency", "")
@@ -602,7 +635,7 @@ def validate_transaction(doc: Dict[str, Any]) -> None:
         if field not in doc:
             raise ValueError(f"{tid}Missing required field '{field}'")
 
-    for field in sorted(doc.keys() - REQUIRED_FIELDS):
+    for field in sorted(doc.keys() - CANONICAL_ALL_FIELDS):
         raise ValueError(f"{tid}Extra field '{field}' is not in the schema")
 
     transaction_id = generate_doc_id(doc)

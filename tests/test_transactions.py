@@ -17,6 +17,19 @@ def mcp():
     return mcp
 
 
+@pytest.fixture(autouse=True)
+def _skip_require_dataset(monkeypatch):
+    """Phase 6.1.1: these tests exercise the ES-query path with synthetic
+    IDs ('ds_test') that are not in a real registry.  Bypass only the
+    registry existence check here; the dedicated enforcement tests in
+    tests/test_dataset_isolation.py exercise require_dataset for real."""
+    import financial_mcp.tools.transactions as mod
+    import financial_mcp.tools.capability_guard as cg
+    monkeypatch.setattr(mod, "require_dataset", lambda did, tool: None)
+    monkeypatch.setattr(mod, "check_tool_capability", lambda did, tool: None)
+    monkeypatch.setattr(cg, "check_tool_capability", lambda did, tool: None)
+
+
 class TestGetAllTransactions:
     @pytest.mark.asyncio
     async def test_sorts_by_transaction_date(self, mcp, monkeypatch):
@@ -29,7 +42,7 @@ class TestGetAllTransactions:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
         tool = mcp._tool_manager._tools["get_all_transactions"].fn
-        result = json.loads(await tool())
+        result = json.loads(await tool("ds_test"))
         assert result["data"][0]["transaction_date"] == "2026-01-01"
         assert captured["query"]["sort"] == [{"transaction_date": {"order": "desc"}}]
 
@@ -46,7 +59,7 @@ class TestGetAllTransactions:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fail_query)
         tool = mcp._tool_manager._tools["get_all_transactions"].fn
-        result = json.loads(await tool())
+        result = json.loads(await tool("ds_test"))
         assert result == es_error_payload("es_connection")
         assert "data" not in result
         assert "total_records" not in result
@@ -62,7 +75,7 @@ class TestQueryTransactions:
             return {"hits": {"total": {"value": 0}, "hits": []}}
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
-        params = QueryTransactionParams(start_date="2026-01-01", end_date="2026-01-31",
+        params = QueryTransactionParams(dataset_id='ds_test', start_date="2026-01-01", end_date="2026-01-31",
                                         type="Expense", category="Loan",
                                         source_account="BNI", limit=10)
         tool = mcp._tool_manager._tools["query_transactions"].fn
@@ -85,7 +98,7 @@ class TestQueryTransactions:
             return {"hits": {"total": {"value": 0}, "hits": []}}
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
-        params = QueryTransactionParams(start_date="2026-01-01", end_date="2026-01-31")
+        params = QueryTransactionParams(dataset_id='ds_test', start_date="2026-01-01", end_date="2026-01-31")
         tool = mcp._tool_manager._tools["query_transactions"].fn
         json.loads(await tool(params))
         must = captured["query"]["query"]["bool"]["must"]
@@ -101,7 +114,7 @@ class TestQueryTransactions:
             return {"hits": {"total": {"value": 0}, "hits": []}}
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
-        params = QueryTransactionParams(type="Income")
+        params = QueryTransactionParams(dataset_id='ds_test', type="Income")
         tool = mcp._tool_manager._tools["query_transactions"].fn
         json.loads(await tool(params))
         must = captured["query"]["query"]["bool"]["must"]
@@ -117,7 +130,7 @@ class TestQueryTransactions:
             return {"hits": {"total": {"value": 0}, "hits": []}}
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
-        params = QueryTransactionParams(source_account="BNI")
+        params = QueryTransactionParams(dataset_id='ds_test', source_account="BNI")
         tool = mcp._tool_manager._tools["query_transactions"].fn
         json.loads(await tool(params))
         must = captured["query"]["query"]["bool"]["must"]
@@ -133,7 +146,7 @@ class TestQueryTransactions:
             return {"hits": {"total": {"value": 0}, "hits": []}}
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
-        params = QueryTransactionParams(source_name="BNI")
+        params = QueryTransactionParams(dataset_id='ds_test', source_name="BNI")
         assert params.source_account == "BNI"
         assert params.source_name is None
         tool = mcp._tool_manager._tools["query_transactions"].fn
@@ -169,7 +182,7 @@ class TestQueryTransactions:
             }
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
-        params = QueryTransactionParams(aggregation="daily")
+        params = QueryTransactionParams(dataset_id='ds_test', aggregation="daily")
         tool = mcp._tool_manager._tools["query_transactions"].fn
         result = json.loads(await tool(params))
         agg = captured["query"]["aggs"]["time_series"]
@@ -223,7 +236,7 @@ class TestQueryTransactions:
             }
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
-        params = QueryTransactionParams(aggregation="monthly")
+        params = QueryTransactionParams(dataset_id='ds_test', aggregation="monthly")
         tool = mcp._tool_manager._tools["query_transactions"].fn
         result = json.loads(await tool(params))
         bucket = result["data"][0]
@@ -247,7 +260,7 @@ class TestQueryTransactions:
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
         tool = mcp._tool_manager._tools["query_transactions"].fn
         for agg, expected_interval in (("weekly", "1w"), ("monthly", "1M")):
-            json.loads(await tool(QueryTransactionParams(aggregation=agg)))
+            json.loads(await tool(QueryTransactionParams(dataset_id='ds_test', aggregation=agg)))
             assert captured["query"]["aggs"]["time_series"]["date_histogram"]["calendar_interval"] == expected_interval
 
 # ---------------------------------------------------------------------------
@@ -276,7 +289,7 @@ class TestQueryConstruction:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["get_all_transactions"].fn
-        json.loads(await tool())
+        json.loads(await tool("ds_test"))
         assert captured["q"].get("track_total_hits") is True
 
     @pytest.mark.asyncio
@@ -290,7 +303,7 @@ class TestQueryConstruction:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["query_transactions"].fn
-        json.loads(await tool(QueryTransactionParams()))
+        json.loads(await tool(QueryTransactionParams(dataset_id='ds_test')))
         assert captured["q"].get("track_total_hits") is True
 
     @pytest.mark.asyncio
@@ -306,7 +319,7 @@ class TestQueryConstruction:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["query_transactions"].fn
-        json.loads(await tool(QueryTransactionParams(aggregation="daily")))
+        json.loads(await tool(QueryTransactionParams(dataset_id='ds_test', aggregation="daily")))
         assert captured["q"].get("track_total_hits") is not True
 
 
@@ -323,7 +336,7 @@ class TestCompletenessMetadata:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["query_transactions"].fn
-        result = json.loads(await tool(QueryTransactionParams()))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test')))
         assert result["total_matched"] == 15000
         assert result["returned"] == 50
         assert result["has_more"] is True
@@ -339,7 +352,7 @@ class TestCompletenessMetadata:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["query_transactions"].fn
-        result = json.loads(await tool(QueryTransactionParams()))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test')))
         assert result["has_more"] is False
         assert result["total_relation"] == "eq"
         assert result["total_matched"] == 50
@@ -358,7 +371,7 @@ class TestCompletenessMetadata:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["query_transactions"].fn
-        result = json.loads(await tool(QueryTransactionParams()))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test')))
         assert result["total_matched"] == 0
         assert result["returned"] == 0
         assert result["has_more"] is False
@@ -374,7 +387,7 @@ class TestCompletenessMetadata:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["query_transactions"].fn
-        result = json.loads(await tool(QueryTransactionParams()))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test')))
         assert result["has_more"] is True
         assert result["total_relation"] == "gte"
         assert result["total_matched"] == 10000
@@ -390,7 +403,7 @@ class TestCompletenessMetadata:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["query_transactions"].fn
-        result = json.loads(await tool(QueryTransactionParams()))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test')))
         assert result["has_more"] is None
         assert result["total_relation"] == "gte"
         assert result["has_more"] is not False
@@ -408,7 +421,7 @@ class TestCompletenessMetadata:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["query_transactions"].fn
-        result = json.loads(await tool(QueryTransactionParams()))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test')))
         assert result["total_matched"] == 50
         assert result["total_relation"] == "eq"
         assert result["has_more"] is False
@@ -425,7 +438,7 @@ class TestBackwardCompatibility:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["query_transactions"].fn
-        result = json.loads(await tool(QueryTransactionParams()))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test')))
         for key in ("total_matched", "returned", "data"):
             assert key in result, f"missing original key: {key}"
         assert isinstance(result["total_matched"], int)
@@ -442,7 +455,7 @@ class TestBackwardCompatibility:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["get_all_transactions"].fn
-        result = json.loads(await tool())
+        result = json.loads(await tool("ds_test"))
         assert result["total_records"] == 200
         assert result["returned"] == 50
         assert isinstance(result["data"], list)
@@ -465,7 +478,7 @@ class TestBackwardCompatibility:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["get_all_transactions"].fn
-        result = json.loads(await tool())
+        result = json.loads(await tool("ds_test"))
         assert result["total_records"] == 50
         assert result["returned"] == 50
         assert isinstance(result["data"], list)
@@ -499,7 +512,7 @@ class TestBackwardCompatibility:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["query_transactions"].fn
-        result = json.loads(await tool(QueryTransactionParams(aggregation="daily")))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test', aggregation="daily")))
         assert set(result.keys()) == {"dataset_id", "aggregation", "total_periods", "data"}
         assert result["aggregation"] == "daily"
         assert result["total_periods"] == 1
@@ -528,7 +541,7 @@ class TestDateRangeValidation:
         assert p.start_date is None
 
     def test_both_omitted_accepted(self):
-        p = QueryTransactionParams()
+        p = QueryTransactionParams(dataset_id='ds_test')
         assert p.start_date is None
         assert p.end_date is None
 
@@ -563,7 +576,7 @@ class TestLimitValidation:
         assert QueryTransactionParams(limit=value).limit == value
 
     def test_default_limit_when_omitted(self):
-        assert QueryTransactionParams().limit == 50
+        assert QueryTransactionParams(dataset_id='ds_test').limit == 50
 
     @pytest.mark.parametrize("value", [0, -1, -100, 10001, 1000000, None])
     def test_out_of_range_or_null_limits_rejected(self, value):
@@ -612,7 +625,7 @@ class TestDateRangeValidation:
         assert params.end_date == "2026-12-31"
 
     def test_both_omitted_accepted(self):
-        params = QueryTransactionParams()
+        params = QueryTransactionParams(dataset_id='ds_test')
         assert params.start_date is None
         assert params.end_date is None
 
@@ -671,7 +684,7 @@ class TestF007CallerLevel:
         import financial_mcp.tools.transactions as mod
         monkeypatch.setattr(mod, "query_elasticsearch", self._make_fail(reason))
         tool = mcp._tool_manager._tools["get_all_transactions"].fn
-        result = json.loads(await tool())
+        result = json.loads(await tool("ds_test"))
         assert "error" in result
         assert result["reason"] == reason
         # No raw exception text / endpoint / query body leaked
@@ -686,7 +699,7 @@ class TestF007CallerLevel:
         import financial_mcp.tools.transactions as mod
         monkeypatch.setattr(mod, "query_elasticsearch", self._make_fail(reason))
         tool = mcp._tool_manager._tools["query_transactions"].fn
-        params = QueryTransactionParams(start_date="2026-01-01", end_date="2026-01-31")
+        params = QueryTransactionParams(dataset_id='ds_test', start_date="2026-01-01", end_date="2026-01-31")
         result = json.loads(await tool(params))
         assert "error" in result
         assert result["reason"] == reason
@@ -700,6 +713,7 @@ class TestF007CallerLevel:
         monkeypatch.setattr(mod, "query_elasticsearch", self._make_fail(reason))
         tool = mcp._tool_manager._tools["query_transactions"].fn
         params = QueryTransactionParams(
+            dataset_id='ds_test',
             start_date="2026-01-01",
             end_date="2026-01-31",
             aggregation="daily",
@@ -760,7 +774,7 @@ class TestMonetaryCoercionErrorEnvelopes:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
         tool = mcp._tool_manager._tools["query_transactions"].fn
-        result = json.loads(await tool(QueryTransactionParams(aggregation="daily")))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test', aggregation="daily")))
         assert result["error"] == "monetary value failed validation: income_doc_count"
         assert "data" not in result
         assert "total_periods" not in result
@@ -777,7 +791,7 @@ class TestMonetaryCoercionErrorEnvelopes:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
         tool = mcp._tool_manager._tools["query_transactions"].fn
-        result = json.loads(await tool(QueryTransactionParams(aggregation="daily")))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test', aggregation="daily")))
         assert result == {"error": "monetary value failed validation: income_doc_count"}
         assert set(result.keys()) == {"error"}
         assert "data" not in result
@@ -825,7 +839,7 @@ class TestMonetaryCoercionErrorEnvelopes:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
         tool = mcp._tool_manager._tools["query_transactions"].fn
-        result = json.loads(await tool(QueryTransactionParams(aggregation="daily")))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test', aggregation="daily")))
         assert result == {"error": "monetary value failed validation: income_doc_count"}
         assert "data" not in result
         assert "total_periods" not in result
@@ -834,7 +848,7 @@ class TestMonetaryCoercionErrorEnvelopes:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "bad_value",
-        [float("nan"), float("inf"), 1.5, float(2 ** 53 + 1), True],
+        [float("nan"), float("inf"), float(2 ** 53 + 1), True],
     )
     async def test_rejects_bad_total_expense(self, mcp, monkeypatch, bad_value):
         import financial_mcp.tools.transactions as mod
@@ -846,13 +860,13 @@ class TestMonetaryCoercionErrorEnvelopes:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
         tool = mcp._tool_manager._tools["query_transactions"].fn
-        result = json.loads(await tool(QueryTransactionParams(aggregation="daily")))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test', aggregation="daily")))
         assert result["error"] == "monetary value failed validation: total_expense"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "bad_value",
-        [float("nan"), float("inf"), 1.5, float(2 ** 53 + 1), True],
+        [float("nan"), float("inf"), float(2 ** 53 + 1), True],
     )
     async def test_rejects_bad_total_income(self, mcp, monkeypatch, bad_value):
         import financial_mcp.tools.transactions as mod
@@ -864,19 +878,23 @@ class TestMonetaryCoercionErrorEnvelopes:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
         tool = mcp._tool_manager._tools["query_transactions"].fn
-        result = json.loads(await tool(QueryTransactionParams(aggregation="daily")))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test', aggregation="daily")))
         assert result["error"] == "monetary value failed validation: total_income"
 
     @pytest.mark.asyncio
     async def test_error_envelope_does_not_leak_value(self, mcp, monkeypatch):
         import financial_mcp.tools.transactions as mod
 
+        # A fractional float is rejected by coerce_count (the field the
+        # helper injects into), proving the error envelope names the field
+        # without leaking the raw value.
         async def fake_query(q, **kw):
             return self._aggregation_with_bad_value("2026-01-01", 999_999.5)
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
         tool = mcp._tool_manager._tools["query_transactions"].fn
-        result = json.loads(await tool(QueryTransactionParams(aggregation="daily")))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test', aggregation="daily")))
+        assert result["error"] == "monetary value failed validation: income_doc_count"
         assert "999999" not in result["error"]
         assert "999_999" not in result["error"]
 
@@ -907,7 +925,7 @@ class TestMonetaryCoercionErrorEnvelopes:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
         tool = mcp._tool_manager._tools["query_transactions"].fn
-        result = json.loads(await tool(QueryTransactionParams(aggregation="daily")))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test', aggregation="daily")))
         assert result["data"][0]["tx_count"] == 2
         assert isinstance(result["data"][0]["tx_count"], int)
         assert result["data"][0]["net"] == 4900
@@ -921,7 +939,7 @@ class TestMonetaryCoercionErrorEnvelopes:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
         tool = mcp._tool_manager._tools["query_transactions"].fn
-        result = json.loads(await tool(QueryTransactionParams(aggregation="daily")))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test', aggregation="daily")))
         assert result["error"] == "monetary value failed validation: income_doc_count"
 
     @pytest.mark.asyncio
@@ -965,7 +983,7 @@ class TestMonetaryCoercionErrorEnvelopes:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
         tool = mcp._tool_manager._tools["query_transactions"].fn
-        result = json.loads(await tool(QueryTransactionParams(aggregation="daily")))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test', aggregation="daily")))
         assert "error" not in result
         assert result["data"][0]["tx_count"] == big
 
@@ -984,7 +1002,7 @@ class TestLimitReachesElasticsearch:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["query_transactions"].fn
-        await tool(QueryTransactionParams(limit=10000))
+        await tool(QueryTransactionParams(dataset_id='ds_test', limit=10000))
         assert captured["q"]["size"] == 10000
 
     @pytest.mark.asyncio
@@ -998,7 +1016,7 @@ class TestLimitReachesElasticsearch:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["query_transactions"].fn
-        await tool(QueryTransactionParams())
+        await tool(QueryTransactionParams(dataset_id='ds_test'))
         assert captured["q"]["size"] == 50
 
     def test_invalid_limit_rejected_by_model_before_any_es_call(self, mcp):
@@ -1019,7 +1037,7 @@ class TestLimitReachesElasticsearch:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["query_transactions"].fn
-        await tool(QueryTransactionParams())
+        await tool(QueryTransactionParams(dataset_id='ds_test'))
         assert captured["q"]["size"] is not None
         assert isinstance(captured["q"]["size"], int)
 
@@ -1035,7 +1053,7 @@ class TestLimitReachesElasticsearch:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fake)
         tool = mcp._tool_manager._tools["query_transactions"].fn
-        await tool(QueryTransactionParams(aggregation="daily", limit=10000))
+        await tool(QueryTransactionParams(dataset_id='ds_test', aggregation="daily", limit=10000))
         assert captured["q"]["size"] == 0
 
 
@@ -1060,7 +1078,7 @@ class TestEsQueryErrorCallerContract:
             )
         monkeypatch.setattr(mod, "query_elasticsearch", fail)
         tool = mcp._tool_manager._tools["get_all_transactions"].fn
-        result = json.loads(await tool())
+        result = json.loads(await tool("ds_test"))
         assert result["reason"] == "es_connection"
         assert result["error"] == "Elasticsearch connection unavailable"
         assert raw_msg not in json.dumps(result)
@@ -1078,7 +1096,7 @@ class TestEsQueryErrorCallerContract:
             )
         monkeypatch.setattr(mod, "query_elasticsearch", fail)
         tool = mcp._tool_manager._tools["query_transactions"].fn
-        result = json.loads(await tool(QueryTransactionParams()))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test')))
         assert result["reason"] == "es_auth"
         assert result["error"] == "Elasticsearch authentication or authorization failed"
         assert "data" not in result
@@ -1096,7 +1114,7 @@ class TestEsQueryErrorCallerContract:
             )
         monkeypatch.setattr(mod, "query_elasticsearch", fail)
         tool = mcp._tool_manager._tools["query_transactions"].fn
-        result = json.loads(await tool(QueryTransactionParams(aggregation="daily")))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test', aggregation="daily")))
         assert result["reason"] == "es_validation"
         assert result["error"] == "Elasticsearch rejected the query"
         assert "aggregation" not in result
@@ -1130,7 +1148,7 @@ class TestGetAllTransactionsEsErrors:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fail)
         tool = mcp._tool_manager._tools["get_all_transactions"].fn
-        result = json.loads(await tool())
+        result = json.loads(await tool("ds_test"))
         assert result == es_error_payload(reason)
         # No raw exception text, endpoint, or transaction data leaks.
         raw = json.dumps(result)
@@ -1147,7 +1165,7 @@ class TestGetAllTransactionsEsErrors:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fail)
         tool = mcp._tool_manager._tools["get_all_transactions"].fn
-        result = json.loads(await tool())
+        result = json.loads(await tool("ds_test"))
         assert "data" not in result
         assert "total_records" not in result
         assert "error" in result
@@ -1166,7 +1184,7 @@ class TestQueryTransactionsEsErrors:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fail)
         tool = mcp._tool_manager._tools["query_transactions"].fn
-        result = json.loads(await tool(QueryTransactionParams()))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test')))
         assert result == es_error_payload(reason)
         assert "data" not in result
         assert "total_matched" not in result
@@ -1181,7 +1199,7 @@ class TestQueryTransactionsEsErrors:
 
         monkeypatch.setattr(mod, "query_elasticsearch", fail)
         tool = mcp._tool_manager._tools["query_transactions"].fn
-        result = json.loads(await tool(QueryTransactionParams(aggregation="daily")))
+        result = json.loads(await tool(QueryTransactionParams(dataset_id='ds_test', aggregation="daily")))
         assert result == es_error_payload(reason)
         assert "data" not in result
         assert "total_periods" not in result

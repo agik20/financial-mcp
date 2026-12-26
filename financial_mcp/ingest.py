@@ -63,6 +63,7 @@ from financial_mcp.es_client import (
     validate_dataset_doc,
     validate_flexible_doc,
 )
+from financial_mcp.datasets.models import IngestionStartSnapshot
 
 logger = logging.getLogger(__name__)
 
@@ -230,6 +231,16 @@ class IngestResult:
     # None when no converted documents were produced.
     signed_coverage: Optional[Dict[str, str]] = None
 
+    # Phase 6.2.2: sorted list of distinct "YYYY-MM" months present in the
+    # canonical transaction_date values of the ingested documents.
+    # - None      → producer was not called (unknown / uncomputed).
+    # - []        → producer ran and found no valid dates (legitimately
+    #               empty dataset).
+    # - ["2025-01", "2025-02", ...] → months with transaction data.
+    # Persisted in CapabilityProfile.transaction_month_coverage so the
+    # monthly_report prompt can warn about months without data.
+    transaction_month_coverage: Optional[List[str]] = None
+
     # F-058: structured configuration resolution report.
     # {"currency": ..., "allow_subunit": ..., "source": "persisted"|"explicit"}
     # Set when *dataset_id* is supplied; None on the legacy global path.
@@ -244,7 +255,15 @@ class IngestResult:
     # (active_index / active_alias / document_count / last_ingested_at)
     # that runs only after a confirmed alias switch + final verification:
     # "ok", or "failed: <reason>".  None when no dataset_id was supplied.
+    # Phase 6.3: also carries the terminal-resolution outcome of FAILED
+    # attempts ("ok" = record closed + previous state restored/FAILED) and
+    # the "left for recovery" marker for ambiguous switch outcomes.
     metadata_persistence: Optional[str] = None
+
+    # Phase 6.3: the durable ingestion_history record this attempt owns.
+    # Set for every attempt that started (contract B.3); None for
+    # rejected attempts and the dataset-less legacy path.
+    ingestion_id: Optional[str] = None
 
     # Stages that ran cleanly.
     stages: List[str] = field(default_factory=list)
@@ -255,6 +274,22 @@ class IngestResult:
     #                    "value": str|None, "reason": str}, ...],
     #  file_hash, id_strategy, currency, allow_subunit}
     conversion_stats: Optional[Dict[str, Any]] = None
+
+    # Phase 6.3.1 (P1) / 6.3.3: outcome of persisting the resolved
+    # column_mapping from ingest_dataset_csv: "persisted" (no previous
+    # mapping), "refreshed_auto" (an automatic mapping was replaced),
+    # "preserved_manual" (a manual mapping was kept), "not_found", or
+    # "failed: <reason>".
+    mapping_persistence: Optional[str] = None
+
+    # Phase 6.3.2: overall metadata consistency of a confirmed ingestion.
+    # "consistent": ES succeeded AND the mapping was persisted (or a manual
+    # mapping was preserved, or no mapping write applies) AND dataset
+    # metadata + capability profile were written.  "inconsistent": ES
+    # succeeded but mapping persistence failed (capability recomputation
+    # was skipped) or metadata/capability writes failed.  None when the
+    # confirmed success path was not reached (or no dataset_id supplied).
+    metadata_consistency: Optional[str] = None
 
 
 @dataclass
@@ -348,6 +383,25 @@ def _resolve_alias_target(
     return None
 
 
+def resolve_alias_target(alias: str) -> Optional[str]:
+    """Public recovery helper (Phase 6.3): return the physical index the
+    live Elasticsearch alias *alias* currently targets, or ``None`` when
+    the alias is absent or the lookup fails.  Used by the
+    ``reconcile_ingestions`` MCP tool so recovery always inspects the
+    actual alias target — never stale SQLite metadata — without the
+    tool owning an ES client itself."""
+    client = create_es_client()
+    if client is None:
+        return None
+    try:
+        return _resolve_alias_target(client, alias)
+    except Exception:  # noqa: BLE001 — unresolvable is ambiguous by contract
+        return None
+    finally:
+        if hasattr(client, "close"):
+            client.close()
+
+
 def _existing_index_names(client: Elasticsearch) -> set:
     """Return the set of concrete index names in the cluster.
 
@@ -377,7 +431,11 @@ def _dataset_manager():
     return DatasetManager()
 
 
-def _run_capability_recomputation(dataset_id: str) -> str:
+def _run_capability_recomputation(
+    dataset_id: str,
+    transaction_month_coverage: Optional[List[str]] = None,
+    ingestion_id: Optional[str] = None,
+) -> str:
     """F-060: one authoritative post-ingestion capability update.
 
     Measures ``signed_amount`` coverage from the actual documents now
@@ -385,6 +443,13 @@ def _run_capability_recomputation(dataset_id: str) -> str:
     not source-column presence), then calls
     :meth:`DatasetManager.recompute_capabilities` and persists the
     profile.
+
+    Phase 6.2.2: *transaction_month_coverage* — when supplied (from the
+    in-memory producer in ``ingest_dataset_csv``), is forwarded to
+    ``recompute_capabilities`` so it is persisted into the capability
+    profile.  ``None`` means the producer was not called (e.g. legacy
+    JSON ingest path without the in-memory docs); the existing stored
+    value is preserved in that case.
 
     Returns a structured outcome string: ``"ok"``,
     ``"failed: <reason>"`` (ingestion success is preserved and the
@@ -440,7 +505,16 @@ def _run_capability_recomputation(dataset_id: str) -> str:
         signed_coverage = {t: _cov(t) for t in ("Income", "Expense", "Transfer")}
 
         # 2. Recompute + persist via the supported manager flow.
-        mgr.recompute_capabilities(dataset_id, signed_coverage=signed_coverage)
+        # Phase 6.2.2: forward transaction_month_coverage so it is
+        # persisted into the profile.  None (producer not called) →
+        # recompute_capabilities preserves the existing stored value.
+        recompute_options: Dict[str, Any] = {
+            "signed_coverage": signed_coverage,
+            "transaction_month_coverage": transaction_month_coverage,
+        }
+        if ingestion_id is not None:
+            recompute_options["ingestion_id"] = ingestion_id
+        mgr.recompute_capabilities(dataset_id, **recompute_options)
         return "ok"
     except Exception as e:  # noqa: BLE001 — report, never fail the ingest
         logger.warning(
@@ -856,6 +930,10 @@ def run_ingest(
     *,
     dataset_id: Optional[str] = None,
     allow_subunit: Optional[bool] = None,
+    transaction_month_coverage: Optional[List[str]] = None,
+    ingestion_id: Optional[str] = None,
+    mapping_persistence: Optional[str] = None,
+    previous_state: Optional[IngestionStartSnapshot] = None,
 ) -> IngestResult:
     """Execute the full staging ingestion workflow.
 
@@ -873,6 +951,20 @@ def run_ingest(
     document is validated against the dataset's configured currency via
     :func:`validate_dataset_doc`.  Without a dataset the legacy global
     alias + ``validate_transaction`` path runs unchanged.
+
+    .. note::
+       The dataset-less (global alias) write path is intentional legacy
+       compatibility for single-dataset deployments that have not yet
+       registered their data via
+       :class:`~financial_mcp.datasets.manager.DatasetManager`.  It is
+       preserved so existing global-alias queries keep working.  The
+       supported multi-dataset path always passes *dataset_id*; the
+       dataset-less write is deprecated for new datasets — call
+       :func:`ingest_dataset_csv` (or :func:`run_ingest` with an explicit
+       *dataset_id*) once a dataset record exists.  The write guard lives
+       in the CLI :func:`main` and :func:`ingest_dataset_csv`, not here,
+       so programmatic callers that intentionally use the legacy path are
+       unaffected.
 
     Configuration precedence (F-058): when *dataset_id* is given, the
     dataset's persisted configuration (currency, allow_subunit) is
@@ -898,10 +990,28 @@ def run_ingest(
     outcomes, and post-switch verification failures never mark the
     dataset active; the outcome is reported in
     :attr:`IngestResult.metadata_persistence`.
+
+    Phase 6.3 lifecycle ownership: with *dataset_id*, run_ingest owns
+    the full ingestion lifecycle — a guarded transition to INGESTING
+    plus a durable ``in_progress`` ingestion record (via
+    :meth:`DatasetManager.start_ingestion`, or the caller-passed
+    *ingestion_id* when ``ingest_dataset_csv`` already opened it), the
+    staging name persisted on the record before any bulk write, and a
+    terminal resolution on every path: SUCCESS closes the record and
+    conditionally activates the dataset; unambiguous failures close the
+    record and restore the previous ACTIVE state (B.5) or transition to
+    FAILED; ambiguous switch outcomes stay INGESTING with an open record
+    so :meth:`DatasetManager.reconcile_stuck_ingestions` can resolve
+    them against the live alias (C.3/C.7).
     """
     from financial_mcp.datasets.manager import DatasetNotFound
 
     result = IngestResult()
+    # Phase 6.2.4 (Defect A): the caller's producer value is authoritative
+    # for the recomputation below.  Set it on the result up-front so
+    # ``_run_capability_recomputation`` sees it *before* the profile is
+    # persisted — never rely on an assignment after the return.
+    result.transaction_month_coverage = transaction_month_coverage
     dataset_currency = ""
     if dataset_id:
         # F-058: resolve the authoritative persisted configuration before
@@ -936,6 +1046,47 @@ def run_ingest(
         }
         alias = dataset_alias(dataset_id)
         prefix = dataset_index_prefix(dataset_id)
+
+        # --- Phase 6.3 (B/C): guarded lifecycle begin -------------------
+        # run_ingest is the single chokepoint that owns the ingestion
+        # lifecycle.  ingest_dataset_csv may pass an already-open
+        # *ingestion_id* (it opens the record before conversion so pre-ES
+        # failures are durable too); the JSON path opens it here.
+        if ingestion_id is None:
+            ingestion_id, start_err, previous_state = mgr.start_ingestion(
+                dataset_id,
+                source_filename=os.path.basename(data_path),
+                with_snapshot=True,
+            )
+            if ingestion_id is None:
+                # Concurrent attempt won, or the state machine refuses the
+                # transition — no ES state was touched, nothing to record.
+                result.error = f"ingestion start rejected: {start_err}"
+                logger.error(result.error)
+                return result
+        else:
+            # CSV opens the attempt before conversion. Rehydrate its
+            # transactionally captured recovery intent instead of trusting
+            # the Dataset object read above.
+            previous_state = mgr.get_ingestion_start_snapshot(ingestion_id)
+        result.ingestion_id = ingestion_id
+
+        def _finalize_failure(error_msg: str) -> None:
+            """Close the attempt as FAILED (record + dataset status).
+
+            Only ever called when the alias switch was NOT confirmed, so
+            the previous ACTIVE state is restored (B.5) or the dataset
+            transitions INGESTING -> FAILED (first ingest)."""
+            try:
+                outcome = _dataset_manager().finish_ingestion_failure(
+                    dataset_id,
+                    ingestion_id or "",
+                    error_msg,
+                    previous_state=previous_state,
+                )
+                result.metadata_persistence = outcome
+            except Exception as exc:  # noqa: BLE001
+                result.metadata_persistence = f"failed: {exc}"
     else:
         alias, prefix = ES_INDEX, None  # type: ignore[assignment]
         if allow_subunit is None:
@@ -973,12 +1124,16 @@ def run_ingest(
     except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
         result.error = f"preflight failed: {exc}"
         logger.error(result.error)
+        if dataset_id and ingestion_id:
+            _finalize_failure(result.error)
         return result
 
     client: Optional[Elasticsearch] = create_es_client()
     if client is None:
         result.error = "could not connect to Elasticsearch"
         logger.error(result.error)
+        if dataset_id and ingestion_id:
+            _finalize_failure(result.error)
         return result
 
     staging = ""
@@ -1007,6 +1162,41 @@ def run_ingest(
             )
         result.staging_index = staging
         result.stages.append("create_staging")
+        # Phase 6.3 (C.1/C.2): persist the staging name on the durable
+        # record BEFORE any bulk write or alias change, so a crash
+        # mid-ingestion leaves enough intent to identify the orphaned
+        # staging index during recovery.
+        #
+        # Phase 6.3.1 (P0): this persistence is a PRECONDITION for the
+        # bulk write, not a best-effort side note.  Both failure modes
+        # abort the run before the first bulk write or alias switch:
+        #   - a raised repository exception (``note_staging_index`` throws)
+        #   - a False return (the record was not in_progress / not found)
+        # Without a durable staging name the record cannot drive recovery,
+        # so proceeding would recreate the very gap this phase closes.
+        if dataset_id and ingestion_id:
+            staging_persisted = False
+            staging_error = ""
+            try:
+                staging_persisted = bool(
+                    _dataset_manager().note_staging_index(ingestion_id, staging)
+                )
+            except Exception as exc:  # noqa: BLE001
+                staging_error = f"{type(exc).__name__}: {exc}"
+                logger.error(
+                    "Phase 6.3.1: could not persist staging index on record "
+                    "%s: %s", ingestion_id, staging_error,
+                )
+            if not staging_persisted:
+                detail = staging_error or (
+                    "note_staging_index returned False (record is not "
+                    "in_progress or does not exist)"
+                )
+                raise RuntimeError(
+                    f"staging metadata persistence failed for ingestion "
+                    f"{ingestion_id!r}: {detail}; aborting before bulk "
+                    f"ingestion and alias switching"
+                )
 
         # --- Step 4: Bulk ingest ---
         indexed = _bulk_ingest(client, staging, documents, result.expected_docs)
@@ -1039,38 +1229,107 @@ def run_ingest(
                 alias, staging, result.indexed_docs,
                 previous or "(none)", result.previous_index_kept,
             )
-            # F-060.1: persist the authoritative active metadata exactly
-            # once, only when the switch is confirmed AND final
-            # verification passed.  Uncertain outcomes
+            # F-060.1 / Phase 6.3 (C.4-C.6): persist the authoritative
+            # active metadata exactly once, only when the switch is
+            # confirmed AND final verification passed.  Uncertain outcomes
             # (update_outcome_unknown / postcondition_failed) fall through
             # to the error path below and must NOT mark the dataset active.
-            # Because run_ingest() is the single chokepoint every ingestion
-            # entrypoint funnels into, this one call covers
-            # ingest_dataset_csv() and the reference script as well.
-            if dataset_id:
+            # Saga ordering: the ingestion record is completed FIRST. CSV
+            # mapping runs defer activation until capability recomputation
+            # finishes, keeping the mapping guard for the entire lifecycle.
+            if dataset_id and ingestion_id:
+                mapping_is_locked = mapping_persistence in (
+                    "persisted", "refreshed_auto", "preserved_manual",
+                )
                 try:
-                    _dataset_manager().mark_active(
-                        dataset_id,
-                        active_index=staging,
-                        active_alias=alias,
-                        doc_count=result.indexed_docs,
+                    result.metadata_persistence = (
+                        _dataset_manager().finish_ingestion_success(
+                            dataset_id,
+                            ingestion_id,
+                            active_index=staging,
+                            active_alias=alias,
+                            doc_count=result.indexed_docs,
+                            defer_activation=mapping_is_locked,
+                        )
                     )
-                    metadata = "ok"
                 except Exception as exc:  # noqa: BLE001
                     logger.error(
                         "F-060.1: metadata persistence failed for dataset "
                         "%s: %s", dataset_id, exc,
                     )
-                    metadata = f"failed: {exc}"
-                result.metadata_persistence = metadata
+                    result.metadata_persistence = f"failed: {exc}"
                 # F-060: authoritative automatic capability update, once,
                 # after the alias switch + final verification against the
                 # newly active alias (never the unverified staging index).
                 # The recomputation re-reads the freshly persisted
                 # active_alias via _dataset_manager(), so it queries the
                 # correct alias even for first-time ingestion.
-                result.capability_recomputation = _run_capability_recomputation(
-                    dataset_id
+                #
+                # Phase 6.3.2: a failed/absent mapping write means the
+                # stored mapping is stale or empty — recomputing against
+                # it would silently describe the old schema.  Skip the
+                # recomputation and report the inconsistency; the ES
+                # ingestion outcome (success/indexed_docs/alias) stands.
+                if mapping_persistence is not None and (
+                    mapping_persistence.startswith("failed:")
+                    or mapping_persistence == "not_found"
+                ):
+                    result.capability_recomputation = (
+                        "skipped: mapping persistence failed "
+                        f"({mapping_persistence})"
+                    )
+                else:
+                    result.capability_recomputation = (
+                        _run_capability_recomputation(
+                            dataset_id,
+                            transaction_month_coverage=(
+                                result.transaction_month_coverage
+                            ),
+                            ingestion_id=(
+                                ingestion_id if mapping_is_locked else None
+                            ),
+                        )
+                    )
+                if mapping_is_locked and result.capability_recomputation == "ok":
+                    capability_state = (
+                        _dataset_manager().repo.ingestion_capability_status(
+                            ingestion_id
+                        )
+                    )
+                    if capability_state != "completed":
+                        result.capability_recomputation = (
+                            "failed: capability recomputation returned without "
+                            "durably completing its ingestion state"
+                        )
+                if mapping_is_locked and result.capability_recomputation != "ok":
+                    capability_error = result.capability_recomputation
+                    _dataset_manager().fail_capability_recomputation(
+                        ingestion_id, capability_error,
+                    )
+                    if result.metadata_persistence == "ok":
+                        result.metadata_persistence = (
+                            "pending: capability recomputation did not complete; "
+                            "dataset remains INGESTING for operator recovery"
+                        )
+                if mapping_is_locked and result.metadata_persistence == "ok":
+                    result.metadata_persistence = (
+                        _dataset_manager().activate_after_capability_recomputation(
+                            dataset_id,
+                            ingestion_id=ingestion_id,
+                            active_index=staging,
+                            active_alias=alias,
+                            doc_count=result.indexed_docs,
+                        )
+                    )
+                # Phase 6.3.2: "consistent" requires the dataset metadata
+                # write to have succeeded AND the capability recomputation
+                # to have run successfully.  A skipped recomputation (e.g.
+                # mapping persistence failed) is inconsistent.
+                result.metadata_consistency = (
+                    "consistent"
+                    if result.metadata_persistence == "ok"
+                    and result.capability_recomputation == "ok"
+                    else "inconsistent"
                 )
             return result
 
@@ -1135,6 +1394,21 @@ def run_ingest(
         )
         result.previous_index_kept = True
         logger.error(result.error)
+
+        if dataset_id and ingestion_id:
+            if can_cleanup_staging:
+                # Definitive rejection: the alias was never updated
+                # server-side, so the attempt unambiguously failed.
+                _finalize_failure(result.error)
+            else:
+                # Phase 6.3 (C.3): ambiguous outcome — deliberately left
+                # INGESTING with an open record; reconcile_stuck_ingestions
+                # resolves it against the live alias (never stale SQLite).
+                result.metadata_persistence = (
+                    f"left for recovery: alias switch outcome "
+                    f"{outcome.state!r} is ambiguous; run the "
+                    f"reconcile_ingestions tool to resolve"
+                )
         return result
     except Exception as exc:
         result.error = f"{type(exc).__name__}: {exc}"
@@ -1170,6 +1444,17 @@ def run_ingest(
                 "Previous index %s is preserved for rollback.",
                 current, previous or "(none)",
             )
+            if dataset_id and ingestion_id:
+                # Phase 6.3 (C.11): the switch itself was confirmed but the
+                # run failed after it (e.g. final verification).  The alias
+                # moved, so the previous state must NOT be blindly restored
+                # — the attempt stays INGESTING + open for recovery to
+                # resolve against the live alias.
+                result.metadata_persistence = (
+                    "left for recovery: confirmed switch followed by a "
+                    "post-switch failure; both indexes preserved; run the "
+                    "reconcile_ingestions tool to resolve"
+                )
         else:
             # Failure BEFORE the alias switch (preflight, create, bulk,
             # verify_staging, or the switch attempt itself failed before
@@ -1188,6 +1473,10 @@ def run_ingest(
                     "process (concurrent run or creation failure)",
                     staging or "(not created)",
                 )
+            if dataset_id and ingestion_id:
+                # Unambiguous pre-switch failure — close the attempt and
+                # restore the previous ACTIVE state (B.5) or mark FAILED.
+                _finalize_failure(result.error)
         return result
     finally:
         client.close()
@@ -1421,6 +1710,68 @@ def _load_dataset_documents_from_payload(
 
 
 
+def _persist_resolved_mapping(
+    dataset_id: str,
+    mapping: "Any",
+    hints: Dict[str, str],
+    mapping_source: str,
+) -> str:
+    """Persist the resolved column mapping + value-type hints (Phase 6.3.1
+    P1, ownership-aware since Phase 6.3.3).
+
+    Policy ``ownership``: ownership is the stored mapping's ``auto`` flag,
+    decided atomically inside the repository's SQLite transaction:
+
+    - empty stored mapping → ``"persisted"``;
+    - stored automatic mapping (``auto: true``) → replaced by the newly
+      resolved mapping → ``"refreshed_auto"``;
+    - stored manual mapping (``auto: false``) → never overwritten →
+      ``"preserved_manual"``.
+
+    ``value_type_hints`` are filled when still empty even when a manual
+    mapping is preserved.
+
+    Returns ``"persisted"``, ``"refreshed_auto"``, ``"preserved_manual"``,
+    ``"not_found"``, or ``"failed: <reason>"``.  Never raises: the ingest
+    proceeds with the in-memory mapping regardless, and ``run_ingest``
+    gates capability recomputation on the returned policy.
+    """
+    try:
+        if not dataset_id:
+            return "not_found"
+        to_dict = getattr(mapping, "to_dict", None)
+        if callable(to_dict):
+            mapping_dict = to_dict()
+        else:
+            mapping_dict = {
+                "source_to_canonical": dict(
+                    getattr(mapping, "source_to_canonical", {}) or {}
+                ),
+                "canonical_to_source": dict(
+                    getattr(mapping, "canonical_to_source", {}) or {}
+                ),
+                "issues": [],
+                "auto": bool(getattr(mapping, "auto", False)),
+            }
+        if not mapping_dict.get("canonical_to_source"):
+            return "not_found"
+        policy = _dataset_manager().repo.persist_resolved_mapping(
+            dataset_id, mapping_dict, hints or None,
+        )
+        logger.info(
+            "Phase 6.3.1: resolved mapping (%s) for dataset %s: %s",
+            mapping_source, dataset_id, policy,
+        )
+        return policy
+    except Exception as _exc:  # noqa: BLE001
+        logger.warning(
+            "F4/Phase 6.3.1: could not persist resolved mapping + "
+            "value_type_hints for dataset %s: %s",
+            dataset_id, _exc,
+        )
+        return f"failed: {_exc}"
+
+
 def ingest_dataset_csv(
     csv_path: str,
     dataset_id: str,
@@ -1429,6 +1780,7 @@ def ingest_dataset_csv(
     currency: Optional[str] = None,
     allow_subunit: Optional[bool] = None,
     delimiter: str = "",
+    file_hash: str = "",
 ) -> IngestResult:
     """Full pipeline: CSV → profile → map → normalize → ingest.
 
@@ -1452,6 +1804,7 @@ def ingest_dataset_csv(
             a mismatch raises :class:`ConfigMismatchError`.  ``None``
             (the default) uses the persisted value.
         delimiter: CSV delimiter; auto-detected when empty.
+        file_hash: Optional source hash to persist with the lifecycle record.
 
     Returns:
         The :class:`IngestResult` from the staging workflow.
@@ -1494,7 +1847,18 @@ def ingest_dataset_csv(
         currency = currency or "IDR"
         allow_subunit = allow_subunit or False
 
-    if mapping is None or not getattr(mapping, "canonical_to_source", None):
+    hints: Dict[str, str] = {}
+    has_mapping = bool(getattr(mapping, "canonical_to_source", None))
+    if (
+        not has_mapping
+        and _ds is not None
+        and _ds.column_mapping
+        and not _ds.column_mapping.get("auto", False)
+    ):
+        from financial_mcp.schema.mapper import ColumnMapping
+        mapping = ColumnMapping.from_dict(_ds.column_mapping)
+        has_mapping = True
+    if not has_mapping:
         # F-064: treat an empty/skeleton ColumnMapping the same as "no
         # mapping" — otherwise convert_csv resolves no fields and every row
         # silently becomes a skipped record ("0/N rows converted").
@@ -1509,84 +1873,113 @@ def ingest_dataset_csv(
                 mapping=resolved,
             )
         mapping = resolved
+        # F4 fix: capture source-column type hints now, while the CSV is
+        # still profiled in hand.  Later live recompute paths
+        # (run_ingest / recompute_capabilities) never re-read the CSV,
+        # so these are the only hints they will see.
+        hints = {
+            c["name"]: c["value_type_hint"]
+            for c in (getattr(profile, "columns", None) or [])
+            if isinstance(c, dict) and "name" in c
+        }
 
-    docs, stats = convert_csv(
-        csv_path,
-        dataset_id,
-        mapping,
-        currency=currency,
-        allow_subunit=allow_subunit,
-        delimiter=delimiter,
+    mapping_dict = mapping.to_dict()
+    manager = _dataset_manager()
+    (
+        ingestion_id,
+        start_error,
+        result_mapping_policy,
+        authoritative_mapping,
+        previous_state,
+    ) = (
+        manager.start_ingestion_with_mapping(
+            dataset_id,
+            os.path.basename(csv_path),
+            mapping_dict,
+            hints or None,
+            file_hash=file_hash,
+            with_snapshot=True,
+        )
     )
+    if ingestion_id is None:
+        result = IngestResult(
+            error=(
+                "authoritative mapping unavailable; Elasticsearch ingestion "
+                f"aborted: {start_error}"
+            ),
+            mapping_persistence=result_mapping_policy,
+        )
+        logger.error(result.error)
+        return result
+    from financial_mcp.schema.mapper import ColumnMapping
+    mapping = ColumnMapping.from_dict(authoritative_mapping)
 
-    # Validate every document with the flexible validator
-    for idx, doc in enumerate(docs, start=1):
-        doc_clean = {k: v for k, v in doc.items() if not k.startswith("_")}
-        try:
-            validate_flexible_doc(
-                doc_clean,
-                currency=currency,
-                allow_subunit=allow_subunit,
-            )
-        except ValueError as exc:
-            raise ValueError(
-                f"Flexible validation failed at doc {idx}: {exc}"
-            ) from exc
+    try:
+        docs, stats = convert_csv(
+            csv_path,
+            dataset_id,
+            mapping,
+            currency=currency,
+            allow_subunit=allow_subunit,
+            delimiter=delimiter,
+        )
+        for idx, doc in enumerate(docs, start=1):
+            doc_clean = {k: v for k, v in doc.items() if not k.startswith("_")}
+            try:
+                validate_flexible_doc(
+                    doc_clean,
+                    currency=currency,
+                    allow_subunit=allow_subunit,
+                )
+            except ValueError as exc:
+                raise ValueError(
+                    f"Flexible validation failed at doc {idx}: {exc}"
+                ) from exc
 
-    # Duplicate ID check (generated IDs are content-addressed, but source
-    # IDs can repeat if the same transaction appears in two exports)
-    seen: set = set()
-    for doc in docs:
-        tid = doc["transaction_id"]
-        if tid in seen:
-            raise ValueError(f"Duplicate transaction_id in source data: {tid}")
-        seen.add(tid)
+        seen: set = set()
+        for doc in docs:
+            tid = doc["transaction_id"]
+            if tid in seen:
+                raise ValueError(
+                    f"Duplicate transaction_id in source data: {tid}"
+                )
+            seen.add(tid)
 
-    # F-054: post-conversion signed_amount coverage — the canonical signal
-    # for the dataset's "signed_amount" capability.  Computed on the same
-    # document list that is validated and indexed, so it reflects exactly
-    # what the tools will see.
-    from financial_mcp.schema.coverage import compute_post_conversion_coverage
-    _signed_coverage = compute_post_conversion_coverage(docs)
+        from financial_mcp.schema.coverage import (
+            compute_post_conversion_coverage,
+            compute_transaction_month_coverage,
+        )
+        _signed_coverage = compute_post_conversion_coverage(docs)
+        _tx_month_coverage = compute_transaction_month_coverage(docs)
 
-    # Build a JSON payload and run the staging workflow via the existing
-    # dataset-aware path by writing to a temp file that _load_dataset_documents
-    # can read.  This keeps the alias-switch, bulk, and rollback logic in
-    # one place (run_ingest).
-    #
-    # Monetary values may be Decimal (allow_subunit=True).  json.dumps
-    # cannot serialize Decimal natively; encoding it as an exact JSON
-    # number via float keeps the value through the payload -> json.load
-    # round-trip, where the downstream flexible validator accepts int/float
-    # and bulk-ingests it to ES's scaled_float mapping.
-    import tempfile, os, json as _json
-    from decimal import Decimal as _Decimal
+        import json as _json
+        from decimal import Decimal as _Decimal
 
-    def _decimal_to_float(o: _Decimal) -> float:
-        return float(o)
+        def _decimal_to_float(o: _Decimal) -> float:
+            return float(o)
 
-    payload = _json.dumps(
-        _payload_docs(docs),
-        ensure_ascii=False,
-        default=_decimal_to_float,
-    )
-
-    # When sub-unit precision is enabled the canonical monetary values may
-    # be Decimal/float; the legacy preflight validates via
-    # validate_transaction, which only accepts int.  In that case run the
-    # dataset-aware loader (validate_flexible_doc) which the sub-unit path
-    # is designed for.  Integer-amount datasets use the same dataset-aware
-    # preflight — the flexible validator covers int datasets as well,
-    # and the strict magnitude invariants are re-checked in run_ingest's
-    # bulk stage via the index mapping.
-    documents = _load_dataset_documents_from_payload(
-        payload, dataset_id, currency=currency, allow_subunit=allow_subunit
-    )
-    with tempfile.NamedTemporaryFile(
-        mode="w", suffix=".json", delete=False, encoding="utf-8"
-    ) as tmp:
-        tmp.write(payload)
-        tmp_path = tmp.name
+        payload = _json.dumps(
+            _payload_docs(docs),
+            ensure_ascii=False,
+            default=_decimal_to_float,
+        )
+        _load_dataset_documents_from_payload(
+            payload, dataset_id, currency=currency,
+            allow_subunit=allow_subunit,
+        )
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".json", delete=False, encoding="utf-8"
+        ) as tmp:
+            tmp.write(payload)
+            tmp_path = tmp.name
+    except Exception as exc:
+        manager.finish_ingestion_failure(
+            dataset_id,
+            ingestion_id,
+            str(exc),
+            previous_state=previous_state,
+        )
+        raise
 
     try:
         # F-058: run_ingest re-resolves the persisted configuration
@@ -1595,7 +1988,19 @@ def ingest_dataset_csv(
         # F-060: run_ingest now owns the authoritative post-ingestion
         # capability recomputation — the inline block that used to live
         # here is gone; exactly one flow updates the profile.
-        result = run_ingest(tmp_path, dataset_id=dataset_id, allow_subunit=allow_subunit)
+        # Phase 6.2.4 (Defect A): pass the producer value INTO run_ingest
+        # so _run_capability_recomputation sees it BEFORE the profile is
+        # persisted (previously assigned only after the return → the
+        # recomputation always saw None).
+        result = run_ingest(
+            tmp_path,
+            dataset_id=dataset_id,
+            allow_subunit=allow_subunit,
+            transaction_month_coverage=_tx_month_coverage,
+            ingestion_id=ingestion_id,
+            mapping_persistence=result_mapping_policy,
+            previous_state=previous_state,
+        )
         result.conversion_stats = {
             "rows_total": stats["rows_total"],
             "rows_converted": stats["rows_converted"],
@@ -1608,6 +2013,12 @@ def ingest_dataset_csv(
             "allow_subunit": stats["allow_subunit"],
         }
         result.signed_coverage = _signed_coverage
+        result.mapping_persistence = result_mapping_policy
+        # ``result.transaction_month_coverage`` is already set by
+        # run_ingest from the value passed in above (Phase 6.2.4 Defect A);
+        # re-assign defensively for the mocked/patched-run_ingest case.
+        if result.transaction_month_coverage is None:
+            result.transaction_month_coverage = _tx_month_coverage
         return result
     finally:
         os.unlink(tmp_path)
@@ -1675,6 +2086,16 @@ def main() -> None:
         help="Explicit allow_subunit=False override (same mismatch rules "
              "as --allow-subunit).",
     )
+    parser.add_argument(
+        "--force-global-alias",
+        action="store_true",
+        default=False,
+        help="Phase 4 opt-out: allow the dataset-less legacy global-alias "
+             "write even when a dataset registry already exists.  This "
+             "path is deprecated for new data; it is preserved only so "
+             "operators with a pre-registration single-dataset "
+             "deployment can still ingest into the global alias.",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO)
@@ -1682,6 +2103,41 @@ def main() -> None:
     # F-058 precedence: when a dataset_id is present the persisted config
     # wins; explicit overrides that disagree are rejected.  Without a
     # dataset_id, an omitted flag falls back to the legacy default (False).
+
+    # Phase 4 global-alias write guard: if a dataset registry already
+    # exists (i.e. at least one dataset has been created) and the caller
+    # omitted --dataset-id, reject the run before touching ES.  The
+    # dataset-less global-alias write is intentional legacy
+    # compatibility for single-dataset deployments that have NOT yet
+    # registered data; once a dataset record exists the supported path
+    # is to always pass --dataset-id.  An explicit --force-global-alias
+    # opt-out preserves the legacy write for operators who still need
+    # it; programmatic callers (run_ingest directly) are unaffected —
+    # this guard is CLI-only.
+    if not args.dataset_id and not args.force_global_alias:
+        from financial_mcp.datasets.manager import DatasetManager
+        try:
+            mgr = DatasetManager()
+            existing = [d for d in mgr.list_datasets() if d.status != "deleted"]
+            if existing:
+                ids = ", ".join(d.dataset_id for d in existing[:3])
+                more = "..." if len(existing) > 3 else ""
+                print(
+                    f"FAIL dataset-less ingestion into the global alias "
+                    f"'financial-transactions-active' is blocked: "
+                    f"dataset registry already contains "
+                    f"{len(existing)} dataset(s) ({ids}{more}). "
+                    f"Pass --dataset-id to target a specific dataset, "
+                    f"or --force-global-alias to use the legacy global "
+                    f"write intentionally.",
+                )
+                raise SystemExit(1)
+        except Exception:
+            # Registry unavailable (no DB file yet, connection error,
+            # etc.) — fall through to the legacy dataset-less path rather
+            # than blocking ingestion for a non-existent registry.
+            pass
+
     if args.csv:
         from financial_mcp.ingest import ingest_dataset_csv as _csv_pipeline
         try:

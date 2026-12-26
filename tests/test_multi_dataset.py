@@ -10,6 +10,7 @@ Covers:
 - QueryTransactionParams.dataset_id scoping
 - Capability profile persistence
 """
+from tests.dataset_fixture import persist_dataset_fixture
 
 import json
 import os
@@ -82,7 +83,7 @@ class TestDatasetManagerLifecycle:
         mgr = self._make_manager()
         ds = mgr.create_dataset("Invalid")
         ds.status = "deleted"  # terminal state: mark_active must reject
-        mgr.update_dataset(ds)
+        persist_dataset_fixture(mgr.repo, ds)
         with pytest.raises((InvalidTransition, ValueError)):
             mgr.mark_active(ds.dataset_id, "idx", "alias", 10)
 
@@ -339,6 +340,7 @@ class TestValidateFlexibleDoc:
         doc = self._valid_doc(
             type="Income",
             source_account=None,
+            amount=500,
             signed_amount=500,
         )
         validate_flexible_doc(doc, currency="IDR")
@@ -378,6 +380,70 @@ class TestValidateFlexibleDoc:
         with pytest.raises(ValueError, match="currency"):
             validate_flexible_doc(self._valid_doc(currency=""), currency="IDR")
 
+    # -- Transfer branch semantics (Phase 6.2 regression) -----------------
+
+    def test_transfer_zero_amount_rejected(self):
+        from financial_mcp.es_client import validate_flexible_doc
+        doc = self._valid_doc(
+            type="Transfer",
+            amount=0,
+            signed_amount=None,
+            source_account="BNI",
+            destination_account="Gopay",
+        )
+        with pytest.raises(ValueError, match="Transfer amount must be > 0"):
+            validate_flexible_doc(doc, currency="IDR")
+
+    def test_transfer_requires_destination_account(self):
+        from financial_mcp.es_client import validate_flexible_doc
+        # Empty-string destination means the column exists in the source CSV
+        # but the row left it blank — rejected.  destination_account=None
+        # (dataset has no destination column) is not rejected.
+        doc = self._valid_doc(
+            type="Transfer",
+            amount=150,
+            signed_amount=-150,
+            source_account="BNI",
+            destination_account="",
+        )
+        with pytest.raises(ValueError, match="Transfer requires a non-empty"):
+            validate_flexible_doc(doc, currency="IDR")
+
+    def test_transfer_source_equals_destination_rejected(self):
+        from financial_mcp.es_client import validate_flexible_doc
+        doc = self._valid_doc(
+            type="Transfer",
+            amount=150,
+            signed_amount=-150,
+            source_account="BNI",
+            destination_account="BNI",
+        )
+        with pytest.raises(ValueError, match="must differ from source_account"):
+            validate_flexible_doc(doc, currency="IDR")
+
+    def test_transfer_magnitude_must_equal_amount(self):
+        from financial_mcp.es_client import validate_flexible_doc
+        doc = self._valid_doc(
+            type="Transfer",
+            amount=150,
+            signed_amount=-999,
+            source_account="BNI",
+            destination_account="Gopay",
+        )
+        with pytest.raises(ValueError, match="signed_amount magnitude must equal amount"):
+            validate_flexible_doc(doc, currency="IDR")
+
+    def test_transfer_subunit_decimal_magnitude_ok(self):
+        from financial_mcp.es_client import validate_flexible_doc
+        doc = self._valid_doc(
+            type="Transfer",
+            amount=Decimal("50000.50"),
+            signed_amount=Decimal("-50000.50"),
+            source_account="BNI",
+            destination_account="Gopay",
+        )
+        validate_flexible_doc(doc, currency="IDR", allow_subunit=True)
+
 
 # ---------------------------------------------------------------------------
 # Audit item 5: SQLite / Elasticsearch failure-recovery analysis
@@ -415,7 +481,9 @@ class TestFailureRecovery:
         previous index, and the dataset must be FAILED (recoverable)."""
         mgr = self._make_manager()
         ds = mgr.create_dataset(name="recovery-test", source_filename="x.csv", currency="IDR")
-        mgr.mark_validated(ds.dataset_id)
+        mgr.mark_active(
+            ds.dataset_id, "financial-x-2024", "financial-x-active", 0,
+        )
         ing_id = mgr.begin_ingestion(
             ds.dataset_id, source_filename="x.csv", file_hash="h",
             staging_index="financial-x-2025", previous_index="financial-x-2024",
@@ -457,9 +525,7 @@ class TestFailureRecovery:
         # Recovery: failed → validated (legal lifecycle transition)
         from financial_mcp.datasets.lifecycle import assert_transition
         assert_transition("failed", "validated")
-        ds2 = mgr.get_dataset(ds.dataset_id)
-        ds2.status = "validated"
-        mgr.repo.update_dataset(ds2)
+        mgr.mark_validated(ds.dataset_id)
         ing_id2 = mgr.begin_ingestion(
             ds.dataset_id, source_filename="y.csv", file_hash="h2",
             staging_index="financial-y-2025b", previous_index=None, document_count=0,
@@ -853,30 +919,59 @@ class TestReconciliation:
         assert mgr.get_dataset(ds.dataset_id).status == "active"
         mgr.repo.close()
 
-    def test_ambiguous_alias_does_not_auto_recover(self):
-        """When the alias target does NOT match the staging index,
-        reconcile must NOT auto-recover — it returns 'ambiguous' and
-        leaves the dataset in INGESTING for manual operator action."""
+    def test_alias_on_previous_index_restores_previous_state(self):
+        """Phase 6.3: an in_progress record whose alias positively targets
+        the previous index proves the switch never took effect — reconcile
+        resolves the failed attempt, closes the record, and restores the
+        previous ACTIVE state instead of leaving the dataset stuck."""
         mgr = self._make_manager()
         self._mgr = mgr
         ds = mgr.create_dataset(name="rec-2", source_filename="y.csv", currency="IDR")
+        from financial_mcp.es_client import dataset_alias
+        alias = dataset_alias(ds.dataset_id)
+        mgr.mark_active(
+            ds.dataset_id, "financial-y-2024", alias, 50,
+        )
+        ing_id = mgr.begin_ingestion(
+            ds.dataset_id, source_filename="y.csv", file_hash="h",
+            staging_index="financial-y-2025", previous_index="financial-y-2024",
+            document_count=50,
+        )
+        # Resolver: alias still serves the OLD index — positive proof the
+        # alias switch never happened.
+        def resolver(ali):
+            return "financial-y-2024" if ali == alias else None
+
+        results = mgr.reconcile_stuck_ingestions(resolver)
+        assert len(results) == 1
+        assert results[0]["action"] == "recovered"
+        assert "financial-y-2024" in results[0]["detail"]
+        final = mgr.get_dataset(ds.dataset_id)
+        assert final.status == "active"
+        assert final.active_index == "financial-y-2024"
+        assert final.active_alias == alias
+        history = mgr.ingestion_history(ds.dataset_id)
+        assert history[0].status == "failed"
+        mgr.repo.close()
+
+    def test_ambiguous_alias_does_not_auto_recover(self):
+        """When the alias target cannot be resolved (ES down / alias
+        absent), reconcile must NOT auto-recover — it returns 'ambiguous'
+        and leaves the dataset in INGESTING for manual operator action."""
+        mgr = self._make_manager()
+        self._mgr = mgr
+        ds = mgr.create_dataset(name="rec-2b", source_filename="y.csv", currency="IDR")
         mgr.mark_validated(ds.dataset_id)
         ing_id = mgr.begin_ingestion(
             ds.dataset_id, source_filename="y.csv", file_hash="h",
             staging_index="financial-y-2025", previous_index="financial-y-2024",
             document_count=50,
         )
-        # Resolver: alias targets the OLD index (ambiguous — alias switch
-        # may not have happened, or was rolled back)
-        from financial_mcp.es_client import dataset_alias
-        alias = dataset_alias(ds.dataset_id)
-        def resolver(ali):
-            return "financial-y-2024" if ali == alias else None
-
-        results = mgr.reconcile_stuck_ingestions(resolver)
+        # Resolver: alias lookup fails (returns None) — genuinely ambiguous;
+        # Phase 6.3 never drives state from an unresolvable lookup.
+        results = mgr.reconcile_stuck_ingestions(lambda ali: None)
         assert len(results) == 1
         assert results[0]["action"] == "ambiguous"
-        assert "financial-y-2024" in results[0]["detail"]
         # Dataset must still be INGESTING — no auto-recovery
         assert mgr.get_dataset(ds.dataset_id).status == "ingesting"
         mgr.repo.close()
@@ -892,7 +987,7 @@ class TestReconciliation:
         # (simulates a crash between mark_validated and begin_ingestion)
         ds_ingest = mgr.get_dataset(ds.dataset_id)
         ds_ingest.status = "ingesting"
-        mgr.repo.update_dataset(ds_ingest)
+        persist_dataset_fixture(mgr.repo, ds_ingest)
 
         results = mgr.reconcile_stuck_ingestions(lambda ali: None)
         assert len(results) == 1
@@ -1111,7 +1206,12 @@ class TestToolExecution:
 
     def test_unknown_dataset_id_returns_structured_error(self, tmp_path, monkeypatch):
         """A dataset_id that does not exist in the DB must produce a
-        structured error, not a silent fallback to the global alias."""
+        structured error, not a silent fallback to the global alias.
+
+        Phase 6.1.1: unknown IDs are rejected up-front by
+        require_dataset with a dataset_not_found error before the
+        capability guard runs.
+        """
         import json
         import financial_mcp.tools.capability_guard as cg
         from financial_mcp.datasets.manager import DatasetManager
@@ -1130,10 +1230,9 @@ class TestToolExecution:
             fn = self._get_tool_fn(mcp, "get_all_transactions")
             result = _run_async(fn(dataset_id="ds_nonexistent999"))
             parsed = json.loads(result)
-            assert parsed.get("status") == "unsupported", (
+            assert parsed.get("error") == "dataset_not_found", (
                 f"unknown dataset must be blocked, got: {parsed}"
             )
-            assert "unknown dataset_id" in parsed.get("message", "")
         finally:
             cg._manager = orig_manager
 
@@ -1152,10 +1251,11 @@ class TestToolExecution:
 
         # Simulate a capability profile without source_account
         from financial_mcp.datasets.models import CapabilityProfile, CapabilityStatus
-        cap = CapabilityProfile(dataset_id=ds_id)
-        cap.available_fields = ["transaction_date", "amount", "category"]
-        cap.missing_fields = ["source_account", "signed_amount",
-                              "destination_account", "parent_category", "pay_cycle"]
+        from tests.profile_factory import make_profile
+        cap = make_profile(
+            ds_id,
+            available_fields=["transaction_date", "amount", "category"],
+        )
         cap.tools = {
             "query_transactions": CapabilityStatus(
                 status="partial",
@@ -1165,7 +1265,7 @@ class TestToolExecution:
             ),
         }
         ds.capability_profile = cap
-        mgr.repo.update_dataset(ds)
+        persist_dataset_fixture(mgr.repo, ds)
         mgr.repo.close()
 
         orig_manager = cg._manager

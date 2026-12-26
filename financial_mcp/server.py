@@ -1,7 +1,8 @@
 """FastMCP server entry-point for the financial-transactions MCP.
 
-Registers all four MCP tools and three prompts, then runs the server
-over stdio when executed directly::
+Registers twelve MCP tools (four financial query tools and eight
+dataset-management tools) and three prompts, then runs the server over
+stdio when executed directly::
 
     python -m financial_mcp.server
 """
@@ -9,9 +10,11 @@ over stdio when executed directly::
 import calendar
 import re
 from datetime import datetime
+from typing import Optional
 
 from mcp.server.fastmcp import FastMCP
 
+from financial_mcp.datasets.repository import CorruptCapabilityProfileError
 from financial_mcp.tools.analytics import register_analytics_tools
 from financial_mcp.tools.capability_guard import check_prompt_capability
 from financial_mcp.tools.datasets import register_dataset_tools
@@ -32,26 +35,71 @@ register_dataset_tools(mcp)
 _MONTH_RE = re.compile(r"^[0-9]{4}-(0[1-9]|1[0-2])$")
 
 
+def _coverage_months(dataset_id: str) -> Optional[set]:
+    """Return the set of ``YYYY-MM`` strings stored in
+    ``transaction_month_coverage`` for *dataset_id*.
+
+    Phase 6.2.4 (Defect A) — the three coverage states are distinguished
+    by the explicit ``coverage_computed`` flag, not by list emptiness:
+
+    - ``None``      → ``coverage_computed`` is False (producer never ran,
+                      legacy profile, no profile, or lookup failed) →
+                      UNKNOWN.  No no-data warning is emitted.
+    - ``set()``     → ``coverage_computed`` is True and the list is empty →
+                      CONFIRMED_EMPTY (the producer ran, no valid dates).
+    - non-empty set → ``coverage_computed`` is True and months are present
+                      → KNOWN.
+    """
+    try:
+        from financial_mcp.tools.capability_guard import _manager
+        ds = _manager().get_dataset(dataset_id)
+        cap = ds.capability_profile
+        if cap is None:
+            return None  # profile not computed yet → unknown
+        # Explicit computed-state discriminator: no empty-list ambiguity.
+        if not getattr(cap, "coverage_computed", False):
+            return None  # UNKNOWN — producer never ran
+        return set(cap.transaction_month_coverage)
+    except CorruptCapabilityProfileError:
+        # Phase 6.2.5 (Defect B): persisted profile corruption must
+        # never be downgraded to UNKNOWN.
+        raise
+    except Exception:
+        return None
+
+
 @mcp.prompt()
-def monthly_report(month: str = "", dataset_id: str = "") -> str:
+def monthly_report(month: str = "", *, dataset_id: str) -> str:
     """Generate a monthly financial report for a specific dataset.
 
     Args:
         month: Month in ``YYYY-MM`` format.  When empty the current
             month is used.
-        dataset_id: The dataset to report on.  When empty the global
-            alias is used (single-dataset deployments).
+        dataset_id: The explicit dataset to report on.
 
     Returns:
         A prompt string instructing the LLM to call the appropriate
         MCP tools, with the month's date range applied to *every* query
         so all-time aggregates are never mixed into a monthly report.
 
+        When *month* is supplied and the dataset's
+        ``transaction_month_coverage`` does not include that month, a
+        PERINGATAN note is appended to the prompt telling the LLM not
+        to fabricate numbers.
+
     Raises:
         ValueError: when *month* is not empty and not a valid
             ``YYYY-MM`` month.
     """
-    guard = check_prompt_capability(dataset_id, "monthly_report")
+    # Validate month first so an invalid month raises before any ES work,
+    # regardless of dataset state.
+    if month:
+        if not _MONTH_RE.fullmatch(month):
+            raise ValueError("month must be in YYYY-MM format")
+
+    # Phase 6.2.2: pass the validated month so branch-specific capability
+    # evaluation uses only the selected branch's tool dependencies.
+    guard = check_prompt_capability(dataset_id, "monthly_report", month=month)
     if guard is not None and guard.get("status") == "unsupported":
         return (
             f"Laporan bulanan untuk dataset {dataset_id!r} tidak dapat "
@@ -60,10 +108,8 @@ def monthly_report(month: str = "", dataset_id: str = "") -> str:
             f"Jalankan audit_capabilities setelah ingest terlebih dahulu."
         )
     partial_guard = guard  # non-None and partial → append limitation note
-    ds_hint = (
-        f" (dataset_id='{dataset_id}')" if dataset_id else ""
-    )
-    ds_param = f", dataset_id='{dataset_id}'" if dataset_id else ""
+    ds_hint = f" (dataset_id='{dataset_id}')"
+    ds_param = f", dataset_id='{dataset_id}'"
     _partial_note = ""
     if partial_guard is not None:
         _partial_note = (
@@ -74,11 +120,29 @@ def monthly_report(month: str = "", dataset_id: str = "") -> str:
             f"harus dihapus secara eksplisit; jangan mengarang data."
         )
     if month:
-        if not _MONTH_RE.fullmatch(month):
-            raise ValueError("month must be in YYYY-MM format")
         year, mon = int(month[:4]), int(month[5:7])
         start = f"{month}-01"
         end = f"{month}-{calendar.monthrange(year, mon)[1]:02d}"
+        # L3: no-data-month warning — one coverage read per invocation.
+        # Phase 6.2.5 (Defect A): CONFIRMED_EMPTY (coverage_computed=True,
+        # months == set()) warns for every month; UNKNOWN (None) never warns.
+        _month_no_data_note = ""
+        _coverage = _coverage_months(dataset_id)
+        if _coverage is not None and month not in _coverage:
+            if _coverage:
+                _coverage_detail = (
+                    f"transaction_month_coverage tidak mencakup {month}"
+                )
+            else:
+                _coverage_detail = (
+                    "transaction_month_coverage terkonfirmasi kosong — "
+                    "producer berjalan dan tidak menemukan bulan transaksi valid"
+                )
+            _month_no_data_note = (
+                f"\nPERINGATAN: bulan {month} tidak memiliki data dalam "
+                f"dataset ini ({_coverage_detail}). Hasil query untuk bulan "
+                f"ini akan kosong; jangan mengarang angka."
+            )
         return (
             f"Buatkan laporan keuangan bulanan untuk periode {month}"
             f"{ds_hint}. "
@@ -91,7 +155,7 @@ def monthly_report(month: str = "", dataset_id: str = "") -> str:
             f"end_date='{end}'{ds_param} untuk breakdown per kategori. "
             f"Tampilkan total pemasukan, pengeluaran, net, dan "
             f"kategori terbesar untuk bulan {month} saja."
-            f"{_partial_note}"
+            f"{_partial_note}{_month_no_data_note}"
         )
     now = datetime.now()
     _cur = now.strftime('%Y-%m')
@@ -114,7 +178,7 @@ def monthly_report(month: str = "", dataset_id: str = "") -> str:
 
 @mcp.prompt()
 def spending_analysis(
-    start_date: str, end_date: str, dataset_id: str = "",
+    start_date: str, end_date: str, dataset_id: str,
 ) -> str:
     """Analyze spending patterns between two dates for a specific dataset.
 
@@ -125,7 +189,7 @@ def spending_analysis(
     Args:
         start_date: Start date in ``YYYY-MM-DD`` format.
         end_date: End date in ``YYYY-MM-DD`` format.
-        dataset_id: The dataset to analyze.  Empty uses the global alias.
+        dataset_id: The explicit dataset to analyze.
 
     Returns:
         A prompt string for the LLM to call weekly-aggregation and
@@ -148,8 +212,8 @@ def spending_analysis(
             f"Bagian analisis yang membutuhkan kemampuan tersebut "
             f"harus dihapus secara eksplisit; jangan mengarang data."
         )
-    ds_hint = f" (dataset_id='{dataset_id}')" if dataset_id else ""
-    ds_param = f", dataset_id='{dataset_id}'" if dataset_id else ""
+    ds_hint = f" (dataset_id='{dataset_id}')"
+    ds_param = f", dataset_id='{dataset_id}'"
     return (
         f"Analisis pola pengeluaran dari {start_date} sampai {end_date}"
         f"{ds_hint}. "
@@ -167,11 +231,11 @@ def spending_analysis(
 
 
 @mcp.prompt()
-def cashflow_check(dataset_id: str = "") -> str:
+def cashflow_check(dataset_id: str) -> str:
     """Quick cashflow health check for a specific dataset.
 
     Args:
-        dataset_id: The dataset to check.  Empty uses the global alias.
+        dataset_id: The explicit dataset to check.
 
     Returns:
         A prompt string instructing the LLM to call summary and
@@ -194,8 +258,8 @@ def cashflow_check(dataset_id: str = "") -> str:
             f"Bagian analisis yang membutuhkan kemampuan tersebut "
             f"harus dihapus secara eksplisit; jangan mengarang data."
         )
-    ds_hint = f" (dataset_id='{dataset_id}')" if dataset_id else ""
-    ds_param = f", dataset_id='{dataset_id}'" if dataset_id else ""
+    ds_hint = f" (dataset_id='{dataset_id}')"
+    ds_param = f", dataset_id='{dataset_id}'"
     return (
         f"Lakukan pengecekan kesehatan arus kas (cashflow){ds_hint}. "
         f"Gunakan get_financial_summary{ds_param} untuk total pemasukan, "

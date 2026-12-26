@@ -1,7 +1,7 @@
 """Register and ingest the three reference datasets end-to-end.
 
 Usage:
-    python register_reference_datasets.py [--db-path PATH]
+    python register_reference_datasets.py [--db-path PATH] [--dry-run] [--skip-ingest]
 
 Registers each dataset in the SQLite metadata store, profiles its CSV,
 resolves the automatic column mapping, computes the capability profile,
@@ -9,15 +9,22 @@ persists both to the dataset record, and ingests the data into a
 dataset-specific Elasticsearch alias.
 
 Idempotent: re-running on an ACTIVE, INGESTING, or VALIDATED dataset
-will not crash.  For INGESTING datasets the script inspects the last
-ingestion record and reports its state before deciding whether to
-proceed, rather than blindly starting a duplicate ingestion.
+will not crash.  For ACTIVE datasets with valid persisted metadata
+(column_mapping + capability_profile + matching allow_subunit) the
+ingestion step is skipped entirely.  For INGESTING datasets the script
+inspects the last ingestion record and reports its state before deciding
+whether to proceed, rather than blindly starting a duplicate ingestion.
+
+--dry-run is strictly read-only: it profiles the CSVs in memory and
+reports what would be created, changed, or ingested, and never writes
+SQLite, Elasticsearch, or ingestion-history state.  Dataset A (Daily
+Household Transactions) is isolated: its record, mapping, and ES alias
+are never touched by B/C-only registration steps.
 
 Run from the project root.
 """
 
 import argparse
-import hashlib
 import logging
 import os
 
@@ -25,14 +32,213 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message
 logger = logging.getLogger("register_datasets")
 
 
-def _last_ingestion(mgr, dataset_id: str):
-    """Return the most-recent ingestion record, or None."""
-    history = mgr.ingestion_history(dataset_id)
-    if not history:
-        return None
-    # F-061: created_at is now chronological (post-column-shift fix);
-    # the repository returns rows in created_at DESC order.
-    return history[0]
+class _Spec:
+    path: str
+    name: str
+    description: str
+    currency: str
+    allow_subunit: bool
+
+    def __init__(self, path, name, description, currency, allow_subunit):
+        self.path = path
+        self.name = name
+        self.description = description
+        self.currency = currency
+        self.allow_subunit = allow_subunit
+
+
+_SPEC_A = _Spec(
+    "data/Daily Household Transactions.csv",
+    "Daily Household Transactions",
+    "Household expenses and income, semicolon-delimited, mixed date/datetime.",
+    "IDR",
+    False,
+)
+# B and C specs live in scripts/register_bc_only.py as module constants
+# keyed by source filename.  Reuse them so B/C registration logic stays
+# in exactly one place.
+from scripts.register_bc_only import _B, _C as _BC  # noqa: E402
+
+_SPEC_BY_FILENAME = {
+    os.path.basename(_SPEC_A.path): _SPEC_A,
+    os.path.basename(_B.path): _B,
+    os.path.basename(_BC.path): _BC,
+}
+
+_DATASET_A_FILENAME = os.path.basename(_SPEC_A.path)
+
+
+def _find_dataset(mgr, source_filename: str):
+    for d in mgr.list_datasets():
+        if d.source_filename == source_filename:
+            return d
+    return None
+
+
+def _refresh_metadata(ds, spec, dry_run: bool, mgr):
+    """Re-profile *spec.path* in memory and, unless *dry_run*, persist the
+    refreshed mapping + capability on *ds*.
+
+    For CREATED/FAILED datasets the status transition to VALIDATED is
+    persisted in the same update; a dry-run performs no writes at all.
+    Persists metadata on a fresh record to avoid the mark_validated()
+    clobber described in F-064 (incident 2026-12-22: B/C ended up
+    ACTIVE-validated with empty column_mapping + null capability_profile).
+    Returns the re-read dataset record after persistence.
+    """
+    from financial_mcp.schema.profiler import profile_file
+    from financial_mcp.schema.mapper import auto_map
+    from financial_mcp.schema.capability import compute_profile
+    from financial_mcp.datasets.models import DatasetStatus
+
+    profile = profile_file(spec.path)
+    mapping = auto_map(profile)
+    if not mapping.auto:
+        issues = "; ".join(f"[{i.issue}] {i.detail}" for i in mapping.issues)
+        print(f"  AMBIGUOUS mapping for {spec.path}: {issues}")
+        if dry_run:
+            return ds
+        # F-061 guard: only states that may legally transition to FAILED.
+        if ds.status in (DatasetStatus.CREATED, DatasetStatus.FAILED):
+            mgr.mark_failed(ds.dataset_id, f"ambiguous mapping for {spec.path}")
+        return ds
+
+    cap = compute_profile(
+        ds.dataset_id, profile, mapping,
+        allow_subunit=spec.allow_subunit,
+        signed_coverage=None,
+    )
+    if dry_run:
+        print(f"  [dry-run] would persist mapping + capability for "
+              f"{ds.dataset_id} (status {ds.status}; no writes made)")
+        return ds
+
+    # Persist metadata on a fresh record (same guard as F-064).
+    fresh = mgr.get_dataset(ds.dataset_id)
+    fresh = mgr.update_dataset(
+        fresh.dataset_id,
+        column_mapping=mapping.to_dict(),
+        capability_profile=cap,
+    )
+    if fresh.status in (DatasetStatus.CREATED, DatasetStatus.FAILED):
+        fresh = mgr.mark_validated(fresh.dataset_id)
+
+    checked = mgr.get_dataset(ds.dataset_id)
+    if not checked.column_mapping or checked.capability_profile is None:
+        raise RuntimeError(
+            f"dataset {ds.dataset_id} metadata persistence failed: "
+            f"column_mapping/capability_profile are still empty after "
+            f"update; refusing to claim success"
+        )
+    print(f"  mapping+capability persisted for {ds.dataset_id}")
+    return checked
+
+
+def _validate_active(ds, spec) -> bool:
+    """Return True when an ACTIVE dataset carries valid persisted metadata
+    (non-empty mapping + non-null capability + matching allow_subunit)."""
+    from financial_mcp.datasets.models import DatasetStatus
+    if ds.status != DatasetStatus.ACTIVE:
+        return False
+    if not ds.column_mapping:
+        print(f"  [warn] ACTIVE {ds.dataset_id} has no persisted column_mapping")
+        return False
+    if ds.capability_profile is None:
+        print(f"  [warn] ACTIVE {ds.dataset_id} has no persisted capability_profile")
+        return False
+    if ds.allow_subunit != spec.allow_subunit:
+        print(f"  [warn] ACTIVE {ds.dataset_id} allow_subunit={ds.allow_subunit} "
+              f"but spec expects {spec.allow_subunit}")
+        return False
+    return True
+
+
+def _ingest_one(mgr, ds, spec, dry_run: bool) -> bool:
+    """Run one ingestion for *ds* under *spec*.
+
+    Returns True when the ingestion completed successfully (or was a
+    dry-run that completed the planned conversion + validation without
+    touching ES).  Returns False when it was skipped or failed.
+    """
+    import hashlib
+    from financial_mcp.schema.mapper import ColumnMapping
+    import financial_mcp.ingest as fm_ingest
+
+    if not dry_run:
+        # Re-load the mapping from the persisted record — the canonical
+        # pipeline (ingest_dataset_csv) will auto-derive it otherwise,
+        # but the persisted record is authoritative (F-058).
+        mapping = ColumnMapping.from_dict(ds.column_mapping or {})
+        if not mapping.canonical_to_source:
+            print(f"  [skip] dataset {ds.dataset_id} has no persisted "
+                  f"column_mapping; cannot ingest without a mapping")
+            return False
+    else:
+        # Dry-run ingestion: derive the mapping in memory, but do NOT
+        # persist it — the dry-run must not write the dataset record.
+        from financial_mcp.schema.profiler import profile_file
+        from financial_mcp.schema.mapper import auto_map
+        mapping = auto_map(profile_file(spec.path))
+        if not mapping.auto:
+            print(f"  [dry-run] AMBIGUOUS mapping for {ds.dataset_id}: "
+                  f"{[(i.canonical, i.issue) for i in mapping.issues]}")
+            return False
+
+    if dry_run:
+        # Dry-run ingestion: conversion + validation only, no ES write.
+        # We run the canonical pipeline up to the pre-ES stage (profile,
+        # map, convert_csv, validate_flexible_doc, duplicate-ID check,
+        # coverage computation) and report the outcome; run_ingest's
+        # alias switch + bulk index are NOT reached, so no staging index
+        # is created and no ingestion-history record is written.
+        from financial_mcp.schema.profiler import profile_file
+        from financial_mcp.schema.converter import convert_csv
+        from financial_mcp.es_client import validate_flexible_doc
+        from financial_mcp.schema.coverage import compute_post_conversion_coverage
+
+        docs, stats = convert_csv(
+            spec.path, ds.dataset_id, mapping,
+            currency=spec.currency, allow_subunit=spec.allow_subunit,
+        )
+        for idx, doc in enumerate(docs, start=1):
+            doc_clean = {k: v for k, v in doc.items() if not k.startswith("_")}
+            try:
+                validate_flexible_doc(
+                    doc_clean,
+                    currency=spec.currency,
+                    allow_subunit=spec.allow_subunit,
+                )
+            except ValueError as exc:
+                print(f"  [dry-run] validation failed at doc {idx}: {exc}")
+                return False
+        compute_post_conversion_coverage(docs)
+        print(f"  [dry-run] {ds.dataset_id}: "
+              f"{stats['rows_converted']}/{stats['rows_total']} rows converted; "
+              f"{len(docs)} docs validated; would target "
+              f"financial-{ds.dataset_id}-active")
+        return True
+
+    with open(spec.path, "rb") as source:
+        file_hash = hashlib.sha256(source.read()).hexdigest()
+    result = fm_ingest.ingest_dataset_csv(
+        spec.path, ds.dataset_id,
+        mapping=mapping, currency=spec.currency,
+        allow_subunit=spec.allow_subunit,
+        file_hash=file_hash,
+    )
+    if result.error:
+        print(f"  INGESTION FAILED: {result.error}")
+        return False
+    if not result.success or result.metadata_consistency != "consistent":
+        diagnostic = (
+            f"capability={result.capability_recomputation!r}, "
+            f"metadata={result.metadata_persistence!r}"
+        )
+        print(f"  INGESTION INCOMPLETE: {diagnostic}")
+        return False
+    print(f"  OK: indexed={result.indexed_docs} staging={result.staging_index} "
+          f"alias=financial-{ds.dataset_id}-active")
+    return True
 
 
 def main() -> None:
@@ -41,195 +247,67 @@ def main() -> None:
         "--db-path", default="",
         help="SQLite metadata DB path (default: repo-level datasets.sqlite3)",
     )
+    parser.add_argument(
+        "--dry-run", action="store_true",
+        help="Profile + convert + validate only; do not write SQLite, "
+             "Elasticsearch, or ingestion-history state.",
+    )
+    parser.add_argument(
+        "--skip-ingest", action="store_true",
+        help="Register/refresh metadata only; do not ingest to ES.",
+    )
     args = parser.parse_args()
 
     from financial_mcp.datasets.manager import DatasetManager
-    from financial_mcp.datasets.models import DatasetStatus
-    from financial_mcp.schema.profiler import profile_file
-    from financial_mcp.schema.mapper import auto_map, resolve_ambiguities
-    from financial_mcp.schema.converter import convert_csv
-    from financial_mcp.schema.capability import compute_profile
-    from financial_mcp.ingest import ingest_dataset_csv
 
     mgr = DatasetManager(db_path=args.db_path)
 
-    reference_datasets = [
-        # (path, name, description, currency, allow_subunit)
-        (
-            "data/Daily Household Transactions.csv",
-            "Daily Household Transactions",
-            "Household expenses and income, semicolon-delimited, mixed date/datetime.",
-            "IDR",
-            False,
-        ),
-        (
-            "data/Data_Finance_6_Bulan.csv",
-            "Data Finance 6 Bulan",
-            "6-month finance export, ISO dates, decimal IDR amounts.",
-            "IDR",
-            True,
-        ),
-        (
-            "data/Financ - Transactions.csv",
-            "Financ - Transactions (Reference)",
-            "Reference dataset; matches original Financial MCP converter. "
-            "Has stable source transaction IDs and signed amounts.",
-            "IDR",
-            False,
-        ),
-    ]
-
     summary = []
-    for path, name, desc, currency, allow_subunit in reference_datasets:
-        print(f"\n{'='*60}\n{name}  ({path})\n{'='*60}")
+    for fname, spec in _SPEC_BY_FILENAME.items():
+        print(f"\n{'='*60}\n{spec.name}  ({spec.path})\n{'='*60}")
 
-        # Step 1: register (or find existing by source filename)
-        existing = [
-            d for d in mgr.list_datasets()
-            if d.source_filename == os.path.basename(path)
-        ]
-        if existing:
-            ds = existing[0]
-            print(f"  reusing existing dataset {ds.dataset_id} (status={ds.status})")
-        else:
+        ds = _find_dataset(mgr, fname)
+        if ds is None:
+            if args.dry_run:
+                print(f"  [dry-run] would create dataset for {spec.name} "
+                      f"(currency={spec.currency} allow_subunit={spec.allow_subunit})")
+                summary.append({"name": spec.name, "dataset_id": "(would-create)",
+                                "documents": 0, "ingestion_ok": True,
+                                "reason": "dry-run: record not created"})
+                continue
             ds = mgr.create_dataset(
-                name=name,
-                description=desc,
-                source_filename=os.path.basename(path),
-                currency=currency,
-                allow_subunit=allow_subunit,
+                name=spec.name,
+                description=spec.description,
+                source_filename=fname,
+                file_path=spec.path,
+                currency=spec.currency,
+                allow_subunit=spec.allow_subunit,
             )
             print(f"  created dataset {ds.dataset_id}")
 
-        status = ds.status
+        # Dataset A is isolated: an ACTIVE A with valid metadata is
+        # skipped entirely (no new ingestion-history record, no staging
+        # index, no alias switch).
+        if fname == _DATASET_A_FILENAME and _validate_active(ds, spec):
+            print(f"  {ds.dataset_id} is ACTIVE with valid metadata; skipping ingestion")
+            summary.append({"name": spec.name, "dataset_id": ds.dataset_id,
+                            "documents": ds.document_count, "ingestion_ok": True,
+                            "reason": "already ACTIVE with valid metadata"})
+            continue
 
-        # F-061: gate profiling/mapping on dataset state.
-        # ACTIVE, INGESTING, and FAILED datasets already have a persisted
-        # column_mapping; re-profiling is unnecessary — reuse it.
-        if status in (DatasetStatus.ACTIVE, DatasetStatus.INGESTING, DatasetStatus.FAILED):
-            mapping_dict = ds.column_mapping or {}
-            if not mapping_dict:
-                print(f"  WARNING: dataset {ds.dataset_id} has no persisted column_mapping; "
-                      f"cannot re-ingest without a mapping. Run mapping resolution first.")
-                summary.append({"name": name, "dataset_id": ds.dataset_id,
-                                "documents": ds.document_count, "ingestion_ok": False,
-                                "reason": "no column_mapping"})
-                continue
-            from financial_mcp.schema.mapper import ColumnMapping
-            mapping = ColumnMapping.from_dict(mapping_dict)
-            print(f"  reusing persisted mapping for {ds.dataset_id}")
+        ds = _refresh_metadata(ds, spec, args.dry_run, mgr)
 
-        else:
-            # CREATED or VALIDATED: run profiling + auto-map
-            profile = profile_file(path)
-            print(f"  delimiter={profile.delimiter!r} rows={profile.row_count}")
-            mapping = auto_map(profile)
-            if not mapping.auto:
-                print(f"  AMBIGUOUS mapping — {len(mapping.issues)} issue(s):")
-                for issue in mapping.issues:
-                    print(f"    [{issue.issue}] {issue.detail}")
-                print("  Resolution required: provide explicit source->canonical mapping,")
-                print("  then call resolve_ambiguities() and retry.")
-                summary.append({"name": name, "dataset_id": ds.dataset_id,
-                                "documents": 0, "ingestion_ok": False,
-                                "reason": "ambiguous mapping"})
-                continue
+        if args.skip_ingest:
+            print(f"  [skip-ingest] metadata refreshed for {ds.dataset_id}; "
+                  f"not ingesting")
+            summary.append({"name": spec.name, "dataset_id": ds.dataset_id,
+                            "documents": 0, "ingestion_ok": True,
+                            "reason": "skip-ingest: metadata only"})
+            continue
 
-            print(f"  mapping: { {k:v for k,v in mapping.canonical_to_source.items() if v} }")
-
-            # Compute and persist capability profile
-            cap = compute_profile(ds.dataset_id, profile, mapping, allow_subunit=allow_subunit)
-            print(f"  capability tools:  { {k:v.status for k,v in cap.tools.items()} }")
-            print(f"  capability prompts:{ {k:v.status for k,v in cap.prompts.items()} }")
-
-            # Persist mapping + capability + allow_subunit on the dataset record
-            ds.column_mapping = mapping.to_dict()
-            ds.capability_profile = cap
-            ds.allow_subunit = allow_subunit
-            mgr.repo.update_dataset(ds)
-
-        # Step: transition lifecycle to a state that allows begin_ingestion.
-        # CREATED   -> VALIDATED -> INGESTING
-        # FAILED    -> VALIDATED -> INGESTING
-        # ACTIVE    -> INGESTING   (re-ingest)
-        # INGESTING: handle safely (see below)
-        if status in (DatasetStatus.CREATED, DatasetStatus.FAILED):
-            mgr.mark_validated(ds.dataset_id)
-        elif status == DatasetStatus.INGESTING:
-            last = _last_ingestion(mgr, ds.dataset_id)
-            if last is None:
-                print(f"  dataset is INGESTING with no ingestion record; "
-                      f"transitioning back to VALIDATED and re-running.")
-                mgr._transition(ds, DatasetStatus.VALIDATED)
-            else:
-                print(f"  dataset is INGESTING; last ingestion record: "
-                      f"id={last.ingestion_id} status={last.status} "
-                      f"staging={last.staging_index!r} docs={last.document_count}")
-                if last.status == "in_progress":
-                    print(f"  A prior ingestion is still in progress "
-                          f"(ingestion_id={last.ingestion_id}). "
-                          f"Inspect Elasticsearch alias "
-                          f"financial-{ds.dataset_id}-active and either:")
-                    print(f"    1. Wait for the in-flight run to finish, or")
-                    print(f"    2. Call rollback_alias() to restore the previous index, "
-                          f"then re-run this script.")
-                    summary.append({"name": name, "dataset_id": ds.dataset_id,
-                                    "documents": last.document_count, "ingestion_ok": False,
-                                    "reason": "ingestion in progress — inspect before re-running"})
-                    continue
-                elif last.status == "completed":
-                    print(f"  Last ingestion completed successfully. Re-running to refresh.")
-                elif last.status == "failed":
-                    print(f"  Last ingestion failed: {last.error_message!r}. Re-running.")
-                # INGESTING -> VALIDATED is legal
-                mgr._transition(ds, DatasetStatus.VALIDATED)
-        # ACTIVE and VALIDATED fall through to begin_ingestion directly
-
-        # Step: begin ingestion
-        print(f"  ingesting into alias financial-{ds.dataset_id}-active ...")
-        with open(path, "rb") as _f:
-            file_hash = hashlib.sha256(_f.read()).hexdigest()
-        ing_id = mgr.begin_ingestion(
-            ds.dataset_id,
-            source_filename=os.path.basename(path),
-            file_hash=file_hash,
-            staging_index="",
-            previous_index=None,
-            document_count=0,
-        )
-        result = ingest_dataset_csv(
-            path,
-            ds.dataset_id,
-            mapping=mapping,
-            currency=currency,
-            allow_subunit=allow_subunit,
-        )
-        if result.error:
-            print(f"  INGESTION FAILED: {result.error}")
-            mgr.complete_ingestion(
-                ds.dataset_id,
-                ingestion_id=ing_id,
-                success=False,
-                error=result.error,
-            )
-        else:
-            print(f"  OK: indexed={result.indexed_docs} staging={result.staging_index} "
-                  f"alias=financial-{ds.dataset_id}-active")
-            mgr.complete_ingestion(
-                ds.dataset_id,
-                ingestion_id=ing_id,
-                success=True,
-                active_index=result.staging_index,
-                active_alias=f"financial-{ds.dataset_id}-active",
-                doc_count=result.indexed_docs,
-            )
-
-        summary.append({
-            "name": name,
-            "dataset_id": ds.dataset_id,
-            "documents": result.indexed_docs if not result.error else 0,
-            "ingestion_ok": not result.error,
-        })
+        ok = _ingest_one(mgr, ds, spec, args.dry_run)
+        summary.append({"name": spec.name, "dataset_id": ds.dataset_id,
+                        "documents": 0, "ingestion_ok": ok})
 
     print(f"\n{'='*60}\nSUMMARY\n{'='*60}")
     for s in summary:

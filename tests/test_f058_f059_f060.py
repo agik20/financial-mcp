@@ -8,6 +8,7 @@ F-060  One authoritative post-ingestion capability recomputation flow;
        ingestion success and capability-update outcome are reported
        separately.
 """
+from tests.dataset_fixture import persist_dataset_fixture
 
 import json
 
@@ -32,6 +33,9 @@ def _disable_capability_guard(monkeypatch):
 
     monkeypatch.setattr(cg, "check_tool_capability", lambda did, tool: None)
     monkeypatch.setattr(txn_mod, "check_tool_capability", lambda did, tool: None)
+    # Phase 6.1.1: bypass registry existence check for synthetic IDs;
+    # see tests/test_dataset_isolation.py for the real enforcement tests.
+    monkeypatch.setattr(txn_mod, "require_dataset", lambda did, tool: None)
 
 
 # ---------------------------------------------------------------------------
@@ -247,11 +251,15 @@ def _run_success_stub(monkeypatch, tmp_path, db_path, ds, es_client,
     recompute_calls = {"count": 0}
     orig = mgr.recompute_capabilities
 
-    def _tracked(did, signed_coverage=None):
+    def _tracked(did, signed_coverage=None, transaction_month_coverage=None):
         recompute_calls["count"] += 1
         if recompute_side_effect is not None:
             raise recompute_side_effect
-        return orig(did, signed_coverage=signed_coverage)
+        return orig(
+            did,
+            signed_coverage=signed_coverage,
+            transaction_month_coverage=transaction_month_coverage,
+        )
 
     monkeypatch.setattr(mgr, "recompute_capabilities", _tracked)
     monkeypatch.setattr(mod, "_dataset_manager", lambda: mgr)
@@ -280,7 +288,7 @@ def _make_dataset(tmp_path, allow_subunit=True, currency="USD",
     )
     if active_alias:
         ds.active_alias = active_alias
-        mgr.update_dataset(ds)
+        persist_dataset_fixture(mgr.repo, ds)
     return db, ds
 
 
@@ -391,7 +399,7 @@ class TestPersistedConfigPropagation:
 
         seen = {}
 
-        def fake_run_ingest(data_path, *, dataset_id=None, allow_subunit=None):
+        def fake_run_ingest(data_path, *, dataset_id=None, allow_subunit=None, **kw):
             seen["allow_subunit"] = allow_subunit
             return mod.IngestResult()
 
@@ -549,7 +557,7 @@ class TestTxCountVsCashflowTxCount:
         )]
         result, _ = await self._run(
             mcp, monkeypatch, buckets,
-            QueryTransactionParams(aggregation="daily"),
+            QueryTransactionParams(dataset_id='ds_test', aggregation="daily"),
         )
         row = result["data"][0]
         assert row["tx_count"] == 12
@@ -568,7 +576,7 @@ class TestTxCountVsCashflowTxCount:
         )]
         result, _ = await self._run(
             mcp, monkeypatch, buckets,
-            QueryTransactionParams(aggregation="daily", type="Transfer"),
+            QueryTransactionParams(dataset_id='ds_test', aggregation="daily", type="Transfer"),
         )
         row = result["data"][0]
         assert row["tx_count"] == 7, (
@@ -589,7 +597,7 @@ class TestTxCountVsCashflowTxCount:
         )]
         result, _ = await self._run(
             mcp, monkeypatch, buckets,
-            QueryTransactionParams(aggregation="daily", type="Income"),
+            QueryTransactionParams(dataset_id='ds_test', aggregation="daily", type="Income"),
         )
         row = result["data"][0]
         assert row["tx_count"] == 5
@@ -607,7 +615,7 @@ class TestTxCountVsCashflowTxCount:
         )]
         result, _ = await self._run(
             mcp, monkeypatch, buckets,
-            QueryTransactionParams(aggregation="daily", type="Expense"),
+            QueryTransactionParams(dataset_id='ds_test', aggregation="daily", type="Expense"),
         )
         row = result["data"][0]
         assert row["tx_count"] == 4
@@ -627,7 +635,7 @@ class TestTxCountVsCashflowTxCount:
         )]
         result, _ = await self._run(
             mcp, monkeypatch, buckets,
-            QueryTransactionParams(aggregation="daily"),
+            QueryTransactionParams(dataset_id='ds_test', aggregation="daily"),
         )
         row = result["data"][0]
         assert row["total_income"] == 500
@@ -649,7 +657,7 @@ class TestTxCountVsCashflowTxCount:
         )]
         result, _ = await self._run(
             mcp, monkeypatch, buckets,
-            QueryTransactionParams(aggregation="daily"),
+            QueryTransactionParams(dataset_id='ds_test', aggregation="daily"),
         )
         row = result["data"][0]
         assert row["tx_count"] == 9
@@ -678,7 +686,7 @@ class TestTxCountVsCashflowTxCount:
             )]
             result, _ = await self._run(
                 mcp, monkeypatch, buckets,
-                QueryTransactionParams(aggregation="daily"),
+                QueryTransactionParams(dataset_id='ds_test', aggregation="daily"),
             )
             row = result["data"][0]
             assert row["tx_count"] == 9, label
@@ -701,7 +709,7 @@ class TestTxCountVsCashflowTxCount:
         )]
         result, _ = await self._run(
             mcp, monkeypatch, buckets,
-            QueryTransactionParams(aggregation="daily"),
+            QueryTransactionParams(dataset_id='ds_test', aggregation="daily"),
         )
         row = result["data"][0]
         assert row["tx_count"] == 9
@@ -902,16 +910,19 @@ class TestCapabilityRecomputationLifecycle:
         )
         assert result.success is True
         assert result.metadata_persistence == "ok"
-        # Now prove the failure path: mark_active raising must not fail
-        # the ingestion and must surface in the result.
+        # Now prove the failure path: the metadata write raising must not
+        # fail the ingestion and must surface in the result.  Phase 6.3:
+        # the success path persists via finish_ingestion_success ->
+        # repo.conditional_activate (never mark_active), so that is the
+        # seam to make fail.
         (tmp_path / "db2").mkdir()
         db2, ds2 = _make_dataset(tmp_path / "db2", allow_subunit=True)
         mgr2 = DatasetManager(db_path=db2)
 
-        def _boom(did, active_index="", active_alias="", doc_count=0):
+        def _boom(dataset_id, **kwargs):
             raise RuntimeError("sqlite database is locked")
 
-        monkeypatch.setattr(mgr2, "mark_active", _boom)
+        monkeypatch.setattr(mgr2.repo, "conditional_activate", _boom)
         monkeypatch.setattr(mod, "_dataset_manager", lambda: mgr2)
         es2 = FakeESClient()
         monkeypatch.setattr(mod, "create_es_client", lambda: es2)
@@ -966,14 +977,16 @@ class TestCapabilityRecomputationLifecycle:
         assert result.capability_recomputation is None
         assert result.config_resolution is None
 
-    def test_failed_preflight_does_not_update_metadata(
+    def test_failed_preflight_records_failed_attempt(
         self, tmp_path, monkeypatch
     ):
         """A preflight failure on a freshly created dataset (empty
-        active_alias, status=CREATED) must not mark it active: the
+        active_alias, status=CREATED) must never mark it active.  The
         persisted config is still resolved (allow_subunit=True selects the
-        flexible preflight), the dataset stays CREATED, and metadata and
-        recomputation outcomes stay unset."""
+        flexible preflight); Phase 6.3 opens the durable ingestion record
+        before preflight, so the failure is recorded terminally: the
+        record closes as failed, the dataset goes INGESTING -> FAILED, and
+        recomputation stays unset."""
         import financial_mcp.ingest as mod
         import financial_mcp.es_client as ec
 
@@ -991,11 +1004,17 @@ class TestCapabilityRecomputationLifecycle:
         assert result.success is False
         assert "preflight" in (result.error or "")
         assert result.config_resolution is not None
-        assert result.metadata_persistence is None
+        # Phase 6.3: the attempt is durably recorded (record closed as
+        # failed + dataset INGESTING -> FAILED); "ok" is the terminal-
+        # resolution outcome, not a claim that ingestion succeeded.
+        assert result.metadata_persistence == "ok"
+        assert result.ingestion_id is not None
         assert result.capability_recomputation is None
         reloaded = mgr.get_dataset(ds.dataset_id)
-        assert reloaded.status == "created"
+        assert reloaded.status == "failed"
         assert reloaded.active_alias is None
+        history = mgr.ingestion_history(ds.dataset_id)
+        assert history[0].status == "failed"
 
     def test_failed_preflight_does_not_recompute(self, tmp_path, monkeypatch):
         """A preflight failure never reaches the recomputation step."""

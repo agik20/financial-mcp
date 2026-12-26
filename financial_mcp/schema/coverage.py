@@ -12,6 +12,15 @@ The result feeds
 *signed_coverage* so the "signed_amount" capability means "Income and
 Expense rows have complete signed_amount values", independent of
 Transfer representation.
+
+Phase 6.2.3.1 — field-set provenance
+------------------------------------
+This module reads ``type`` and ``signed_amount`` from converted
+documents.  The full 12-key document schema is defined once in
+:data:`financial_mcp.es_client.CANONICAL_ALL_FIELDS`; the source-side
+mappable field set is defined in
+:data:`financial_mcp.schema.capability.SOURCE_CANONICAL_ALL`.  No
+private field-set copies are maintained in this module.
 """
 
 from typing import Any, Dict, List, Optional
@@ -91,3 +100,56 @@ def signed_coverage_is_complete(coverage: Optional[Dict[str, str]]) -> bool:
         coverage.get("Income") == "all"
         and coverage.get("Expense") == "all"
     )
+
+
+# ---------------------------------------------------------------------------
+# Phase 6.2.2 — transaction month coverage
+# ---------------------------------------------------------------------------
+
+import re as _re
+
+#: Strict YYYY-MM-DD; matches the canonical transaction_date format
+#: enforced by validate_date() in es_client.py.
+_MONTH_DAY_RE = _re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+
+
+def compute_transaction_month_coverage(
+    docs: List[Dict[str, Any]],
+) -> List[str]:
+    """Extract the sorted list of distinct ``YYYY-MM`` months present in
+    the *docs* canonical ``transaction_date`` values.
+
+    Args:
+        docs: Converted canonical documents (the same list that is
+            validated and bulk-indexed into the dataset's ES index).
+            Each doc must have a ``"transaction_date"`` key with a
+            strict ``YYYY-MM-DD`` string.  Malformed values are skipped
+            (the strict validator would have rejected them upstream;
+            this function is defensive).
+
+    Returns:
+        A sorted, deduplicated list of ``"YYYY-MM"`` strings.
+        An empty list means the computation ran and found no valid
+        dates (a dataset with zero rows, or all dates malformed —
+        the latter is impossible after the strict validator).
+
+        The "unknown / uncomputed" state is represented by the caller's
+        field being ``None`` (the producer was never called), NOT by an
+        empty list.  This function always returns a list; it never
+        returns ``None``.
+
+    The result is deterministic: the same input always produces the
+    same output.
+    """
+    months: set = set()
+    for doc in docs:
+        raw = doc.get("transaction_date")
+        if not isinstance(raw, str):
+            continue
+        m = _MONTH_DAY_RE.fullmatch(raw)
+        if m:
+            year, mon = m.group(1), m.group(2)
+            # Defensive: validate month is 01-12
+            if 1 <= int(mon) <= 12:
+                months.add(f"{year}-{mon}")
+    return sorted(months)

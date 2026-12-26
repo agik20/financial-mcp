@@ -1,0 +1,11 @@
+Date;Mode;Category;Subcategory;Note;Amount;Income/Expense
+2026-01-01;Wallet;Food;Dining;Lunch;35000;Expense
+2026-01-02;Bank;Salary;Income;Paycheck;15000000;Income
+2026-01-03;Wallet;Transport;Taxi;Ride;25000;Expense
+2026-01-04;Bank;Housing;Rent;Monthly rent;2500000;Expense
+2026-01-05;Wallet;Food;Groceries;Market;125000;Expense
+2026-01-06;Bank;Income;Freelance;Project payment;500000;Income
+2026-01-07;Wallet;Health;Pharmacy;Medicine;45000;Expense
+2026-01-08;Bank;Utilities;Electricity;Power bill;325000;Expense
+2026-01-09;Wallet;Food;Dining;Dinner;42000;Expense
+2026-01-10;Wallet;Food;Dining;Invalid amount;#VALUE!;Expense

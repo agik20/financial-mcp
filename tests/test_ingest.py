@@ -2121,8 +2121,18 @@ class TestCliAllowSubunitFlag:
     def test_csv_omitted_flag_no_dataset_defaults_false(self, monkeypatch):
         seen: dict = {}
         self._patch_pipelines(monkeypatch, seen)
-        monkeypatch.setattr("sys.argv", ["x", "--csv", "--data-path", "f.csv"])
+        # Phase 4 guard: dataset-less ingestion into the global alias is
+        # blocked when the dataset registry already contains records.
+        # Bypass the guard for this test (it is testing the F-058
+        # allow_subunit default, not the guard itself).
         import financial_mcp.ingest as mod
+        from financial_mcp.datasets.manager import DatasetManager
+        monkeypatch.setattr(
+            "financial_mcp.datasets.manager.DatasetManager",
+            lambda db_path="": DatasetManager(db_path=":memory:"),
+        )
+        monkeypatch.setattr("sys.argv", ["x", "--csv", "--data-path", "f.csv",
+                                         "--force-global-alias"])
         mod.main()
         assert seen["csv"]["allow_subunit"] is False
 
@@ -2146,6 +2156,112 @@ class TestCliAllowSubunitFlag:
         import financial_mcp.ingest as mod
         mod.main()
         assert seen["run"]["allow_subunit"] is None
+
+
+class TestGlobalAliasWriteGuard:
+    """Phase 4: dataset-less CLI ingestion is blocked when a dataset
+    registry already contains at least one non-deleted dataset;
+    --force-global-alias or passing --dataset-id bypasses the guard."""
+
+    def test_blocked_when_dataset_exists(self, tmp_path, monkeypatch, capsys):
+        import financial_mcp.ingest as mod
+        from financial_mcp.datasets.manager import DatasetManager
+        db = str(tmp_path / "reg.sqlite3")
+        mgr = DatasetManager(db_path=db)
+        mgr.create_dataset(name="test", description="t",
+                           source_filename="t.csv", file_path="t.csv",
+                           currency="IDR")
+        mgr.repo.close()
+        monkeypatch.setattr(
+            "financial_mcp.datasets.manager.DatasetManager",
+            lambda db_path="": DatasetManager(db_path=db),
+        )
+        seen = {}
+        def fake_run(path, *, dataset_id=None, allow_subunit=None):
+            seen["run"] = True
+            r = mod.IngestResult()
+            r.success = True
+            return r
+        monkeypatch.setattr(mod, "run_ingest", fake_run)
+
+        monkeypatch.setattr("sys.argv", ["x", "--data-path", "f.json"])
+        with pytest.raises(SystemExit):
+            mod.main()
+        assert "run" not in seen  # run_ingest never called
+
+    def test_allowed_with_dataset_id(self, tmp_path, monkeypatch, capsys):
+        import financial_mcp.ingest as mod
+        from financial_mcp.datasets.manager import DatasetManager
+        db = str(tmp_path / "reg.sqlite3")
+        mgr = DatasetManager(db_path=db)
+        mgr.create_dataset(name="test", description="t",
+                           source_filename="t.csv", file_path="t.csv",
+                           currency="IDR")
+        mgr.repo.close()
+        monkeypatch.setattr(
+            "financial_mcp.datasets.manager.DatasetManager",
+            lambda db_path="": DatasetManager(db_path=db),
+        )
+        seen = {}
+        def fake_run(path, *, dataset_id=None, allow_subunit=None):
+            seen["run"] = {"dataset_id": dataset_id}
+            r = mod.IngestResult()
+            r.success = True
+            return r
+        monkeypatch.setattr(mod, "run_ingest", fake_run)
+
+        monkeypatch.setattr("sys.argv", ["x", "--dataset-id", "ds_x",
+                                         "--data-path", "f.json"])
+        mod.main()
+        assert seen["run"]["dataset_id"] == "ds_x"
+
+    def test_allowed_when_registry_empty(self, tmp_path, monkeypatch, capsys):
+        import financial_mcp.ingest as mod
+        from financial_mcp.datasets.manager import DatasetManager
+        db = str(tmp_path / "reg.sqlite3")
+        mgr = DatasetManager(db_path=db)
+        mgr.repo.close()
+        monkeypatch.setattr(
+            "financial_mcp.datasets.manager.DatasetManager",
+            lambda db_path="": DatasetManager(db_path=db),
+        )
+        seen = {}
+        def fake_run(path, *, dataset_id=None, allow_subunit=None):
+            seen["run"] = True
+            r = mod.IngestResult()
+            r.success = True
+            return r
+        monkeypatch.setattr(mod, "run_ingest", fake_run)
+
+        monkeypatch.setattr("sys.argv", ["x", "--data-path", "f.json"])
+        mod.main()
+        assert seen.get("run") is True
+
+    def test_force_global_alias_bypasses_guard(self, tmp_path, monkeypatch, capsys):
+        import financial_mcp.ingest as mod
+        from financial_mcp.datasets.manager import DatasetManager
+        db = str(tmp_path / "reg.sqlite3")
+        mgr = DatasetManager(db_path=db)
+        mgr.create_dataset(name="test", description="t",
+                           source_filename="t.csv", file_path="t.csv",
+                           currency="IDR")
+        mgr.repo.close()
+        monkeypatch.setattr(
+            "financial_mcp.datasets.manager.DatasetManager",
+            lambda db_path="": DatasetManager(db_path=db),
+        )
+        seen = {}
+        def fake_run(path, *, dataset_id=None, allow_subunit=None):
+            seen["run"] = True
+            r = mod.IngestResult()
+            r.success = True
+            return r
+        monkeypatch.setattr(mod, "run_ingest", fake_run)
+
+        monkeypatch.setattr("sys.argv", ["x", "--data-path", "f.json",
+                                         "--force-global-alias"])
+        mod.main()
+        assert seen.get("run") is True
 
 
 if __name__ == "__main__":

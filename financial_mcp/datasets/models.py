@@ -1,9 +1,9 @@
 """Pydantic models for dataset metadata and capability profiles."""
 
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 # ---------------------------------------------------------------------------
@@ -45,6 +45,20 @@ class CapabilityProfile(BaseModel):
 
     Stored as JSON in SQLite; describes which tools/prompts are usable
     given the fields actually available and their quality.
+
+    Coverage state model (Phase 6.2.4, Defect A):
+
+    ============== ==================== ===============================
+    State          coverage_computed    transaction_month_coverage
+    ============== ==================== ===============================
+    UNKNOWN        False                [] (default)
+    CONFIRMED_EMPTY True                []
+    KNOWN          True                 ["2025-01", "2025-02", ...]
+    ============== ==================== ===============================
+
+    Backward compatibility: profiles persisted before ``coverage_computed``
+    existed deserialise with ``coverage_computed=False`` → UNKNOWN, which
+    never emits a no-data warning (we do not know, so we do not claim).
     """
 
     dataset_id: str
@@ -52,8 +66,59 @@ class CapabilityProfile(BaseModel):
     missing_fields: List[str] = Field(default_factory=list)
     tools: Dict[str, CapabilityStatus] = Field(default_factory=dict)
     prompts: Dict[str, CapabilityStatus] = Field(default_factory=dict)
+    # L3: list of "YYYY-MM" month strings present in transaction data.
+    # Used by monthly_report to warn about months with no data.
+    # Backward-compatible: profiles created before this field was added
+    # deserialise to an empty list (no coverage data).
+    transaction_month_coverage: List[str] = Field(default_factory=list)
+    # Phase 6.2.4 (Defect A): explicit computed-state for the coverage
+    # list.  False = UNKNOWN (producer never ran / legacy profile);
+    # True = the producer ran and transaction_month_coverage is
+    # authoritative (CONFIRMED_EMPTY when empty, KNOWN when non-empty).
+    coverage_computed: bool = False
     computed_at: str = ""
     notes: str = ""
+
+    @model_validator(mode="after")
+    def _validate_field_partition(self) -> "CapabilityProfile":
+        """Enforce the canonical field partition (Phase 6.2.4, Defect B).
+
+        Invariants, checked against the authoritative
+        :data:`~financial_mcp.schema.capability.SOURCE_CANONICAL_ALL`
+        (imported lazily to avoid a circular import):
+
+        1. ``available_fields`` ⊆ canonical and ``missing_fields`` ⊆ canonical
+        2. ``available_fields`` ∩ ``missing_fields`` = ∅
+        3. ``available_fields`` ∪ ``missing_fields`` = canonical
+
+        Violations raise :class:`pydantic.ValidationError` at the model
+        boundary — the profile is never silently coerced.
+        """
+        from financial_mcp.schema.capability import SOURCE_CANONICAL_ALL
+
+        canonical = frozenset(SOURCE_CANONICAL_ALL)
+        available = set(self.available_fields)
+        missing = set(self.missing_fields)
+
+        unknown = (available | missing) - canonical
+        if unknown:
+            raise ValueError(
+                "capability profile contains unknown canonical fields: "
+                f"{sorted(unknown)}"
+            )
+        overlap = available & missing
+        if overlap:
+            raise ValueError(
+                "available_fields and missing_fields overlap: "
+                f"{sorted(overlap)}"
+            )
+        union_gap = canonical - (available | missing)
+        if union_gap:
+            raise ValueError(
+                "available_fields ∪ missing_fields does not cover the "
+                f"canonical field set; missing: {sorted(union_gap)}"
+            )
+        return self
 
     def tool_status(self, tool_name: str) -> CapabilityStatus:
         return self.tools.get(tool_name, CapabilityStatus(status="unsupported", reason="not evaluated"))
@@ -92,6 +157,11 @@ class Dataset(BaseModel):
     #: "decimal" hints are rejected unless this flag is set.
     allow_subunit: bool = False
     column_mapping: Dict[str, Any] = Field(default_factory=dict)
+    #: F4 fix: source column name -> profiler value_type_hint (e.g. "numeric",
+    #: "date", "decimal", "unknown") captured at first profiling.  Used by
+    #: recompute_capabilities so the decimal type-hint gate works on live
+    #: recomputation paths, where no CSV file is re-profiled.
+    value_type_hints: Dict[str, str] = Field(default_factory=dict)
     capability_profile: Optional[CapabilityProfile] = None
 
     # Elasticsearch state
@@ -125,8 +195,24 @@ class IngestionRecord(BaseModel):
     file_hash: str = ""
     staging_index: str = ""
     previous_index: Optional[str] = None
+    previous_alias: Optional[str] = None
+    previous_document_count: int = 0
+    previous_status: str = ""
     document_count: int = 0
     status: str = "in_progress"  # in_progress | completed | failed
     error_message: Optional[str] = None
+    capability_status: Literal[
+        "pending", "completed", "failed", "not_required"
+    ] = "not_required"
+    capability_error: Optional[str] = None
     created_at: str = ""
     completed_at: Optional[str] = None
+
+
+class IngestionStartSnapshot(BaseModel):
+    """Dataset state captured inside the transaction that starts ingestion."""
+
+    status: str
+    active_index: Optional[str] = None
+    active_alias: Optional[str] = None
+    document_count: int = 0

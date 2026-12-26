@@ -25,14 +25,15 @@ class TestCoerceMonetaryAccepts:
 
     def test_accepts_last_safe_integer_as_float(self):
         v = float(2 ** 53 - 1)
-        assert coerce_monetary(v, "f") == 2 ** 53 - 1
-        assert isinstance(coerce_monetary(v, "f"), int)
+        result = coerce_monetary(v, "f")
+        assert result == 2 ** 53 - 1
+        assert isinstance(result, float)
 
     @pytest.mark.parametrize("value", [0.0, 1.0, 42.0, 84_218_175.0, -7.0])
     def test_accepts_integral_floats_in_range(self, value):
         result = coerce_monetary(value, "f")
-        assert result == int(value)
-        assert isinstance(result, int)
+        assert result == value
+        assert isinstance(result, float)
 
 
 class TestCoerceMonetaryRejects:
@@ -42,9 +43,30 @@ class TestCoerceMonetaryRejects:
             coerce_monetary(value, "f")
 
     @pytest.mark.parametrize("value", [0.5, 1.5, 20000.333, -0.0001, 123.456])
-    def test_rejects_fractional_floats(self, value):
-        with pytest.raises(MonetaryCoercionError):
-            coerce_monetary(value, "f")
+    def test_accepts_fractional_floats_in_range(self, value):
+        """Sub-unit datasets (scaled_float) legitimately produce fractional
+        monetary sums.  Finite floats within the 2**53 magnitude boundary
+        are accepted and returned unchanged."""
+        result = coerce_monetary(value, "f")
+        assert result == value
+        assert isinstance(result, float)
+
+    def test_accepts_sub_unit_dataset_total(self):
+        """Phase 5 regression: 2063287.96 IDR must pass through unmodified."""
+        result = coerce_monetary(2063287.96, "f")
+        assert result == 2063287.96
+        assert isinstance(result, float)
+
+    def test_accepts_negative_fractional_floats(self):
+        """Negative fractional values (e.g. net cash flow) must be accepted."""
+        result = coerce_monetary(-1488.50, "f")
+        assert result == -1488.50
+        assert isinstance(result, float)
+
+    def test_accepts_zero_float(self):
+        result = coerce_monetary(0.0, "f")
+        assert result == 0.0
+        assert isinstance(result, float)
 
     @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
     def test_rejects_non_finite_floats(self, value):
@@ -77,11 +99,10 @@ class TestCoerceMonetaryExceptionContract:
 
     def test_exception_message_has_no_value(self):
         with pytest.raises(MonetaryCoercionError) as exc_info:
-            coerce_monetary(999_999.5, "grand_total")
+            coerce_monetary(float("nan"), "grand_total")
         message = str(exc_info.value)
-        assert "999999" not in message
-        assert "999_999" not in message
-        assert "999999.5" not in message
+        assert "nan" not in message
+        assert "NaN" not in message
         assert message == "grand_total"
 
     def test_exception_does_not_retain_rejected_value(self):
@@ -164,6 +185,29 @@ class TestHalfEvenDiv:
         result = half_even_div(2 ** 53 - 1, 3)
         assert math.isfinite(result)
 
+    @pytest.mark.parametrize(
+        "num,den,expected",
+        [
+            (2063287.96, 100, 20633),
+            (9388889.0, 10, 938889),
+            (14735078.0, 120, 122792),
+            (-4.5, 2, -2),
+            (0.0, 5, 0),
+            (1.5, 2, 1),
+            (3.5, 2, 2),
+        ],
+    )
+    def test_float_numerators(self, num, den, expected):
+        """Sub-unit dataset monetary sums arrive as floats; half_even_div
+        must round the float to the nearest integer before the integer
+        quotient, and the result must be an int."""
+        result = half_even_div(num, den)
+        assert result == expected
+        assert isinstance(result, int)
+
+    def test_float_numerator_rejects_bool(self):
+        with pytest.raises(ValueError):
+            half_even_div(True, 2)
 
 class TestCoerceCountAccepts:
     @pytest.mark.parametrize("value", [0, 1, 42, 1_000_000, 10**20])

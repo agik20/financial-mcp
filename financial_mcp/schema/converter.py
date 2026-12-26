@@ -4,7 +4,7 @@ Reads a source CSV using a persisted :class:`ColumnMapping`, normalizes each
 row into the canonical transaction schema, and returns a list of docs ready
 for Elasticsearch bulk indexing.
 
-Key differences from the legacy :mod:`financial_mcp.converter`:
+Key differences from the legacy CSV converter:
 
 - Column names are resolved via the mapping, not hardcoded.
 - Missing optional canonical fields are set to ``None`` (never a fabricated
@@ -13,7 +13,9 @@ Key differences from the legacy :mod:`financial_mcp.converter`:
   explicit ID column, using :func:`financial_mcp.schema.normalizer.
   generate_transaction_id`.
 - Amounts preserve sub-unit precision when the dataset declares
-  ``allow_subunit``; otherwise they are quantized to whole currency units.
+  ``allow_subunit``; otherwise they are quantized to whole currency
+  units, rounding .5 ties **up** (``ROUND_HALF_UP``, matching the documented
+  IDR whole-unit contract).
 """
 
 import csv

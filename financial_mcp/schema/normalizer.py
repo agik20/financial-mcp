@@ -12,7 +12,7 @@ Normalization rules are applied in order and each step is pure (no I/O):
 import hashlib
 import re
 from datetime import datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Dict, Optional, Tuple
 
 # ---------------------------------------------------------------------------
@@ -101,8 +101,14 @@ def normalize_amount(
             s = s.replace(",", "")          # thousands separator
     elif "." in s:
         parts = s.split(".")
-        if len(parts) >= 3 and all(len(p) == 3 for p in parts[1:]):
-            s = s.replace(".", "")          # Indonesian thousands dots
+        # Indonesian thousands dots: "1.000" / "1.000.000" (2+ dot-groups of
+        # exactly 3 digits) -> strip separators.  Distinguishes from a
+        # decimal fraction "15907.28" (a non-3-digit fractional part).
+        # (Legacy clean_currency treats any "X.YYY" group as thousands;
+        # a 2-group "1.5" decimal-fraction input is a format the legacy
+        # converter never documented, so the stricter rule is safe.)
+        if len(parts) >= 2 and all(len(p) == 3 for p in parts[1:]):
+            s = s.replace(".", "")
         # else: "15907.28" -> keep as decimal
 
     try:
@@ -114,7 +120,7 @@ def normalize_amount(
         d = -d
 
     if not allow_subunit:
-        d = d.quantize(Decimal("1"))
+        d = d.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
     return abs(d)
 
 
@@ -145,14 +151,14 @@ def normalize_signed_amount(
             s = s.replace(",", "")
     elif "." in s:
         parts = s.split(".")
-        if len(parts) >= 3 and all(len(p) == 3 for p in parts[1:]):
+        if len(parts) >= 2 and all(len(p) == 3 for p in parts[1:]):
             s = s.replace(".", "")
     try:
         d = Decimal(s)
     except InvalidOperation:
         raise ValueError(f"unparseable signed amount: {value!r}")
     if not allow_subunit:
-        d = d.quantize(Decimal("1"))
+        d = d.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
     return -d if neg and d > 0 else d
 
 

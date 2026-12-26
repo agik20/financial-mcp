@@ -12,7 +12,11 @@ from financial_mcp.es_client import (
     dataset_alias,
 )
 from financial_mcp.models import QueryTransactionParams
-from financial_mcp.tools.capability_guard import check_tool_capability, guard_response
+from financial_mcp.tools.capability_guard import (
+    check_tool_capability,
+    guard_response,
+    require_dataset,
+)
 from financial_mcp.tools.money import (
     MonetaryCoercionError,
     coerce_count,
@@ -21,12 +25,16 @@ from financial_mcp.tools.money import (
 )
 
 
-_GLOBAL_ALIAS = "financial-transactions-active"
-
-
 def _resolve_alias(dataset_id: Optional[str]) -> str:
-    """Return the ES alias to query for *dataset_id* (or global when None)."""
-    return dataset_alias(dataset_id) if dataset_id else _GLOBAL_ALIAS
+    """Return the ES alias to query for *dataset_id*.
+
+    Phase 6.1.1: there is no global-alias fallback.  *dataset_id* must
+    already have passed :func:`require_dataset`; an invalid value raises
+    instead of silently routing to another alias.
+    """
+    if not dataset_id:
+        raise ValueError("dataset_id is required (no global alias fallback)")
+    return dataset_alias(dataset_id)
 
 
 def _parse_es_total(hits_total: Any) -> Tuple[int, str]:
@@ -80,19 +88,23 @@ def register_transaction_tools(mcp: FastMCP) -> None:
         """Get the most recent 50 financial transactions from a dataset.
 
         Args:
-            dataset_id: The dataset to query.  When empty the global
-                alias is used (single-dataset deployments).  Multi-dataset
-                deployments must always pass an explicit dataset_id.
+            dataset_id: The dataset to query.  An explicit, valid
+                dataset ID is required (Phase 6.1.1); empty or unknown
+                values are rejected and no global alias is used.  Use
+                list_datasets to discover available dataset IDs.
 
         Returns:
             A JSON string containing the total record count, the number
             of records returned, and the list of transaction objects.
         """
+        required = require_dataset(dataset_id, "get_all_transactions")
+        if required is not None:
+            return json.dumps(required, indent=2, ensure_ascii=False)
         guard = check_tool_capability(dataset_id, "get_all_transactions")
         if guard is not None and guard.get("status") == "unsupported":
             return guard_response(guard, dataset_id) or ""
         partial_guard = guard  # non-None and partial → merge into response
-        alias = _resolve_alias(dataset_id or None)
+        alias = _resolve_alias(dataset_id)
         query: Dict[str, Any] = {
             "size": 50,
             "sort": [{"transaction_date": {"order": "desc"}}],
@@ -176,6 +188,9 @@ def register_transaction_tools(mcp: FastMCP) -> None:
             A JSON string.  When ``params.aggregation`` is set the result
             contains time-series buckets; otherwise it contains raw records.
         """
+        required = require_dataset(params.dataset_id, "query_transactions")
+        if required is not None:
+            return json.dumps(required, indent=2, ensure_ascii=False)
         guard = check_tool_capability(params.dataset_id or "", "query_transactions")
         if guard is not None and guard.get("status") == "unsupported":
             return guard_response(guard, params.dataset_id or "") or ""
