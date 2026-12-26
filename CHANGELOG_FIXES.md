@@ -2,6 +2,12 @@
 
 Terbaru di atas, terlama di bawah.
 
+### Fix #63 — Phase 6.3 final audit: require dataset IDs for MCP prompts
+
+| Tanggal | File | Masalah | Akar | Fix | Verifikasi | Pelajaran | Log Keyword | Deploy |
+|---------|------|---------|------|-----|------------|-----------|-------------|--------|
+| 2026-12-26 | `financial_mcp/server.py`, `financial_mcp/tools/capability_guard.py`, MCP prompt tests, `docs/PHASE_6_3_FINAL_INTEGRATION_AUDIT_PROMPT_DATASET_ID.md` (baru) | P2: monthly, spending, and cashflow prompts accepted an empty dataset ID and generated unscoped query instructions. | `check_prompt_capability()` bypassed `require_dataset()` for falsey IDs; all prompt signatures defaulted `dataset_id` to an empty string. | Removed the bypass, made `dataset_id` required in each FastMCP prompt schema, and always include the validated ID in generated query instructions. Added FastMCP coverage for missing, empty, malformed, unknown, and valid IDs for every prompt; retained branch-aware and month-coverage checks. No legacy global ingestion behavior changed. | Focused MCP prompt/interface tests → **54 passed**; full pytest → **1087 passed**, 1 existing AnyIO deprecation warning; full CI mypy scope → Success, 25 files; `git diff --check` → clean. | Prompts must share the query tools' explicit registry validation; conditional arguments must not silently recreate the global alias path. | Phase 6.3 final audit, required dataset_id, prompt guard, FastMCP, 1087 passed | n/a (not merged) |
+
 ### Fix #62 — Phase 6.3.9: deterministic CI CSV fixtures
 
 | Tanggal | File | Masalah | Akar | Fix | Verifikasi | Pelajaran | Log Keyword | Deploy |

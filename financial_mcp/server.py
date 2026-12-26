@@ -69,14 +69,13 @@ def _coverage_months(dataset_id: str) -> Optional[set]:
 
 
 @mcp.prompt()
-def monthly_report(month: str = "", dataset_id: str = "") -> str:
+def monthly_report(month: str = "", *, dataset_id: str) -> str:
     """Generate a monthly financial report for a specific dataset.
 
     Args:
         month: Month in ``YYYY-MM`` format.  When empty the current
             month is used.
-        dataset_id: The dataset to report on.  When empty the global
-            alias is used (single-dataset deployments).
+        dataset_id: The explicit dataset to report on.
 
     Returns:
         A prompt string instructing the LLM to call the appropriate
@@ -109,10 +108,8 @@ def monthly_report(month: str = "", dataset_id: str = "") -> str:
             f"Jalankan audit_capabilities setelah ingest terlebih dahulu."
         )
     partial_guard = guard  # non-None and partial → append limitation note
-    ds_hint = (
-        f" (dataset_id='{dataset_id}')" if dataset_id else ""
-    )
-    ds_param = f", dataset_id='{dataset_id}'" if dataset_id else ""
+    ds_hint = f" (dataset_id='{dataset_id}')"
+    ds_param = f", dataset_id='{dataset_id}'"
     _partial_note = ""
     if partial_guard is not None:
         _partial_note = (
@@ -181,7 +178,7 @@ def monthly_report(month: str = "", dataset_id: str = "") -> str:
 
 @mcp.prompt()
 def spending_analysis(
-    start_date: str, end_date: str, dataset_id: str = "",
+    start_date: str, end_date: str, dataset_id: str,
 ) -> str:
     """Analyze spending patterns between two dates for a specific dataset.
 
@@ -192,9 +189,7 @@ def spending_analysis(
     Args:
         start_date: Start date in ``YYYY-MM-DD`` format.
         end_date: End date in ``YYYY-MM-DD`` format.
-        dataset_id: The dataset to analyze.  An explicit, valid dataset
-            ID is required (Phase 6.1.1); empty values are rejected —
-            no global alias fallback.
+        dataset_id: The explicit dataset to analyze.
 
     Returns:
         A prompt string for the LLM to call weekly-aggregation and
@@ -217,8 +212,8 @@ def spending_analysis(
             f"Bagian analisis yang membutuhkan kemampuan tersebut "
             f"harus dihapus secara eksplisit; jangan mengarang data."
         )
-    ds_hint = f" (dataset_id='{dataset_id}')" if dataset_id else ""
-    ds_param = f", dataset_id='{dataset_id}'" if dataset_id else ""
+    ds_hint = f" (dataset_id='{dataset_id}')"
+    ds_param = f", dataset_id='{dataset_id}'"
     return (
         f"Analisis pola pengeluaran dari {start_date} sampai {end_date}"
         f"{ds_hint}. "
@@ -236,13 +231,11 @@ def spending_analysis(
 
 
 @mcp.prompt()
-def cashflow_check(dataset_id: str = "") -> str:
+def cashflow_check(dataset_id: str) -> str:
     """Quick cashflow health check for a specific dataset.
 
     Args:
-        dataset_id: The dataset to check.  An explicit, valid dataset
-            ID is required (Phase 6.1.1); empty values are rejected —
-            no global alias fallback.
+        dataset_id: The explicit dataset to check.
 
     Returns:
         A prompt string instructing the LLM to call summary and
@@ -265,8 +258,8 @@ def cashflow_check(dataset_id: str = "") -> str:
             f"Bagian analisis yang membutuhkan kemampuan tersebut "
             f"harus dihapus secara eksplisit; jangan mengarang data."
         )
-    ds_hint = f" (dataset_id='{dataset_id}')" if dataset_id else ""
-    ds_param = f", dataset_id='{dataset_id}'" if dataset_id else ""
+    ds_hint = f" (dataset_id='{dataset_id}')"
+    ds_param = f", dataset_id='{dataset_id}'"
     return (
         f"Lakukan pengecekan kesehatan arus kas (cashflow){ds_hint}. "
         f"Gunakan get_financial_summary{ds_param} untuk total pemasukan, "

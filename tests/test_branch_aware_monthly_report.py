@@ -200,14 +200,16 @@ class TestBranchAwareMonthlyReport:
         from financial_mcp.server import monthly_report
         for bad in ("2026-13", "2026-00", "2026-32", "jan-26", "2026"):
             with pytest.raises(ValueError, match="YYYY-MM"):
-                monthly_report(bad, dataset_id="")
+                monthly_report(bad, dataset_id="ds_validtest")
 
     # ------------------------------------------------------------------
-    # 8. No dataset_id → guard is None (documented empty-path behavior)
+    # 8. Empty dataset_id → canonical required-ID guard
     # ------------------------------------------------------------------
-    def test_empty_dataset_id_returns_none(self):
+    def test_empty_dataset_id_is_rejected(self):
         guard = check_prompt_capability("", "monthly_report", month="2026-01")
-        assert guard is None
+        assert guard is not None
+        assert guard.get("status") == "unsupported"
+        assert guard.get("error") == "dataset_id_required"
 
     # ------------------------------------------------------------------
     # 9. Unknown dataset → dataset_not_found (canonical status gate)

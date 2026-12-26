@@ -190,8 +190,6 @@ def check_prompt_capability(
     branch's dependencies are evaluated.  An unavailable dependency in
     the *unselected* branch does not degrade the result.
     """
-    if not dataset_id:
-        return None
     # L2: canonical status gate — identical to the guard used by tools
     status_guard = require_dataset(dataset_id, prompt_name)
     if status_guard is not None:
