@@ -1,7 +1,7 @@
 """Pydantic models for dataset metadata and capability profiles."""
 
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -198,5 +198,9 @@ class IngestionRecord(BaseModel):
     document_count: int = 0
     status: str = "in_progress"  # in_progress | completed | failed
     error_message: Optional[str] = None
+    capability_status: Literal[
+        "pending", "completed", "failed", "not_required"
+    ] = "not_required"
+    capability_error: Optional[str] = None
     created_at: str = ""
     completed_at: Optional[str] = None

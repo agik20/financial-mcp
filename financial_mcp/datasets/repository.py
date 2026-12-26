@@ -37,7 +37,7 @@ class CorruptCapabilityProfileError(RuntimeError):
         )
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 #: Migration steps from version N-1 to N, keyed by the version being
 #: *reached*.  Each entry is a list of raw SQL statements executed in
@@ -52,6 +52,23 @@ _SCHEMA_MIGRATIONS: Dict[int, List[str]] = {
         # F4 fix: persist source-column type hints so live recompute paths
         # (no CSV re-profiling) can honour the decimal gate.
         "ALTER TABLE datasets ADD COLUMN value_type_hints TEXT NOT NULL DEFAULT '{}'",
+    ],
+    4: [
+        "ALTER TABLE ingestion_history ADD COLUMN capability_status TEXT NOT NULL DEFAULT 'not_required'",
+        "ALTER TABLE ingestion_history ADD COLUMN capability_error TEXT",
+        """UPDATE ingestion_history SET capability_status='pending'
+             WHERE status IN ('in_progress', 'completed')
+               AND EXISTS (
+                   SELECT 1 FROM datasets
+                    WHERE datasets.dataset_id=ingestion_history.dataset_id
+                      AND datasets.status='ingesting'
+                      AND (
+                          lower(COALESCE(ingestion_history.source_filename, ''))
+                              LIKE '%.csv'
+                          OR lower(COALESCE(datasets.source_filename, ''))
+                              LIKE '%.csv'
+                      )
+               )""",
     ],
 }
 
@@ -93,6 +110,8 @@ CREATE TABLE IF NOT EXISTS ingestion_history (
     document_count    INTEGER NOT NULL DEFAULT 0,
     status            TEXT NOT NULL DEFAULT 'in_progress',
     error_message     TEXT,
+    capability_status TEXT NOT NULL DEFAULT 'not_required',
+    capability_error  TEXT,
     created_at        TEXT NOT NULL,
     completed_at      TEXT
 );
@@ -156,6 +175,16 @@ def _row_to_ingestion(row: sqlite3.Row) -> IngestionRecord:
         document_count=row["document_count"],
         status=row["status"],
         error_message=row["error_message"],
+        capability_status=(
+            row["capability_status"]
+            if "capability_status" in row.keys()
+            else "not_required"
+        ),
+        capability_error=(
+            row["capability_error"]
+            if "capability_error" in row.keys()
+            else None
+        ),
         created_at=row["created_at"],
         completed_at=row["completed_at"],
     )
@@ -197,6 +226,21 @@ class DatasetRepository:
         while version < SCHEMA_VERSION:
             version += 1
             for stmt in _SCHEMA_MIGRATIONS[version]:
+                if (
+                    version == 4
+                    and stmt.startswith(
+                        "ALTER TABLE ingestion_history ADD COLUMN "
+                    )
+                ):
+                    column_name = stmt.split("ADD COLUMN ", 1)[1].split()[0]
+                    columns = {
+                        row["name"]
+                        for row in conn.execute(
+                            "PRAGMA table_info(ingestion_history)"
+                        ).fetchall()
+                    }
+                    if column_name in columns:
+                        continue
                 conn.execute(stmt)
             conn.execute(
                 "UPDATE _meta SET value=? WHERE key='schema_version'",
@@ -353,6 +397,39 @@ class DatasetRepository:
                 _utcnow(),
                 dataset_id,
                 from_status,
+            ),
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def activate_after_capability_completion(
+        self,
+        dataset_id: str,
+        ingestion_id: str,
+        active_index: str,
+        active_alias: str,
+        document_count: int,
+        last_ingested_at: str,
+    ) -> bool:
+        """Activate only when this ingestion durably completed recomputation."""
+        cur = self.conn.execute(
+            """UPDATE datasets
+                 SET status='active',
+                     active_index=?,
+                     active_alias=?,
+                     document_count=?,
+                     last_ingested_at=?,
+                     updated_at=?
+               WHERE dataset_id=? AND status='ingesting'
+                 AND EXISTS (
+                     SELECT 1 FROM ingestion_history
+                      WHERE ingestion_id=? AND dataset_id=?
+                        AND status='completed'
+                        AND capability_status='completed'
+                 )""",
+            (
+                active_index, active_alias, document_count, last_ingested_at,
+                _utcnow(), dataset_id, ingestion_id, dataset_id,
             ),
         )
         self.conn.commit()
@@ -592,11 +669,12 @@ class DatasetRepository:
                     """INSERT INTO ingestion_history
                        (ingestion_id, dataset_id, source_filename, file_hash,
                         staging_index, previous_index, document_count, status,
-                        error_message, created_at, completed_at)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                        error_message, capability_status, created_at, completed_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         ingestion_id, dataset_id, source_filename, "",
-                        "", previous_index, 0, "in_progress", None, now, None,
+                        "", previous_index, 0, "in_progress", None, "pending",
+                        now, None,
                     ),
                 )
             return ingestion_id, None, policy, authoritative
@@ -858,6 +936,8 @@ class DatasetRepository:
     ) -> None:
         sets = ["status=?", "error_message=?", "completed_at=?"]
         params: List[Any] = [status, error_message, _utcnow()]
+        if status == "failed":
+            sets.extend(["capability_status='not_required'", "capability_error=NULL"])
         if status == "completed" and staging_index:
             sets.append("staging_index=?")
             params.append(staging_index)
@@ -870,6 +950,76 @@ class DatasetRepository:
             tuple(params),
         )
         self.conn.commit()
+
+    def ingestion_capability_status(
+        self, ingestion_id: str
+    ) -> Optional[str]:
+        row = self.conn.execute(
+            "SELECT capability_status FROM ingestion_history WHERE ingestion_id=?",
+            (ingestion_id,),
+        ).fetchone()
+        return row["capability_status"] if row else None
+
+    def complete_capability_recomputation(
+        self,
+        dataset_id: str,
+        ingestion_id: str,
+        capability_profile: CapabilityProfile,
+    ) -> None:
+        """Atomically persist the profile and mark its ingestion complete."""
+        with self.conn:
+            record = self.conn.execute(
+                """SELECT status, capability_status FROM ingestion_history
+                     WHERE ingestion_id=? AND dataset_id=?""",
+                (ingestion_id, dataset_id),
+            ).fetchone()
+            if (
+                record is None
+                or record["status"] != "completed"
+                or record["capability_status"] != "pending"
+            ):
+                raise RuntimeError(
+                    "capability recomputation requires a completed ingestion "
+                    "with pending capability status"
+                )
+            dataset_update = self.conn.execute(
+                """UPDATE datasets SET capability_profile=?, updated_at=?
+                     WHERE dataset_id=? AND status='ingesting'""",
+                (
+                    json.dumps(capability_profile.model_dump()),
+                    _utcnow(),
+                    dataset_id,
+                ),
+            )
+            if dataset_update.rowcount != 1:
+                raise RuntimeError(
+                    "dataset is no longer INGESTING; capability profile was "
+                    "not persisted"
+                )
+            state_update = self.conn.execute(
+                """UPDATE ingestion_history
+                     SET capability_status='completed', capability_error=NULL
+                   WHERE ingestion_id=? AND dataset_id=?
+                     AND status='completed' AND capability_status='pending'""",
+                (ingestion_id, dataset_id),
+            )
+            if state_update.rowcount != 1:
+                raise RuntimeError(
+                    "capability recomputation state changed concurrently"
+                )
+
+    def fail_capability_recomputation(
+        self, ingestion_id: str, error_message: str
+    ) -> bool:
+        cur = self.conn.execute(
+            """UPDATE ingestion_history
+                 SET capability_status='failed', capability_error=?
+               WHERE ingestion_id=? AND status='completed'
+                 AND capability_status='pending'""",
+            (error_message, ingestion_id),
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
 
     def ingestion_history(self, dataset_id: str) -> List[IngestionRecord]:
         rows = self.conn.execute(

@@ -433,6 +433,7 @@ def _dataset_manager():
 def _run_capability_recomputation(
     dataset_id: str,
     transaction_month_coverage: Optional[List[str]] = None,
+    ingestion_id: Optional[str] = None,
 ) -> str:
     """F-060: one authoritative post-ingestion capability update.
 
@@ -506,11 +507,13 @@ def _run_capability_recomputation(
         # Phase 6.2.2: forward transaction_month_coverage so it is
         # persisted into the profile.  None (producer not called) →
         # recompute_capabilities preserves the existing stored value.
-        mgr.recompute_capabilities(
-            dataset_id,
-            signed_coverage=signed_coverage,
-            transaction_month_coverage=transaction_month_coverage,
-        )
+        recompute_options: Dict[str, Any] = {
+            "signed_coverage": signed_coverage,
+            "transaction_month_coverage": transaction_month_coverage,
+        }
+        if ingestion_id is not None:
+            recompute_options["ingestion_id"] = ingestion_id
+        mgr.recompute_capabilities(dataset_id, **recompute_options)
         return "ok"
     except Exception as e:  # noqa: BLE001 — report, never fail the ingest
         logger.warning(
@@ -1279,12 +1282,37 @@ def run_ingest(
                             transaction_month_coverage=(
                                 result.transaction_month_coverage
                             ),
+                            ingestion_id=(
+                                ingestion_id if mapping_is_locked else None
+                            ),
                         )
                     )
+                if mapping_is_locked and result.capability_recomputation == "ok":
+                    capability_state = (
+                        _dataset_manager().repo.ingestion_capability_status(
+                            ingestion_id
+                        )
+                    )
+                    if capability_state != "completed":
+                        result.capability_recomputation = (
+                            "failed: capability recomputation returned without "
+                            "durably completing its ingestion state"
+                        )
+                if mapping_is_locked and result.capability_recomputation != "ok":
+                    capability_error = result.capability_recomputation
+                    _dataset_manager().fail_capability_recomputation(
+                        ingestion_id, capability_error,
+                    )
+                    if result.metadata_persistence == "ok":
+                        result.metadata_persistence = (
+                            "pending: capability recomputation did not complete; "
+                            "dataset remains INGESTING for operator recovery"
+                        )
                 if mapping_is_locked and result.metadata_persistence == "ok":
                     result.metadata_persistence = (
                         _dataset_manager().activate_after_capability_recomputation(
                             dataset_id,
+                            ingestion_id=ingestion_id,
                             active_index=staging,
                             active_alias=alias,
                             doc_count=result.indexed_docs,

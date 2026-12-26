@@ -2,6 +2,12 @@
 
 Terbaru di atas, terlama di bawah.
 
+### Fix #58 — Phase 6.3.5: recovery-aware capability completion
+
+| Tanggal | File | Masalah | Akar | Fix | Verifikasi | Pelajaran | Log Keyword | Deploy |
+|---------|------|---------|------|-----|------------|-----------|-------------|--------|
+| 2026-12-26 | `financial_mcp/datasets/models.py`, `financial_mcp/datasets/repository.py`, `financial_mcp/datasets/manager.py`, `financial_mcp/ingest.py`, `tests/test_phase635_recovery_aware_capabilities.py` (baru, 7 test), `docs/PHASE_6_3_5_RECOVERY_AWARE_CAPABILITY_COMPLETION_REPORT.md` (baru) | P1: recovery could activate a CSV dataset as soon as its alias pointed at staging, even if capability recomputation had not run or had failed. | Capability recomputation had no durable per-ingestion state, and alias-based reconciliation did not know whether the profile was verified. | (1) Schema v4 adds durable `pending`/`completed`/`failed` capability state and error detail; legacy/non-CSV defaults to `not_required`. Existing stuck CSV attempts are conservatively backfilled as pending. (2) CSV profile persistence and state completion share one SQLite transaction. (3) Both normal activation and recovery require the matching ingestion's durable `completed` state. (4) Confirmed staging aliases with pending/failed capabilities retain `INGESTING` and return an operator diagnostic; alias ambiguity remains non-destructive. (5) Non-CSV/legacy recovery behavior is preserved. | `uv run python -m pytest tests/ -q` → **1053 passed**, 1 existing anyio deprecation warning; `uv run python -m mypy financial_mcp/` → Success, 25 files; `git diff --check` → clean. New real temporary-SQLite/FakeES tests cover fault boundaries, migration compatibility, transaction interruption and recovery after durable completion. POSIX Docker test attempt exited 137 during dependency installation before tests ran. No lint configured. | Persist the profile and its completion marker together; activation must check the durable marker rather than infer capability readiness from the Elasticsearch alias. SQLite and Elasticsearch remain separate systems, not one atomic transaction. | Phase 6.3.5, recovery, capability_status, pending, completed, failed, alias, interruption, 1053 passed | n/a (not merged; independent review required before acceptance) |
+
 ### Fix #57 — Phase 6.3.4: authoritative mapping consistency
 
 | Tanggal | File | Masalah | Akar | Fix | Verifikasi | Pelajaran | Log Keyword | Deploy |

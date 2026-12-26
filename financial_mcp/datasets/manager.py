@@ -260,7 +260,9 @@ class DatasetManager:
 
         When ``defer_activation`` is true, verified active-index metadata is
         persisted while retaining ``INGESTING`` until capability
-        recomputation releases the CSV mapping guard.
+        recomputation releases the CSV mapping guard. Recovery does not
+        activate a CSV record unless its durable capability status is
+        ``completed``.
 
         Returns ``"ok"`` or ``"failed: <reason>"``; the ingestion's ES
         success is never downgraded by a metadata failure — the
@@ -313,6 +315,7 @@ class DatasetManager:
     def activate_after_capability_recomputation(
         self,
         dataset_id: str,
+        ingestion_id: str,
         active_index: str,
         active_alias: str,
         doc_count: int,
@@ -321,9 +324,9 @@ class DatasetManager:
         from datetime import datetime, timezone
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         try:
-            ok = self.repo.conditional_activate(
+            ok = self.repo.activate_after_capability_completion(
                 dataset_id,
-                from_status=DatasetStatus.INGESTING,
+                ingestion_id=ingestion_id,
                 active_index=active_index,
                 active_alias=active_alias,
                 document_count=doc_count,
@@ -481,12 +484,12 @@ class DatasetManager:
         tree to every record state:
 
         - no record at all → pre-attempt crash → conditional_fail;
-        - ``in_progress`` record → crash mid-attempt → the alias decides:
-          targets staging → ACTIVE + record completed; positively
-          targets the previous index → failed attempt (previous ACTIVE
-          state restored, or FAILED on first ingest);
-        - ``completed`` record → the switch ran but the SQLite status
-          update never did → alias==staging → ACTIVE;
+        - ``in_progress`` record → crash mid-attempt → the alias decides;
+          non-CSV/legacy records keep the prior recovery behavior, while a
+          CSV record remains INGESTING until its durable capability state is
+          completed;
+        - ``completed`` record → alias==staging; CSV records activate only
+          when capability recomputation is durably completed;
         - ``failed`` record → status never resolved → alias positively
           targets previous/None-consistent state → restore/fail.
 
@@ -648,19 +651,49 @@ class DatasetManager:
 
             if last_ing.status == "completed":
                 if actual_target == expected_target:
+                    if last_ing.capability_status in ("pending", "failed"):
+                        reason = (
+                            last_ing.capability_error
+                            if last_ing.capability_status == "failed"
+                            else "recomputation has not completed"
+                        )
+                        results.append({
+                            "dataset_id": ds.dataset_id,
+                            "action": "pending",
+                            "detail": (
+                                f"alias {alias!r} targets staging "
+                                f"{actual_target!r}, but capability "
+                                f"recomputation is "
+                                f"{last_ing.capability_status}: {reason}; "
+                                "dataset remains INGESTING. Automatic recovery "
+                                "will not bypass recomputation; operator "
+                                "intervention is required."
+                            ),
+                        })
+                        continue
                     # Unambiguous: alias already points to the new index.
                     # Use conditional_activate to atomically guard the
                     # INGESTING→ACTIVE transition against a concurrent write.
                     from datetime import datetime, timezone
                     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                    ok = self.repo.conditional_activate(
-                        ds.dataset_id,
-                        from_status=DatasetStatus.INGESTING,
-                        active_index=actual_target or "",
-                        active_alias=alias,
-                        document_count=last_ing.document_count,
-                        last_ingested_at=now,
-                    )
+                    if last_ing.capability_status == "completed":
+                        ok = self.repo.activate_after_capability_completion(
+                            ds.dataset_id,
+                            ingestion_id=last_ing.ingestion_id,
+                            active_index=actual_target or "",
+                            active_alias=alias,
+                            document_count=last_ing.document_count,
+                            last_ingested_at=now,
+                        )
+                    else:
+                        ok = self.repo.conditional_activate(
+                            ds.dataset_id,
+                            from_status=DatasetStatus.INGESTING,
+                            active_index=actual_target or "",
+                            active_alias=alias,
+                            document_count=last_ing.document_count,
+                            last_ingested_at=now,
+                        )
                     if ok:
                         results.append({
                             "dataset_id": ds.dataset_id,
@@ -716,23 +749,73 @@ class DatasetManager:
                     # INGESTING-only scan skipped forever.
                     from datetime import datetime, timezone
                     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    recovered_count = (
+                        last_ing.document_count or ds.document_count
+                    )
+                    if last_ing.capability_status in ("pending", "failed"):
+                        metadata_set = self.repo.conditional_set_ingestion_metadata(
+                            ds.dataset_id,
+                            active_index=expected_target,
+                            active_alias=alias,
+                            document_count=recovered_count,
+                            last_ingested_at=now,
+                        )
+                        if not metadata_set:
+                            results.append({
+                                "dataset_id": ds.dataset_id,
+                                "action": "ambiguous",
+                                "detail": (
+                                    "alias targets staging, but verified active "
+                                    "metadata could not be retained while "
+                                    "INGESTING; no lifecycle state was advanced."
+                                ),
+                            })
+                            continue
                     self.repo.complete_ingestion(
                         last_ing.ingestion_id, "completed",
                         "recovered by reconcile_stuck_ingestions: alias "
                         "already targets the staging index",
                         staging_index=expected_target,
-                        document_count=(
-                            last_ing.document_count or ds.document_count
-                        ),
+                        document_count=recovered_count,
                     )
-                    ok = self.repo.conditional_activate(
-                        ds.dataset_id,
-                        from_status=DatasetStatus.INGESTING,
-                        active_index=expected_target,
-                        active_alias=alias,
-                        document_count=last_ing.document_count or ds.document_count,
-                        last_ingested_at=now,
-                    )
+                    if last_ing.capability_status in ("pending", "failed"):
+                        reason = (
+                            last_ing.capability_error
+                            if last_ing.capability_status == "failed"
+                            else "recomputation has not completed"
+                        )
+                        results.append({
+                            "dataset_id": ds.dataset_id,
+                            "action": "pending",
+                            "detail": (
+                                f"crash recovery confirmed alias {alias!r} "
+                                f"targets staging {expected_target!r}; ingestion "
+                                "record is durably completed, but capability "
+                                f"recomputation is {last_ing.capability_status}: "
+                                f"{reason}. Dataset remains INGESTING; automatic "
+                                "recovery will not bypass recomputation, so "
+                                "operator intervention is required."
+                            ),
+                        })
+                        continue
+                    if last_ing.capability_status == "completed":
+                        ok = self.repo.activate_after_capability_completion(
+                            ds.dataset_id,
+                            ingestion_id=last_ing.ingestion_id,
+                            active_index=expected_target,
+                            active_alias=alias,
+                            document_count=recovered_count,
+                            last_ingested_at=now,
+                        )
+                    else:
+                        ok = self.repo.conditional_activate(
+                            ds.dataset_id,
+                            from_status=DatasetStatus.INGESTING,
+                            active_index=expected_target,
+                            active_alias=alias,
+                            document_count=recovered_count,
+                            last_ingested_at=now,
+                        )
                     if ok:
                         results.append({
                             "dataset_id": ds.dataset_id,
@@ -969,6 +1052,7 @@ class DatasetManager:
         dataset_id: str,
         signed_coverage: Optional[Dict[str, str]] = None,
         transaction_month_coverage: Optional[List[str]] = None,
+        ingestion_id: Optional[str] = None,
     ) -> "CapabilityProfile":
         """Recompute and persist the capability profile for an ingested
         dataset using live post-conversion coverage (F-054 supported flow).
@@ -1000,9 +1084,16 @@ class DatasetManager:
                 :func:`financial_mcp.schema.coverage.
                 compute_transaction_month_coverage`.  ``None`` preserves
                 the existing stored value.
+            ingestion_id: CSV ingestion whose capability state must be
+                completed atomically with the profile. Omit for legacy
+                recomputations outside the ingestion lifecycle.
 
         Returns:
             The updated :class:`CapabilityProfile`.
+
+            When *ingestion_id* is supplied for CSV ingestion, the profile
+            and the ingestion's ``capability_status='completed'`` are written
+            in one SQLite transaction before the caller activates the dataset.
 
         Raises:
             ValueError: if the dataset has no stored ``column_mapping``.
@@ -1070,5 +1161,18 @@ class DatasetManager:
             transaction_month_coverage=_effective_month_coverage,
         )
         dataset.capability_profile = cap_profile
-        self.repo.update_dataset(dataset)
+        if ingestion_id is not None:
+            self.repo.complete_capability_recomputation(
+                dataset_id, ingestion_id, cap_profile,
+            )
+        else:
+            self.repo.update_dataset(dataset)
         return cap_profile
+
+    def fail_capability_recomputation(
+        self, ingestion_id: str, error_message: str
+    ) -> bool:
+        """Persist a failed CSV capability step for recovery diagnostics."""
+        return self.repo.fail_capability_recomputation(
+            ingestion_id, error_message,
+        )
