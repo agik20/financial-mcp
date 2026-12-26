@@ -2,6 +2,12 @@
 
 Terbaru di atas, terlama di bawah.
 
+### Fix #61 — Phase 6.3.8: registration ingestion lifecycle unification
+
+| Tanggal | File | Masalah | Akar | Fix | Verifikasi | Pelajaran | Log Keyword | Deploy |
+|---------|------|---------|------|-----|------------|-----------|-------------|--------|
+| 2026-12-26 | `financial_mcp/datasets/manager.py`, `financial_mcp/datasets/repository.py`, `financial_mcp/ingest.py`, `register_reference_datasets.py`, `scripts/register_bc_only.py`, registration lifecycle tests, `docs/PHASE_6_3_8_REGISTRATION_LIFECYCLE_UNIFICATION_REPORT.md` (baru) | P1: both registration entry points opened and completed an outer attempt before/after calling the CSV pipeline, which also owns lifecycle start and completion; the guarded second start rejected ingestion. | Registration wrappers treated lifecycle work as their responsibility instead of delegating the full attempt to `ingest_dataset_csv()`. | Removed wrapper-level start/completion and retained persisted mapping/configuration, file hash, dry-run, and result reporting. The CSV pipeline now creates the sole history row and owns staging, capability recomputation, and activation. Wrappers report success only for a successful, metadata-consistent result. Added real SQLite/FakeES integration tests for both entry points and success/failure paths. | Focused registration tests → **32 passed**; lifecycle/registration/isolation regressions → **103 passed**; full pytest → **1070 passed**, 1 existing pytest/AnyIO deprecation warning; full CI mypy scope → Success, 25 files; POSIX Docker (stdio + Phase 6.3.7/6.3.8) → **14 passed**; `git diff --check` → clean. No GitHub Actions run; no lint tool configured. | Lifecycle owners must not be nested. The CSV pipeline keeps SQLite and Elasticsearch as a recoverable saga, not an atomic transaction; wrappers must not activate a dataset when capability metadata is incomplete. | Phase 6.3.8, registration, lifecycle owner, single history row, capability recomputation, 1070 passed | n/a (not merged) |
+
 ### Fix #60 — Phase 6.3.7: lifecycle concurrency closure
 
 | Tanggal | File | Masalah | Akar | Fix | Verifikasi | Pelajaran | Log Keyword | Deploy |
