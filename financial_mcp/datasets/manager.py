@@ -257,6 +257,7 @@ class DatasetManager:
         mapping_dict: Dict[str, Any],
         value_type_hints: Optional[Dict[str, str]] = None,
         *,
+        file_hash: str = "",
         with_snapshot: Literal[True],
     ) -> tuple[
         Optional[str],
@@ -274,6 +275,7 @@ class DatasetManager:
         mapping_dict: Dict[str, Any],
         value_type_hints: Optional[Dict[str, str]] = None,
         *,
+        file_hash: str = "",
         with_snapshot: Literal[False] = False,
     ) -> tuple[Optional[str], Optional[str], str, Dict[str, Any]]: ...
 
@@ -284,6 +286,7 @@ class DatasetManager:
         mapping_dict: Dict[str, Any],
         value_type_hints: Optional[Dict[str, str]] = None,
         *,
+        file_hash: str = "",
         with_snapshot: bool = False,
     ) -> Union[
         tuple[Optional[str], Optional[str], str, Dict[str, Any]],
@@ -301,6 +304,7 @@ class DatasetManager:
             source_filename=source_filename,
             mapping_dict=mapping_dict,
             value_type_hints=value_type_hints,
+            file_hash=file_hash,
         )
         return started if with_snapshot else started[:4]
 

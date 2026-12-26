@@ -566,8 +566,7 @@ class TestEmptyMapping:
 
 
 # ---------------------------------------------------------------------------
-# F-064: exception in ingest_dataset_csv must close history and
-# transition dataset out of INGESTING
+# Registration no longer owns an ingestion lifecycle around the CSV pipeline.
 # ---------------------------------------------------------------------------
 
 class TestFailureLifecycle:
@@ -580,9 +579,10 @@ class TestFailureLifecycle:
                               dry_run=False, mgr=mgr)
         return mgr.get_dataset(ds.dataset_id)
 
-    def test_exception_closes_history_and_transitions_out_of_ingesting(
+    def test_pipeline_exception_propagates_without_outer_attempt(
             self, tmp_db, rb, monkeypatch):
-        """Real ``ingest_one`` exception path: no ``patch_ingest`` stub.
+        """No ``patch_ingest`` stub: a failure before the CSV pipeline
+        starts must not create an outer registration-owned attempt.
         _b_validated uses ``rb._refresh_metadata`` which imports
         ``profile_file``/``auto_map`` at call time — those real functions
         read the actual CSV, so monkeypatch them first."""
@@ -615,15 +615,9 @@ class TestFailureLifecycle:
         with pytest.raises(FakeError, match="Transaction dataset is empty"):
             rb.ingest_one(mgr, "Data_Finance_6_Bulan.csv", ds, spec)
 
-        hist = mgr.ingestion_history(ds.dataset_id)
-        assert len(hist) == 1
-        assert hist[0].status == "failed"
-        assert "Transaction dataset is empty" in (hist[0].error_message or "")
-        assert hist[0].completed_at is not None
-
+        assert mgr.ingestion_history(ds.dataset_id) == []
         after = mgr.get_dataset(ds.dataset_id)
-        assert after.status != DatasetStatus.INGESTING
-        assert after.status == DatasetStatus.FAILED
+        assert after.status == DatasetStatus.VALIDATED
         assert after.active_index is None
         assert after.active_alias is None
         assert after.document_count == 0
@@ -644,7 +638,7 @@ class TestFailureLifecycle:
             lambda ds_id, profile, mapping, **kw: _cap(ds_id),
         )
 
-    def test_no_duplicate_failure_recording(
+    def test_pipeline_exception_is_not_completed_by_registration(
             self, tmp_db, rb, monkeypatch):
         import financial_mcp.ingest as fm_ingest
         mgr, path = tmp_db
@@ -664,7 +658,9 @@ class TestFailureLifecycle:
         spec = rb.DATASETS["Data_Finance_6_Bulan.csv"]
         with pytest.raises(ValueError, match="boom"):
             rb.ingest_one(mgr, "Data_Finance_6_Bulan.csv", ds, spec)
-        assert calls["complete"] == 1
+        assert calls["complete"] == 0
+        assert mgr.ingestion_history(ds.dataset_id) == []
+        assert mgr.get_dataset(ds.dataset_id).status == DatasetStatus.VALIDATED
 
     def test_dataset_a_not_touched_by_b_failure(
             self, tmp_db, rb, monkeypatch):

@@ -154,7 +154,7 @@ def _validate_active(ds, spec) -> bool:
 
 
 def _ingest_one(mgr, ds, spec, dry_run: bool) -> bool:
-    """Begin + run + complete one ingestion for *ds* under *spec*.
+    """Run one ingestion for *ds* under *spec*.
 
     Returns True when the ingestion completed successfully (or was a
     dry-run that completed the planned conversion + validation without
@@ -218,44 +218,26 @@ def _ingest_one(mgr, ds, spec, dry_run: bool) -> bool:
               f"financial-{ds.dataset_id}-active")
         return True
 
-    with open(spec.path, "rb") as _f:
-        file_hash = hashlib.sha256(_f.read()).hexdigest()
-    ing_id = mgr.begin_ingestion(
-        ds.dataset_id,
-        source_filename=os.path.basename(spec.path),
+    with open(spec.path, "rb") as source:
+        file_hash = hashlib.sha256(source.read()).hexdigest()
+    result = fm_ingest.ingest_dataset_csv(
+        spec.path, ds.dataset_id,
+        mapping=mapping, currency=spec.currency,
+        allow_subunit=spec.allow_subunit,
         file_hash=file_hash,
-        staging_index="",
-        previous_index=None,
-        document_count=0,
     )
-    try:
-        result = fm_ingest.ingest_dataset_csv(
-            spec.path, ds.dataset_id,
-            mapping=mapping, currency=spec.currency,
-            allow_subunit=spec.allow_subunit,
-        )
-    except Exception as exc:
-        mgr.complete_ingestion(
-            ds.dataset_id, ingestion_id=ing_id,
-            success=False, error=f"{type(exc).__name__}: {exc}",
-        )
-        raise
     if result.error:
         print(f"  INGESTION FAILED: {result.error}")
-        mgr.complete_ingestion(
-            ds.dataset_id, ingestion_id=ing_id,
-            success=False, error=result.error,
+        return False
+    if not result.success or result.metadata_consistency != "consistent":
+        diagnostic = (
+            f"capability={result.capability_recomputation!r}, "
+            f"metadata={result.metadata_persistence!r}"
         )
+        print(f"  INGESTION INCOMPLETE: {diagnostic}")
         return False
     print(f"  OK: indexed={result.indexed_docs} staging={result.staging_index} "
           f"alias=financial-{ds.dataset_id}-active")
-    mgr.complete_ingestion(
-        ds.dataset_id, ingestion_id=ing_id,
-        success=True,
-        active_index=result.staging_index,
-        active_alias=f"financial-{ds.dataset_id}-active",
-        doc_count=result.indexed_docs,
-    )
     return True
 
 

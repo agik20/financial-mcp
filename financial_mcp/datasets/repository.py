@@ -751,6 +751,7 @@ class DatasetRepository:
         source_filename: str,
         mapping_dict: Dict[str, Any],
         value_type_hints: Optional[Dict[str, str]],
+        file_hash: str = "",
     ) -> tuple[
         Optional[str],
         Optional[str],
@@ -850,7 +851,7 @@ class DatasetRepository:
                         completed_at)
                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
-                        ingestion_id, dataset_id, source_filename, "",
+                        ingestion_id, dataset_id, source_filename, file_hash,
                         "", snapshot.active_index, snapshot.active_alias,
                         snapshot.document_count, snapshot.status, 0,
                         "in_progress", None, "pending", now, None,

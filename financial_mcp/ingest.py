@@ -1780,6 +1780,7 @@ def ingest_dataset_csv(
     currency: Optional[str] = None,
     allow_subunit: Optional[bool] = None,
     delimiter: str = "",
+    file_hash: str = "",
 ) -> IngestResult:
     """Full pipeline: CSV → profile → map → normalize → ingest.
 
@@ -1803,6 +1804,7 @@ def ingest_dataset_csv(
             a mismatch raises :class:`ConfigMismatchError`.  ``None``
             (the default) uses the persisted value.
         delimiter: CSV delimiter; auto-detected when empty.
+        file_hash: Optional source hash to persist with the lifecycle record.
 
     Returns:
         The :class:`IngestResult` from the staging workflow.
@@ -1895,6 +1897,7 @@ def ingest_dataset_csv(
             os.path.basename(csv_path),
             mapping_dict,
             hints or None,
+            file_hash=file_hash,
             with_snapshot=True,
         )
     )

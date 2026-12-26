@@ -15,8 +15,8 @@ filename; an ACTIVE dataset with valid metadata is skipped entirely
 (no new ingestion-history record, no staging index, no alias switch).
 
 Step 2 (Elasticsearch): ingest B, then C (sequential; C runs only after
-B succeeds).  begin_ingestion/complete_ingestion wrap each run so the
-ingestion history row carries the real staging_index and document_count.
+B succeeds).  The CSV ingestion pipeline owns each run's lifecycle and
+persists its staging index and document count.
 
 --dry-run is strictly read-only: it profiles the CSVs in memory, reports
 what would be created/changed/ingested, and never writes SQLite,
@@ -268,55 +268,26 @@ def ingest_one(mgr, fname: str, ds, spec: "_Spec") -> bool:
         )
     print(f"  ingesting {ds.dataset_id} -> alias "
           f"financial-{ds.dataset_id}-active ...")
-    ing_id = mgr.begin_ingestion(
+    # The CSV pipeline owns the lifecycle, capability recomputation, and
+    # activation. Keep the source hash in its single history record.
+    result = fm_ingest.ingest_dataset_csv(
+        spec.path,
         ds.dataset_id,
-        source_filename=fname,
+        mapping=mapping,
+        currency=spec.currency,
+        allow_subunit=spec.allow_subunit,
         file_hash=_file_hash(spec.path),
-        staging_index="",
-        previous_index=None,
-        document_count=0,
     )
-    try:
-        # Module-level lookup so tests can monkeypatch
-        # financial_mcp.ingest.ingest_dataset_csv without a live cluster.
-        result = fm_ingest.ingest_dataset_csv(
-            spec.path,
-            ds.dataset_id,
-            mapping=mapping,
-            currency=spec.currency,
-            allow_subunit=spec.allow_subunit,
-        )
-    except Exception as exc:
-        # run_ingest reports failures via result.error; only uncaught
-        # exceptions (e.g. mapping/conversion validation before run_ingest)
-        # reach here.  Close the history row and fail the dataset so the
-        # record is never left stuck in INGESTING; re-raise so the error
-        # is visible and exit codes stay meaningful.
-        mgr.complete_ingestion(
-            ds.dataset_id,
-            ingestion_id=ing_id,
-            success=False,
-            error=f"{type(exc).__name__}: {exc}",
-        )
-        raise
     if result.error:
         print(f"  INGESTION FAILED: {result.error}")
-        mgr.complete_ingestion(
-            ds.dataset_id,
-            ingestion_id=ing_id,
-            success=False,
-            error=result.error,
-        )
         return False
-
-    mgr.complete_ingestion(
-        ds.dataset_id,
-        ingestion_id=ing_id,
-        success=True,
-        active_index=result.staging_index,
-        active_alias=f"financial-{ds.dataset_id}-active",
-        doc_count=result.indexed_docs,
-    )
+    if not result.success or result.metadata_consistency != "consistent":
+        diagnostic = (
+            f"capability={result.capability_recomputation!r}, "
+            f"metadata={result.metadata_persistence!r}"
+        )
+        print(f"  INGESTION INCOMPLETE: {diagnostic}")
+        return False
     print(f"  OK: indexed={result.indexed_docs} staging={result.staging_index}")
     return True
 
