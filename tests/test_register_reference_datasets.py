@@ -11,6 +11,7 @@ Covers the Phase 3 consolidation:
 All tests use temporary SQLite databases and fake ES functions; nothing
 connects to a live Elasticsearch cluster.
 """
+from tests.dataset_fixture import persist_dataset_fixture
 
 import importlib.util
 import sqlite3
@@ -152,7 +153,7 @@ class TestDryRunReadsOnly:
         fresh.column_mapping = _B_MAPPING
         fresh.capability_profile = _cap(ds.dataset_id)
         fresh.status = DatasetStatus.VALIDATED
-        mgr.update_dataset(fresh)
+        persist_dataset_fixture(mgr.repo, fresh)
         ds = fresh
 
         import financial_mcp.schema.converter as fc
@@ -247,7 +248,7 @@ class TestActiveSkip:
         ds_a.column_mapping = _B_MAPPING
         ds_a.capability_profile = _cap(ds_a.dataset_id)
         ds_a.allow_subunit = spec_a.allow_subunit
-        mgr.update_dataset(ds_a)
+        persist_dataset_fixture(mgr.repo, ds_a)
 
         assert root._validate_active(ds_a, spec_a) is True
 

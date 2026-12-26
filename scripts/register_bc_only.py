@@ -185,12 +185,14 @@ def _refresh_metadata(ds, fname: str, spec, dry_run: bool,
             "ingestion is in progress"
         )
         return fresh
-    fresh.column_mapping = mapping.to_dict()
-    fresh.value_type_hints = hints
-    fresh.capability_profile = cap
+    fresh = mgr.update_dataset(
+        fresh.dataset_id,
+        column_mapping=mapping.to_dict(),
+        value_type_hints=hints,
+        capability_profile=cap,
+    )
     if fresh.status in (DatasetStatus.CREATED, DatasetStatus.FAILED):
-        fresh.status = DatasetStatus.VALIDATED
-    mgr.update_dataset(fresh)
+        fresh = mgr.mark_validated(fresh.dataset_id)
 
     # Verify the persistence actually took effect before claiming success.
     checked = mgr.get_dataset(ds.dataset_id)

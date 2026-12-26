@@ -13,6 +13,7 @@ AC04 Pydantic-invalid persisted profile → MCP error, not success
 AC05 server instance keeps working after an MCP error
 AC06 monthly_report prompt: healthy → prompt, corrupted → error
 """
+from tests.dataset_fixture import persist_dataset_fixture
 
 import json
 import sqlite3
@@ -50,7 +51,7 @@ def _healthy_dataset(mgr: DatasetManager, name="healthy") -> str:
     )
     fresh = mgr.get_dataset(ds.dataset_id)
     fresh.capability_profile = prof
-    mgr.update_dataset(fresh)
+    persist_dataset_fixture(mgr.repo, fresh)
     return ds.dataset_id
 
 

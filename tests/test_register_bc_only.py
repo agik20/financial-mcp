@@ -4,6 +4,7 @@
 All tests use temporary SQLite databases and fake ES functions; nothing
 ever connects to a live Elasticsearch cluster.
 """
+from tests.dataset_fixture import persist_dataset_fixture
 
 import importlib.util
 import sqlite3
@@ -86,7 +87,7 @@ def _active_dataset(mgr, fname, mapping, doc_count=1200, allow_subunit=True):
     ds = mgr.get_dataset(ds.dataset_id)
     ds.column_mapping = mapping
     ds.capability_profile = _cap(ds.dataset_id)
-    mgr.update_dataset(ds)
+    persist_dataset_fixture(mgr.repo, ds)
     return ds
 
 
@@ -330,7 +331,7 @@ class TestActiveSkip:
         )
         ds2 = mgr.get_dataset(ds.dataset_id)
         ds2.capability_profile = _cap(ds2.dataset_id)
-        mgr.update_dataset(ds2)
+        persist_dataset_fixture(mgr.repo, ds2)
         patch_ingest["reset"]()
 
         monkeypatch.setattr("sys.argv", ["x", "--db-path", path])
@@ -394,7 +395,7 @@ class TestDatasetAIsolation:
         a = mgr.get_dataset(a.dataset_id)
         a.column_mapping = B_MAPPING
         a.capability_profile = _cap(a.dataset_id)
-        mgr.update_dataset(a)
+        persist_dataset_fixture(mgr.repo, a)
         patch_ingest["reset"]()
 
         before = _sqlite_snapshot(path)

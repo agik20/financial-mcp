@@ -12,6 +12,7 @@ AC09 monthly prompt does not downgrade corruption to UNKNOWN
 AC10 capability guard does not suppress corruption / fallback
 AC11 missing dataset stays DatasetNotFound, distinct from corruption
 """
+from tests.dataset_fixture import persist_dataset_fixture
 
 import json
 import sqlite3
@@ -52,7 +53,7 @@ def _active_dataset(tmp_path, *, coverage, coverage_computed, name="p625"):
     )
     fresh = mgr.get_dataset(ds.dataset_id)
     fresh.capability_profile = prof
-    mgr.update_dataset(fresh)
+    persist_dataset_fixture(mgr.repo, fresh)
 
     mgr2 = _mgr(tmp_path)
     cg._manager._inst = mgr2

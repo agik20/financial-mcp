@@ -3,6 +3,7 @@
 All tests use a temp SQLite DB so no running Elasticsearch is required.
 ES-specific ingestion tests live in test_multi_dataset.py.
 """
+from tests.dataset_fixture import persist_dataset_fixture
 
 import os
 import sys
@@ -278,7 +279,7 @@ def test_register_and_persist_mapping_profile(mgr, ref_files):
         currency="IDR",
     )
     ds.capability_profile = cap
-    mgr.repo.update_dataset(ds)
+    persist_dataset_fixture(mgr.repo, ds)
 
     # Simulate a fresh process: reload from SQLite
     ds2 = mgr.get_dataset(ds.dataset_id)
@@ -288,7 +289,7 @@ def test_register_and_persist_mapping_profile(mgr, ref_files):
     # Reload and re-compute with correct dataset_id
     cap2 = compute_profile(ds2.dataset_id, p, m)
     ds2.capability_profile = cap2
-    mgr.repo.update_dataset(ds2)
+    persist_dataset_fixture(mgr.repo, ds2)
 
     ds3 = mgr.get_dataset(ds2.dataset_id)
     assert ds3.capability_profile is not None
@@ -304,7 +305,7 @@ def test_capability_profile_roundtrip_persistence(mgr, ref_files):
 
     ds = mgr.create_dataset(name=ref["name"], source_filename=os.path.basename(ref["path"]), currency="IDR")
     ds.capability_profile = cap
-    mgr.repo.update_dataset(ds)
+    persist_dataset_fixture(mgr.repo, ds)
 
     ds2 = mgr.get_dataset(ds.dataset_id)
     assert ds2.capability_profile is not None
@@ -442,7 +443,7 @@ def test_check_prompt_capability_eligible_statuses_pass(mgr, monkeypatch):
     )
     ds2 = mgr.get_dataset(ds.dataset_id)
     ds2.capability_profile = full_prof
-    mgr.update_dataset(ds2)
+    persist_dataset_fixture(mgr.repo, ds2)
     guard = check_prompt_capability(ds.dataset_id, "monthly_report")
     assert guard is None, f"ACTIVE with full profile should be supported, got {guard}"
 

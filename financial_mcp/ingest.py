@@ -63,6 +63,7 @@ from financial_mcp.es_client import (
     validate_dataset_doc,
     validate_flexible_doc,
 )
+from financial_mcp.datasets.models import IngestionStartSnapshot
 
 logger = logging.getLogger(__name__)
 
@@ -932,6 +933,7 @@ def run_ingest(
     transaction_month_coverage: Optional[List[str]] = None,
     ingestion_id: Optional[str] = None,
     mapping_persistence: Optional[str] = None,
+    previous_state: Optional[IngestionStartSnapshot] = None,
 ) -> IngestResult:
     """Execute the full staging ingestion workflow.
 
@@ -1050,13 +1052,11 @@ def run_ingest(
         # lifecycle.  ingest_dataset_csv may pass an already-open
         # *ingestion_id* (it opens the record before conversion so pre-ES
         # failures are durable too); the JSON path opens it here.
-        previous_index = ds.active_index
-        previous_alias = ds.active_alias
-        previous_doc_count = ds.document_count
         if ingestion_id is None:
-            ingestion_id, start_err = mgr.start_ingestion(
+            ingestion_id, start_err, previous_state = mgr.start_ingestion(
                 dataset_id,
                 source_filename=os.path.basename(data_path),
+                with_snapshot=True,
             )
             if ingestion_id is None:
                 # Concurrent attempt won, or the state machine refuses the
@@ -1064,6 +1064,11 @@ def run_ingest(
                 result.error = f"ingestion start rejected: {start_err}"
                 logger.error(result.error)
                 return result
+        else:
+            # CSV opens the attempt before conversion. Rehydrate its
+            # transactionally captured recovery intent instead of trusting
+            # the Dataset object read above.
+            previous_state = mgr.get_ingestion_start_snapshot(ingestion_id)
         result.ingestion_id = ingestion_id
 
         def _finalize_failure(error_msg: str) -> None:
@@ -1077,9 +1082,7 @@ def run_ingest(
                     dataset_id,
                     ingestion_id or "",
                     error_msg,
-                    previous_index=previous_index,
-                    previous_alias=previous_alias,
-                    previous_doc_count=previous_doc_count,
+                    previous_state=previous_state,
                 )
                 result.metadata_persistence = outcome
             except Exception as exc:  # noqa: BLE001
@@ -1880,12 +1883,19 @@ def ingest_dataset_csv(
 
     mapping_dict = mapping.to_dict()
     manager = _dataset_manager()
-    ingestion_id, start_error, result_mapping_policy, authoritative_mapping = (
+    (
+        ingestion_id,
+        start_error,
+        result_mapping_policy,
+        authoritative_mapping,
+        previous_state,
+    ) = (
         manager.start_ingestion_with_mapping(
             dataset_id,
             os.path.basename(csv_path),
             mapping_dict,
             hints or None,
+            with_snapshot=True,
         )
     )
     if ingestion_id is None:
@@ -1964,9 +1974,7 @@ def ingest_dataset_csv(
             dataset_id,
             ingestion_id,
             str(exc),
-            previous_index=_ds.active_index if _ds else None,
-            previous_alias=_ds.active_alias if _ds else None,
-            previous_doc_count=_ds.document_count if _ds else 0,
+            previous_state=previous_state,
         )
         raise
 
@@ -1988,6 +1996,7 @@ def ingest_dataset_csv(
             transaction_month_coverage=_tx_month_coverage,
             ingestion_id=ingestion_id,
             mapping_persistence=result_mapping_policy,
+            previous_state=previous_state,
         )
         result.conversion_stats = {
             "rows_total": stats["rows_total"],

@@ -6,7 +6,7 @@ All tools are dataset-scoped — no global mutable state.
 """
 
 import json
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from mcp.server.fastmcp import FastMCP
 
@@ -264,19 +264,21 @@ def register_dataset_tools(mcp: FastMCP) -> None:
             JSON with the updated dataset.
         """
         mgr = _manager()
-        try:
-            ds = mgr.get_dataset(dataset_id)
-        except DatasetNotFound:
-            return _to_json({"error": f"dataset {dataset_id!r} not found"})
+        changes: Dict[str, Any] = {}
         if name:
-            ds.dataset_name = name
+            changes["dataset_name"] = name
         if description:
-            ds.description = description
+            changes["description"] = description
         if currency:
-            ds.currency = currency
+            changes["currency"] = currency
         if allow_subunit is not None:
-            ds.allow_subunit = allow_subunit
-        mgr.update_dataset(ds)
+            changes["allow_subunit"] = allow_subunit
+        try:
+            ds = mgr.update_dataset(dataset_id, **changes)
+        except LookupError:
+            return _to_json({"error": f"dataset {dataset_id!r} not found"})
+        except ValueError as exc:
+            return _to_json({"error": str(exc)})
         return _to_json({
             "updated": True,
             "dataset_id": ds.dataset_id,

@@ -10,6 +10,7 @@ Covers:
 - QueryTransactionParams.dataset_id scoping
 - Capability profile persistence
 """
+from tests.dataset_fixture import persist_dataset_fixture
 
 import json
 import os
@@ -82,7 +83,7 @@ class TestDatasetManagerLifecycle:
         mgr = self._make_manager()
         ds = mgr.create_dataset("Invalid")
         ds.status = "deleted"  # terminal state: mark_active must reject
-        mgr.update_dataset(ds)
+        persist_dataset_fixture(mgr.repo, ds)
         with pytest.raises((InvalidTransition, ValueError)):
             mgr.mark_active(ds.dataset_id, "idx", "alias", 10)
 
@@ -480,7 +481,9 @@ class TestFailureRecovery:
         previous index, and the dataset must be FAILED (recoverable)."""
         mgr = self._make_manager()
         ds = mgr.create_dataset(name="recovery-test", source_filename="x.csv", currency="IDR")
-        mgr.mark_validated(ds.dataset_id)
+        mgr.mark_active(
+            ds.dataset_id, "financial-x-2024", "financial-x-active", 0,
+        )
         ing_id = mgr.begin_ingestion(
             ds.dataset_id, source_filename="x.csv", file_hash="h",
             staging_index="financial-x-2025", previous_index="financial-x-2024",
@@ -522,9 +525,7 @@ class TestFailureRecovery:
         # Recovery: failed → validated (legal lifecycle transition)
         from financial_mcp.datasets.lifecycle import assert_transition
         assert_transition("failed", "validated")
-        ds2 = mgr.get_dataset(ds.dataset_id)
-        ds2.status = "validated"
-        mgr.repo.update_dataset(ds2)
+        mgr.mark_validated(ds.dataset_id)
         ing_id2 = mgr.begin_ingestion(
             ds.dataset_id, source_filename="y.csv", file_hash="h2",
             staging_index="financial-y-2025b", previous_index=None, document_count=0,
@@ -926,7 +927,11 @@ class TestReconciliation:
         mgr = self._make_manager()
         self._mgr = mgr
         ds = mgr.create_dataset(name="rec-2", source_filename="y.csv", currency="IDR")
-        mgr.mark_validated(ds.dataset_id)
+        from financial_mcp.es_client import dataset_alias
+        alias = dataset_alias(ds.dataset_id)
+        mgr.mark_active(
+            ds.dataset_id, "financial-y-2024", alias, 50,
+        )
         ing_id = mgr.begin_ingestion(
             ds.dataset_id, source_filename="y.csv", file_hash="h",
             staging_index="financial-y-2025", previous_index="financial-y-2024",
@@ -934,8 +939,6 @@ class TestReconciliation:
         )
         # Resolver: alias still serves the OLD index — positive proof the
         # alias switch never happened.
-        from financial_mcp.es_client import dataset_alias
-        alias = dataset_alias(ds.dataset_id)
         def resolver(ali):
             return "financial-y-2024" if ali == alias else None
 
@@ -984,7 +987,7 @@ class TestReconciliation:
         # (simulates a crash between mark_validated and begin_ingestion)
         ds_ingest = mgr.get_dataset(ds.dataset_id)
         ds_ingest.status = "ingesting"
-        mgr.repo.update_dataset(ds_ingest)
+        persist_dataset_fixture(mgr.repo, ds_ingest)
 
         results = mgr.reconcile_stuck_ingestions(lambda ali: None)
         assert len(results) == 1
@@ -1262,7 +1265,7 @@ class TestToolExecution:
             ),
         }
         ds.capability_profile = cap
-        mgr.repo.update_dataset(ds)
+        persist_dataset_fixture(mgr.repo, ds)
         mgr.repo.close()
 
         orig_manager = cg._manager

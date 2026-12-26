@@ -8,6 +8,7 @@ F-060  One authoritative post-ingestion capability recomputation flow;
        ingestion success and capability-update outcome are reported
        separately.
 """
+from tests.dataset_fixture import persist_dataset_fixture
 
 import json
 
@@ -287,7 +288,7 @@ def _make_dataset(tmp_path, allow_subunit=True, currency="USD",
     )
     if active_alias:
         ds.active_alias = active_alias
-        mgr.update_dataset(ds)
+        persist_dataset_fixture(mgr.repo, ds)
     return db, ds
 
 

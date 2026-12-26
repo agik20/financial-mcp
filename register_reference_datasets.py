@@ -115,11 +115,13 @@ def _refresh_metadata(ds, spec, dry_run: bool, mgr):
 
     # Persist metadata on a fresh record (same guard as F-064).
     fresh = mgr.get_dataset(ds.dataset_id)
-    fresh.column_mapping = mapping.to_dict()
-    fresh.capability_profile = cap
+    fresh = mgr.update_dataset(
+        fresh.dataset_id,
+        column_mapping=mapping.to_dict(),
+        capability_profile=cap,
+    )
     if fresh.status in (DatasetStatus.CREATED, DatasetStatus.FAILED):
-        fresh.status = DatasetStatus.VALIDATED
-    mgr.update_dataset(fresh)
+        fresh = mgr.mark_validated(fresh.dataset_id)
 
     checked = mgr.get_dataset(ds.dataset_id)
     if not checked.column_mapping or checked.capability_profile is None:

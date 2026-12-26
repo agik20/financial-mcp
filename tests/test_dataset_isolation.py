@@ -4,6 +4,7 @@ These tests exercise :func:`require_dataset` through the real tool code
 paths (no bypass fixture) against a real temp SQLite registry, and prove
 that invalid dataset requests never reach Elasticsearch.
 """
+from tests.dataset_fixture import persist_dataset_fixture
 
 import json
 
@@ -176,7 +177,7 @@ class TestRequireDatasetEnforcement:
         mgr = _make_registry(str(tmp_path))
         ds = mgr.list_datasets()[0]
         ds.status = DatasetStatus.DELETED
-        mgr.repo.update_dataset(ds)
+        persist_dataset_fixture(mgr.repo, ds)
         mgr.repo.close()
         return ds.dataset_id
 
@@ -208,7 +209,7 @@ class TestRequireDatasetEnforcement:
         ds.status = DatasetStatus.ACTIVE
         ds.active_index = "financial-" + ds.dataset_id + "-20250101-000000"
         ds.active_alias = dataset_alias(ds.dataset_id)
-        mgr.repo.update_dataset(ds)
+        persist_dataset_fixture(mgr.repo, ds)
         mgr.repo.close()
 
         captured = {}
@@ -239,7 +240,7 @@ class TestRequireDatasetEnforcement:
         mgr = _make_registry(str(tmp_path))
         ds = mgr.list_datasets()[0]
         ds.status = DatasetStatus.PROFILING
-        mgr.repo.update_dataset(ds)
+        persist_dataset_fixture(mgr.repo, ds)
         mgr.repo.close()
 
         orig = cg._manager
@@ -286,7 +287,7 @@ class TestRequireDatasetEnforcement:
         ds.status = DatasetStatus.ACTIVE
         ds.active_index = "financial-" + ds.dataset_id + "-20250101-000000"
         ds.active_alias = dataset_alias(ds.dataset_id)
-        mgr.repo.update_dataset(ds)
+        persist_dataset_fixture(mgr.repo, ds)
         mgr.repo.close()
 
         seen = []

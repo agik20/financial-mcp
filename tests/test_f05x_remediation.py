@@ -19,6 +19,7 @@ Covers:
          ingest success is preserved and reported separately from any
          capability-update failure
 """
+from tests.dataset_fixture import persist_dataset_fixture
 
 import json
 import pytest
@@ -89,7 +90,7 @@ class TestAllowSubunitPersistence:
         ds = mgr.create_dataset(name="u")
         assert ds.allow_subunit is False
         ds.allow_subunit = True
-        mgr.update_dataset(ds)
+        persist_dataset_fixture(mgr.repo, ds)
         reloaded = DatasetManager(db_path=db).get_dataset(ds.dataset_id)
         assert reloaded.allow_subunit is True
 
@@ -787,7 +788,7 @@ class TestRecomputeCapabilities:
         )
         ds.column_mapping = cm.to_dict()
         ds.active_alias = "financial-test-active"
-        mgr.update_dataset(ds)
+        persist_dataset_fixture(mgr.repo, ds)
         return mgr, ds
 
     def test_recompute_persists_profile(self, tmp_path):

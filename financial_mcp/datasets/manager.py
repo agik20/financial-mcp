@@ -7,10 +7,25 @@ I/O dependency so the manager can be tested with a temp SQLite DB.
 
 import os
 import sqlite3
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    List,
+    Literal,
+    Optional,
+    Tuple,
+    Union,
+    overload,
+)
 
 from financial_mcp.datasets.lifecycle import InvalidTransition, assert_transition
-from financial_mcp.datasets.models import Dataset, DatasetStatus, IngestionRecord
+from financial_mcp.datasets.models import (
+    Dataset,
+    DatasetStatus,
+    IngestionRecord,
+    IngestionStartSnapshot,
+)
 from financial_mcp.datasets.repository import DatasetRepository, _DEFAULT_DB_PATH
 from financial_mcp.datasets.models import CapabilityProfile
 
@@ -82,17 +97,20 @@ class DatasetManager:
             raise DatasetNotFound(f"dataset {dataset_id!r} not found")
         return ds
 
-    def update_dataset(self, dataset: Dataset) -> Dataset:
-        self.repo.update_dataset(dataset)
-        return dataset
+    def update_dataset(self, dataset_id: str, **changes: Any) -> Dataset:
+        """Patch only explicitly supplied mutable metadata fields."""
+        return self.repo.update_dataset(dataset_id, **changes)
 
     # -- lifecycle ---------------------------------------------------------
 
     def _transition(self, ds: Dataset, target: str) -> Dataset:
         assert_transition(ds.status, target)
-        ds.status = target
-        self.repo.update_dataset(ds)
-        return ds
+        if not self.repo.conditional_transition(
+            ds.dataset_id, from_status=ds.status, to_status=target,
+        ):
+            fresh = self.get_dataset(ds.dataset_id)
+            raise InvalidTransition(fresh.status, target)
+        return self.get_dataset(ds.dataset_id)
 
     def mark_profiling(self, dataset_id: str) -> Dataset:
         return self._transition(self.get_dataset(dataset_id), DatasetStatus.PROFILING)
@@ -149,11 +167,9 @@ class DatasetManager:
 
     def ingest_start(self, dataset_id: str) -> Dataset:
         """Transition to INGESTING.  Call before starting the ES staging flow."""
-        ds = self.get_dataset(dataset_id)
-        assert_transition(ds.status, DatasetStatus.INGESTING)
-        ds.status = DatasetStatus.INGESTING
-        self.repo.update_dataset(ds)
-        return ds
+        return self._transition(
+            self.get_dataset(dataset_id), DatasetStatus.INGESTING
+        )
 
     # -- Phase 6.3: guarded ingestion lifecycle ----------------------------
     #
@@ -164,17 +180,44 @@ class DatasetManager:
     # and left the canonical CLI path (python -m financial_mcp.ingest
     # --csv) with no lifecycle at all (Phase 6.3 audit defects D1/D2/D7).
 
+    @overload
     def start_ingestion(
         self,
         dataset_id: str,
         source_filename: str = "",
         file_hash: str = "",
-    ) -> Tuple[Optional[str], Optional[str]]:
+        *,
+        with_snapshot: Literal[True],
+    ) -> tuple[
+        Optional[str], Optional[str], Optional[IngestionStartSnapshot]
+    ]: ...
+
+    @overload
+    def start_ingestion(
+        self,
+        dataset_id: str,
+        source_filename: str = "",
+        file_hash: str = "",
+        *,
+        with_snapshot: Literal[False] = False,
+    ) -> tuple[Optional[str], Optional[str]]: ...
+
+    def start_ingestion(
+        self,
+        dataset_id: str,
+        source_filename: str = "",
+        file_hash: str = "",
+        *,
+        with_snapshot: bool = False,
+    ) -> Union[
+        tuple[Optional[str], Optional[str]],
+        tuple[Optional[str], Optional[str], Optional[IngestionStartSnapshot]],
+    ]:
         """Guarded begin of one ingestion attempt (Phase 6.3, contract B).
 
         Atomically transitions the dataset to INGESTING and opens a
         durable ``in_progress`` ingestion record carrying the
-        *previous active index* as recovery intent (saga property C.2).
+        complete pre-ingestion state as recovery intent (saga property C.2).
         Every transition is a conditional SQL update guarded by the
         status that was just read, so two concurrent attempts for the
         same dataset can never both win (B.8): the loser is rejected
@@ -185,26 +228,54 @@ class DatasetManager:
         machine (FAILED -> INGESTING is not a legal transition).
 
         Returns:
-            ``(ingestion_id, None)`` on success, or
-            ``(None, reason)`` when the attempt must not start.
+            By default, ``(ingestion_id, None)`` on success or
+            ``(None, reason)`` on rejection. With ``with_snapshot=True``,
+            the authoritative pre-ingestion snapshot is appended to the tuple.
 
         The record's ``staging_index`` starts empty (the name is unknown
         until the ES probe) and is filled in via
         :meth:`DatasetRepository.update_ingestion_staging` before any
         bulk write or alias change.
         """
-        ds = self.get_dataset(dataset_id)
         # Phase 6.3.1 (P0): the status transition AND the ingestion_history
         # INSERT run in ONE SQLite transaction (repository
         # .start_ingestion_atomic).  A crash between them can no longer
         # leave an INGESTING dataset without the attempt record that owns
         # it — the transaction rolls back as a unit.
-        return self.repo.start_ingestion_atomic(
+        started = self.repo.start_ingestion_atomic(
             dataset_id,
             source_filename=source_filename,
             file_hash=file_hash,
-            previous_index=ds.active_index,  # durable previous-active intent (C.2)
         )
+        return started if with_snapshot else started[:2]
+
+    @overload
+    def start_ingestion_with_mapping(
+        self,
+        dataset_id: str,
+        source_filename: str,
+        mapping_dict: Dict[str, Any],
+        value_type_hints: Optional[Dict[str, str]] = None,
+        *,
+        with_snapshot: Literal[True],
+    ) -> tuple[
+        Optional[str],
+        Optional[str],
+        str,
+        Dict[str, Any],
+        Optional[IngestionStartSnapshot],
+    ]: ...
+
+    @overload
+    def start_ingestion_with_mapping(
+        self,
+        dataset_id: str,
+        source_filename: str,
+        mapping_dict: Dict[str, Any],
+        value_type_hints: Optional[Dict[str, str]] = None,
+        *,
+        with_snapshot: Literal[False] = False,
+    ) -> tuple[Optional[str], Optional[str], str, Dict[str, Any]]: ...
 
     def start_ingestion_with_mapping(
         self,
@@ -212,19 +283,26 @@ class DatasetManager:
         source_filename: str,
         mapping_dict: Dict[str, Any],
         value_type_hints: Optional[Dict[str, str]] = None,
-    ) -> tuple[Optional[str], Optional[str], str, Dict[str, Any]]:
+        *,
+        with_snapshot: bool = False,
+    ) -> Union[
+        tuple[Optional[str], Optional[str], str, Dict[str, Any]],
+        tuple[
+            Optional[str],
+            Optional[str],
+            str,
+            Dict[str, Any],
+            Optional[IngestionStartSnapshot],
+        ],
+    ]:
         """Choose/persist the mapping and lock it for a complete ingestion."""
-        try:
-            ds = self.get_dataset(dataset_id)
-        except DatasetNotFound as exc:
-            return None, str(exc), "not_found", {}
-        return self.repo.start_ingestion_with_mapping_atomic(
+        started = self.repo.start_ingestion_with_mapping_atomic(
             dataset_id,
             source_filename=source_filename,
             mapping_dict=mapping_dict,
             value_type_hints=value_type_hints,
-            previous_index=ds.active_index,
         )
+        return started if with_snapshot else started[:4]
 
     def note_staging_index(self, ingestion_id: str, staging_index: str) -> bool:
         """Persist the staging-index name on an open ingestion record
@@ -240,6 +318,19 @@ class DatasetManager:
         record or unknown id).
         """
         return self.repo.update_ingestion_staging(ingestion_id, staging_index)
+
+    def get_ingestion_start_snapshot(
+        self, ingestion_id: str,
+    ) -> Optional[IngestionStartSnapshot]:
+        record = self.repo.get_ingestion(ingestion_id)
+        if record is None or not record.previous_status:
+            return None
+        return IngestionStartSnapshot(
+            status=record.previous_status,
+            active_index=record.previous_index,
+            active_alias=record.previous_alias,
+            document_count=record.previous_document_count,
+        )
 
     def finish_ingestion_success(
         self,
@@ -357,6 +448,7 @@ class DatasetManager:
         previous_index: Optional[str] = None,
         previous_alias: Optional[str] = None,
         previous_doc_count: int = 0,
+        previous_state: Optional[IngestionStartSnapshot] = None,
     ) -> str:
         """Terminal resolution of a failed attempt (B.5).
 
@@ -371,6 +463,26 @@ class DatasetManager:
         Returns ``"ok"`` or ``"failed: <reason>"``.
         """
         try:
+            record = self.repo.get_ingestion(ingestion_id)
+            if previous_state is None and record is not None:
+                if record.previous_status:
+                    previous_state = IngestionStartSnapshot(
+                        status=record.previous_status,
+                        active_index=record.previous_index,
+                        active_alias=record.previous_alias,
+                        document_count=record.previous_document_count,
+                    )
+                else:
+                    if previous_index is None:
+                        previous_index = record.previous_index
+                    if previous_alias is None:
+                        previous_alias = record.previous_alias
+                    if previous_doc_count == 0:
+                        previous_doc_count = record.previous_document_count
+            if previous_state is not None:
+                previous_index = previous_state.active_index
+                previous_alias = previous_state.active_alias
+                previous_doc_count = previous_state.document_count
             self.repo.complete_ingestion(ingestion_id, "failed", error)
             ds = self.get_dataset(dataset_id)
             if previous_index:
@@ -411,20 +523,26 @@ class DatasetManager:
     def delete_dataset(self, dataset_id: str) -> Dataset:
         """Mark a dataset as deleted.  Only ACTIVE/CREATED/FAILED/VALIDATED
         datasets may be deleted; an INGESTING dataset must not be deleted
-        mid-flight.  Deletion is a two-step transition:
-        current -> deleting -> deleted (SQLite row marked deleted + history purged).
+        mid-flight. The conditional DELETING claim prevents a concurrent
+        ingestion start; the final status and history purge share a transaction.
         """
-        ds = self.get_dataset(dataset_id)
-        if ds.status == DatasetStatus.INGESTING:
-            raise ValueError(
-                f"cannot delete dataset {dataset_id!r} while ingestion is in progress"
+        status = self.repo.claim_dataset_deletion(dataset_id)
+        if status is None:
+            raise DatasetNotFound(f"dataset {dataset_id!r} not found")
+        if status == DatasetStatus.DELETED:
+            return self.get_dataset(dataset_id)
+        if status != DatasetStatus.DELETING:
+            if status == DatasetStatus.INGESTING:
+                raise ValueError(
+                    f"cannot delete dataset {dataset_id!r} while ingestion "
+                    "is in progress"
+                )
+            raise InvalidTransition(status, DatasetStatus.DELETING)
+        if not self.repo.delete_dataset(dataset_id):
+            raise RuntimeError(
+                f"failed to finalize deletion for dataset {dataset_id!r}"
             )
-        assert_transition(ds.status, DatasetStatus.DELETING)
-        ds.status = DatasetStatus.DELETING
-        self.repo.update_dataset(ds)
-        self.repo.delete_dataset(dataset_id)
-        ds.status = DatasetStatus.DELETED
-        return ds
+        return self.get_dataset(dataset_id)
 
     # -- ingestion history -------------------------------------------------
 
@@ -437,15 +555,22 @@ class DatasetManager:
         previous_index: Optional[str],
         document_count: int,
     ) -> str:
-        ds = self.get_dataset(dataset_id)
-        assert_transition(ds.status, DatasetStatus.INGESTING)
-        ds.status = DatasetStatus.INGESTING
-        ds.source_filename = source_filename
-        self.repo.update_dataset(ds)
-        return self.repo.record_ingestion(
-            dataset_id, source_filename, file_hash, staging_index,
-            previous_index, document_count,
+        """Legacy wrapper; the repository's transaction determines prior state.
+
+        ``previous_index`` remains accepted for call compatibility but is
+        intentionally not used as recovery intent.
+        """
+        ingestion_id, error, _snapshot = self.repo.start_ingestion_atomic(
+            dataset_id,
+            source_filename=source_filename,
+            file_hash=file_hash,
+            staging_index=staging_index,
+            document_count=document_count,
+            persist_source_filename=True,
         )
+        if ingestion_id is None:
+            raise ValueError(error or "failed to start ingestion")
+        return ingestion_id
 
     def complete_ingestion(
         self,
@@ -649,7 +774,11 @@ class DatasetManager:
             alias = dataset_alias(ds.dataset_id)
             actual_target = _resolve_alias_safely(resolve_alias_target, alias)
             expected_target = last_ing.staging_index
-            previous = last_ing.previous_index or ds.active_index
+            previous = (
+                last_ing.previous_index
+                if last_ing.previous_status
+                else (last_ing.previous_index or ds.active_index)
+            )
 
             if last_ing.status == "completed":
                 if expected_target and actual_target == expected_target:
@@ -982,12 +1111,22 @@ class DatasetManager:
                 last_ing.ingestion_id, "failed", reason,
             )
         if previous:
+            previous_alias = (
+                last_ing.previous_alias
+                if last_ing.previous_status
+                else ds.active_alias
+            )
+            previous_count = (
+                last_ing.previous_document_count
+                if last_ing.previous_status
+                else ds.document_count
+            )
             ok = self.repo.conditional_activate(
                 ds.dataset_id,
                 from_status=DatasetStatus.INGESTING,
                 active_index=previous,
-                active_alias=ds.active_alias or alias,
-                document_count=ds.document_count,
+                active_alias=previous_alias or alias,
+                document_count=previous_count,
                 last_ingested_at=ds.last_ingested_at or now,
             )
             if ok:
@@ -1092,8 +1231,9 @@ class DatasetManager:
             signed_coverage=signed_coverage,
             transaction_month_coverage=transaction_month_coverage,
         )
-        dataset.capability_profile = cap_profile
-        self.repo.update_dataset(dataset)
+        self.repo.update_dataset(
+            dataset_id, capability_profile=cap_profile,
+        )
         return cap_profile
 
     def recompute_capabilities(
@@ -1215,7 +1355,9 @@ class DatasetManager:
                 dataset_id, ingestion_id, cap_profile,
             )
         else:
-            self.repo.update_dataset(dataset)
+            self.repo.update_dataset(
+                dataset_id, capability_profile=cap_profile,
+            )
         return cap_profile
 
     def fail_capability_recomputation(

@@ -102,16 +102,19 @@ def _make_active_ds(mgr: DatasetManager, name: str = "ac") -> Dataset:
         prompts={"monthly_report": CapabilityStatus(status="supported")},
         transaction_month_coverage=["2025-01", "2025-02"],
     )
-    ds2 = mgr.get_dataset(ds.dataset_id)
-    ds2.capability_profile = prof
-    mgr.update_dataset(ds2)
+    ds2 = mgr.update_dataset(
+        ds.dataset_id, capability_profile=prof,
+    )
     cg._manager._inst = mgr
     return ds2
 
 
-def _set_status(ds: Dataset, status: str) -> Dataset:
-    ds.status = status
-    return ds
+def _force_status_for_test(mgr: DatasetManager, dataset_id: str, status: str) -> None:
+    with mgr.repo.conn:
+        mgr.repo.conn.execute(
+            "UPDATE datasets SET status=? WHERE dataset_id=?",
+            (status, dataset_id),
+        )
 
 
 def _make_in_mgr_with_status(tmp_path, name: str, status: str) -> tuple:
@@ -123,8 +126,9 @@ def _make_in_mgr_with_status(tmp_path, name: str, status: str) -> tuple:
     mgr = _mgr(tmp_path)
     ds = mgr.create_dataset(name=name)
     if status != DatasetStatus.CREATED:
-        # Use repo-level update to bypass lifecycle asserts for terminal states
-        mgr.repo.update_dataset(_set_status(mgr.get_dataset(ds.dataset_id), status))
+        # This fixture deliberately constructs states unreachable via the
+        # public lifecycle API, including terminal and recovery edge states.
+        _force_status_for_test(mgr, ds.dataset_id, status)
     cg._manager._inst = mgr
     return mgr, ds.dataset_id
 
@@ -273,7 +277,7 @@ class TestReconcileContract:
         mgr.ingest_start(ds.dataset_id)
         # Simulate a concurrent write that ran BEFORE reconcile: status is
         # now ACTIVE — the dataset no longer qualifies as "stuck INGESTING".
-        mgr.repo.update_dataset(_set_status(mgr.get_dataset(ds.dataset_id), DatasetStatus.ACTIVE))
+        _force_status_for_test(mgr, ds.dataset_id, DatasetStatus.ACTIVE)
         results = mgr.reconcile_stuck_ingestions(lambda ali: None)
         # The dataset is no longer INGESTING at the time of the list scan,
         # so reconcile correctly finds zero stuck rows.
@@ -441,9 +445,7 @@ class TestL3RecomputePath:
             ds.dataset_id,
             transaction_month_coverage=["2025-01"],
         )
-        ds2 = mgr.get_dataset(ds.dataset_id)
-        ds2.capability_profile = prof
-        mgr.update_dataset(ds2)
+        mgr.update_dataset(ds.dataset_id, capability_profile=prof)
 
         new_months = ["2025-02", "2025-03", "2025-04"]
         cap = mgr.recompute_capabilities(ds.dataset_id,
@@ -463,9 +465,7 @@ class TestL3RecomputePath:
             ds.dataset_id,
             transaction_month_coverage=["2024-11", "2024-12"],
         )
-        ds2 = mgr.get_dataset(ds.dataset_id)
-        ds2.capability_profile = prof
-        mgr.update_dataset(ds2)
+        mgr.update_dataset(ds.dataset_id, capability_profile=prof)
 
         cap = mgr.recompute_capabilities(ds.dataset_id,
                                          transaction_month_coverage=None)
@@ -515,9 +515,7 @@ class TestMonthlyNoDataWarning:
             transaction_month_coverage=months,
             coverage_computed=coverage_computed,
         )
-        ds2 = mgr.get_dataset(ds.dataset_id)
-        ds2.capability_profile = prof
-        mgr.update_dataset(ds2)
+        mgr.update_dataset(ds.dataset_id, capability_profile=prof)
         cg._manager._inst = mgr
         return ds.dataset_id
 

@@ -16,7 +16,12 @@ from typing import Any, Dict, List, Optional
 
 from pydantic import ValidationError
 
-from financial_mcp.datasets.models import CapabilityProfile, Dataset, IngestionRecord
+from financial_mcp.datasets.models import (
+    CapabilityProfile,
+    Dataset,
+    IngestionRecord,
+    IngestionStartSnapshot,
+)
 
 
 class CorruptCapabilityProfileError(RuntimeError):
@@ -37,7 +42,7 @@ class CorruptCapabilityProfileError(RuntimeError):
         )
 
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 #: Migration steps from version N-1 to N, keyed by the version being
 #: *reached*.  Each entry is a list of raw SQL statements executed in
@@ -69,6 +74,11 @@ _SCHEMA_MIGRATIONS: Dict[int, List[str]] = {
                               LIKE '%.csv'
                       )
                )""",
+    ],
+    5: [
+               "ALTER TABLE ingestion_history ADD COLUMN previous_alias TEXT",
+               "ALTER TABLE ingestion_history ADD COLUMN previous_document_count INTEGER NOT NULL DEFAULT 0",
+               "ALTER TABLE ingestion_history ADD COLUMN previous_status TEXT NOT NULL DEFAULT ''",
     ],
 }
 
@@ -107,6 +117,9 @@ CREATE TABLE IF NOT EXISTS ingestion_history (
     file_hash         TEXT NOT NULL DEFAULT '',
     staging_index     TEXT NOT NULL DEFAULT '',
     previous_index    TEXT,
+    previous_alias    TEXT,
+    previous_document_count INTEGER NOT NULL DEFAULT 0,
+    previous_status   TEXT NOT NULL DEFAULT '',
     document_count    INTEGER NOT NULL DEFAULT 0,
     status            TEXT NOT NULL DEFAULT 'in_progress',
     error_message     TEXT,
@@ -172,6 +185,21 @@ def _row_to_ingestion(row: sqlite3.Row) -> IngestionRecord:
         file_hash=row["file_hash"],
         staging_index=row["staging_index"],
         previous_index=row["previous_index"],
+        previous_alias=(
+            row["previous_alias"]
+            if "previous_alias" in row.keys()
+            else None
+        ),
+        previous_document_count=(
+            row["previous_document_count"]
+            if "previous_document_count" in row.keys()
+            else 0
+        ),
+        previous_status=(
+            row["previous_status"]
+            if "previous_status" in row.keys()
+            else ""
+        ),
         document_count=row["document_count"],
         status=row["status"],
         error_message=row["error_message"],
@@ -226,17 +254,13 @@ class DatasetRepository:
         while version < SCHEMA_VERSION:
             version += 1
             for stmt in _SCHEMA_MIGRATIONS[version]:
-                if (
-                    version == 4
-                    and stmt.startswith(
-                        "ALTER TABLE ingestion_history ADD COLUMN "
-                    )
-                ):
+                if stmt.startswith("ALTER TABLE "):
+                    table_name = stmt.split()[2]
                     column_name = stmt.split("ADD COLUMN ", 1)[1].split()[0]
                     columns = {
                         row["name"]
                         for row in conn.execute(
-                            "PRAGMA table_info(ingestion_history)"
+                            f"PRAGMA table_info({table_name})"
                         ).fetchall()
                     }
                     if column_name in columns:
@@ -332,35 +356,94 @@ class DatasetRepository:
         rows = self.conn.execute(query).fetchall()
         return [_row_to_dataset(r) for r in rows]
 
-    def update_dataset(self, dataset: Dataset) -> None:
-        self.conn.execute(
-            """UPDATE datasets SET
-               dataset_name=?, description=?, status=?, source_filename=?,
-               file_path=?, currency=?, allow_subunit=?,
-               column_mapping=?, value_type_hints=?, capability_profile=?,
-               active_index=?, active_alias=?, document_count=?,
-               updated_at=?, last_ingested_at=?
-               WHERE dataset_id=?""",
-            (
-                dataset.dataset_name,
-                dataset.description,
-                dataset.status,
-                dataset.source_filename,
-                dataset.file_path,
-                dataset.currency,
-                int(dataset.allow_subunit),
-                json.dumps(dataset.column_mapping),
-                json.dumps(dataset.value_type_hints),
-                json.dumps(dataset.capability_profile.model_dump()) if dataset.capability_profile else "null",
-                dataset.active_index,
-                dataset.active_alias,
-                dataset.document_count,
-                _utcnow(),
-                dataset.last_ingested_at,
-                dataset.dataset_id,
-            ),
-        )
-        self.conn.commit()
+    def update_dataset(self, dataset_id: str, **changes: Any) -> Dataset:
+        """Apply an explicit mutable-metadata patch, never a stale row image."""
+        if not isinstance(dataset_id, str):
+            raise TypeError(
+                "update_dataset requires a dataset_id and explicit metadata "
+                "fields; Dataset snapshots cannot be saved"
+            )
+        allowed_fields = {
+            "dataset_name",
+            "description",
+            "source_filename",
+            "file_path",
+            "currency",
+            "allow_subunit",
+            "column_mapping",
+            "value_type_hints",
+            "capability_profile",
+        }
+        invalid_fields = set(changes) - allowed_fields
+        if invalid_fields:
+            raise ValueError(
+                "dataset metadata patch cannot update lifecycle or "
+                f"Elasticsearch state fields: {sorted(invalid_fields)}"
+            )
+        if not changes:
+            dataset = self.get_dataset(dataset_id)
+            if dataset is None:
+                raise LookupError(f"dataset {dataset_id!r} not found")
+            return dataset
+
+        configuration_fields = {
+            "source_filename",
+            "file_path",
+            "currency",
+            "allow_subunit",
+            "column_mapping",
+            "value_type_hints",
+            "capability_profile",
+        }
+        assignments: List[str] = []
+        params: List[Any] = []
+        for field, value in changes.items():
+            if field in ("column_mapping", "value_type_hints"):
+                value = json.dumps(value)
+            elif field == "capability_profile":
+                value = (
+                    json.dumps(value.model_dump())
+                    if value is not None
+                    else "null"
+                )
+            elif field == "allow_subunit":
+                value = int(value)
+            assignments.append(f"{field}=?")
+            params.append(value)
+        assignments.append("updated_at=?")
+        params.append(_utcnow())
+        params.append(dataset_id)
+
+        with self.conn:
+            locked = self.conn.execute(
+                "UPDATE datasets SET updated_at=updated_at WHERE dataset_id=?",
+                (dataset_id,),
+            )
+            if locked.rowcount == 0:
+                raise LookupError(f"dataset {dataset_id!r} not found")
+            row = self.conn.execute(
+                "SELECT status FROM datasets WHERE dataset_id=?",
+                (dataset_id,),
+            ).fetchone()
+            status = row["status"]
+            if status in ("deleting", "deleted"):
+                raise ValueError(
+                    f"cannot update dataset metadata in status {status!r}"
+                )
+            if status == "ingesting" and configuration_fields.intersection(changes):
+                raise ValueError(
+                    "dataset configuration cannot change while ingestion is "
+                    "unresolved"
+                )
+            self.conn.execute(
+                f"UPDATE datasets SET {', '.join(assignments)} "
+                "WHERE dataset_id=?",
+                tuple(params),
+            )
+        dataset = self.get_dataset(dataset_id)
+        if dataset is None:
+            raise LookupError(f"dataset {dataset_id!r} not found")
+        return dataset
 
     def conditional_activate(
         self,
@@ -541,8 +624,10 @@ class DatasetRepository:
         dataset_id: str,
         source_filename: str = "",
         file_hash: str = "",
-        previous_index: Optional[str] = None,
-    ) -> tuple[Optional[str], Optional[str]]:
+        staging_index: str = "",
+        document_count: int = 0,
+        persist_source_filename: bool = False,
+    ) -> tuple[Optional[str], Optional[str], Optional[IngestionStartSnapshot]]:
         """Atomically transition a dataset to INGESTING and open its
         durable ``in_progress`` ingestion record (Phase 6.3.1, P0).
 
@@ -558,24 +643,37 @@ class DatasetRepository:
         win: the loser gets ``(None, reason)`` with no write applied.
 
         Returns:
-            ``(ingestion_id, None)`` when the attempt started, or
-            ``(None, reason)`` when it was rejected or rolled back.
+            ``(ingestion_id, None, snapshot)`` when the attempt started, or
+            ``(None, reason, None)`` when it was rejected or rolled back.
         """
         ingestion_id = f"ing_{secrets.token_hex(6)}"
         now = _utcnow()
         try:
             with self.conn:
+                locked = self.conn.execute(
+                    "UPDATE datasets SET updated_at=updated_at WHERE dataset_id=?",
+                    (dataset_id,),
+                )
+                if locked.rowcount == 0:
+                    return None, f"dataset {dataset_id!r} not found", None
                 row = self.conn.execute(
-                    "SELECT status FROM datasets WHERE dataset_id=?",
+                    """SELECT status, active_index, active_alias, document_count
+                         FROM datasets WHERE dataset_id=?""",
                     (dataset_id,),
                 ).fetchone()
                 if row is None:
-                    return None, f"dataset {dataset_id!r} not found"
+                    return None, f"dataset {dataset_id!r} not found", None
                 status = row["status"]
+                snapshot = IngestionStartSnapshot(
+                    status=status,
+                    active_index=row["active_index"],
+                    active_alias=row["active_alias"],
+                    document_count=row["document_count"],
+                )
                 if status in ("deleting", "deleted"):
                     return None, (
                         f"cannot start ingestion for dataset in status {status!r}"
-                    )
+                    ), None
                 if status == "ingesting":
                     # Phase 6.3.1 (P0): an attempt is already running.  The
                     # guarded UPDATE below would otherwise match the same
@@ -586,7 +684,7 @@ class DatasetRepository:
                         f"concurrent ingestion attempt detected for dataset "
                         f"{dataset_id!r}; this attempt was rejected before any "
                         "Elasticsearch state was touched"
-                    )
+                    ), None
                 if status == "failed":
                     cur = self.conn.execute(
                         "UPDATE datasets SET status='validated', updated_at=? "
@@ -596,43 +694,56 @@ class DatasetRepository:
                     if cur.rowcount == 0:
                         return None, (
                             "concurrent state change while retrying from FAILED"
-                        )
+                        ), None
                     status = "validated"
-                cur = self.conn.execute(
-                    "UPDATE datasets SET status='ingesting', updated_at=? "
-                    "WHERE dataset_id=? AND status=?",
-                    (now, dataset_id, status),
-                )
+                if persist_source_filename:
+                    cur = self.conn.execute(
+                        """UPDATE datasets
+                             SET status='ingesting', source_filename=?,
+                                 updated_at=?
+                           WHERE dataset_id=? AND status=?""",
+                        (source_filename, now, dataset_id, status),
+                    )
+                else:
+                    cur = self.conn.execute(
+                        "UPDATE datasets SET status='ingesting', updated_at=? "
+                        "WHERE dataset_id=? AND status=?",
+                        (now, dataset_id, status),
+                    )
                 if cur.rowcount == 0:
                     return None, (
                         f"concurrent ingestion attempt detected for dataset "
                         f"{dataset_id!r}; this attempt was rejected before any "
                         "Elasticsearch state was touched"
-                    )
+                    ), None
                 self.conn.execute(
                     """INSERT INTO ingestion_history
                        (ingestion_id, dataset_id, source_filename, file_hash,
-                        staging_index, previous_index, document_count, status,
-                        error_message, created_at, completed_at)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                        staging_index, previous_index, previous_alias,
+                        previous_document_count, previous_status, document_count,
+                        status, error_message, created_at, completed_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         ingestion_id,
                         dataset_id,
                         source_filename,
                         file_hash,
-                        "",                 # staging unknown until the ES probe
-                        previous_index,     # durable previous-active intent (C.2)
-                        0,
+                        staging_index,
+                        snapshot.active_index,
+                        snapshot.active_alias,
+                        snapshot.document_count,
+                        snapshot.status,
+                        document_count,
                         "in_progress",
                         None,
                         now,
                         None,
                     ),
                 )
-            return ingestion_id, None
+            return ingestion_id, None, snapshot
         except sqlite3.Error as exc:
             # ``with self.conn`` already rolled the transaction back.
-            return None, f"failed to record ingestion attempt: {exc}"
+            return None, f"failed to record ingestion attempt: {exc}", None
 
     def start_ingestion_with_mapping_atomic(
         self,
@@ -640,8 +751,13 @@ class DatasetRepository:
         source_filename: str,
         mapping_dict: Dict[str, Any],
         value_type_hints: Optional[Dict[str, str]],
-        previous_index: Optional[str] = None,
-    ) -> tuple[Optional[str], Optional[str], str, Dict[str, Any]]:
+    ) -> tuple[
+        Optional[str],
+        Optional[str],
+        str,
+        Dict[str, Any],
+        Optional[IngestionStartSnapshot],
+    ]:
         """Resolve/persist the authoritative mapping and start ingestion
         in the same SQLite write transaction."""
         ingestion_id = f"ing_{secrets.token_hex(6)}"
@@ -655,18 +771,25 @@ class DatasetRepository:
                     (dataset_id,),
                 )
                 if locked.rowcount == 0:
-                    return None, f"dataset {dataset_id!r} not found", "not_found", {}
+                    return None, f"dataset {dataset_id!r} not found", "not_found", {}, None
                 row = self.conn.execute(
-                    "SELECT status FROM datasets WHERE dataset_id=?",
+                    """SELECT status, active_index, active_alias, document_count
+                         FROM datasets WHERE dataset_id=?""",
                     (dataset_id,),
                 ).fetchone()
                 if row is None:
-                    return None, f"dataset {dataset_id!r} not found", "not_found", {}
+                    return None, f"dataset {dataset_id!r} not found", "not_found", {}, None
                 status = row["status"]
+                snapshot = IngestionStartSnapshot(
+                    status=status,
+                    active_index=row["active_index"],
+                    active_alias=row["active_alias"],
+                    document_count=row["document_count"],
+                )
                 if status in ("deleting", "deleted", "ingesting"):
                     return None, (
                         f"cannot start ingestion for dataset in status {status!r}"
-                    ), policy, {}
+                    ), policy, {}, None
 
                 policy = self._persist_mapping_for_ingestion(
                     dataset_id, mapping_dict, value_type_hints,
@@ -705,7 +828,7 @@ class DatasetRepository:
                     if cur.rowcount == 0:
                         return None, (
                             "concurrent state change while retrying from FAILED"
-                        ), policy, {}
+                        ), policy, {}, None
                     status = "validated"
                 cur = self.conn.execute(
                     "UPDATE datasets SET status='ingesting', updated_at=? "
@@ -717,26 +840,30 @@ class DatasetRepository:
                         f"concurrent ingestion attempt detected for dataset "
                         f"{dataset_id!r}; this attempt was rejected before any "
                         "Elasticsearch state was touched"
-                    ), policy, {}
+                    ), policy, {}, None
                 self.conn.execute(
                     """INSERT INTO ingestion_history
                        (ingestion_id, dataset_id, source_filename, file_hash,
-                        staging_index, previous_index, document_count, status,
-                        error_message, capability_status, created_at, completed_at)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        staging_index, previous_index, previous_alias,
+                        previous_document_count, previous_status, document_count,
+                        status, error_message, capability_status, created_at,
+                        completed_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         ingestion_id, dataset_id, source_filename, "",
-                        "", previous_index, 0, "in_progress", None, "pending",
-                        now, None,
+                        "", snapshot.active_index, snapshot.active_alias,
+                        snapshot.document_count, snapshot.status, 0,
+                        "in_progress", None, "pending", now, None,
                     ),
                 )
-            return ingestion_id, None, policy, authoritative
+            return ingestion_id, None, policy, authoritative, snapshot
         except (sqlite3.Error, ValueError) as exc:
             return (
                 None,
                 f"failed to resolve mapping/start ingestion: {exc}",
                 f"failed: {exc}",
                 {},
+                None,
             )
 
     def _persist_mapping_for_ingestion(
@@ -929,20 +1056,61 @@ class DatasetRepository:
         self.conn.commit()
         return affected.rowcount > 0
 
-    def delete_dataset(self, dataset_id: str) -> bool:
-        """Mark a dataset deleted and cascade-delete its ingestion history.
+    def claim_dataset_deletion(self, dataset_id: str) -> Optional[str]:
+        """Conditionally claim deletion and return the resulting/current status."""
+        allowed = ("created", "validated", "active", "failed")
+        with self.conn:
+            self.conn.execute(
+                "UPDATE datasets SET updated_at=updated_at WHERE dataset_id=?",
+                (dataset_id,),
+            )
+            row = self.conn.execute(
+                "SELECT status FROM datasets WHERE dataset_id=?",
+                (dataset_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            status = row["status"]
+            if status == "deleting":
+                return status
+            if status not in allowed:
+                return status
+            cur = self.conn.execute(
+                """UPDATE datasets SET status='deleting', updated_at=?
+                     WHERE dataset_id=? AND status=?
+                       AND NOT EXISTS (
+                           SELECT 1 FROM ingestion_history
+                            WHERE dataset_id=? AND status='in_progress'
+                       )""",
+                (_utcnow(), dataset_id, status, dataset_id),
+            )
+            if cur.rowcount == 1:
+                return "deleting"
+            current = self.conn.execute(
+                "SELECT status FROM datasets WHERE dataset_id=?",
+                (dataset_id,),
+            ).fetchone()
+            return current["status"] if current is not None else None
 
-        Returns True when a row was actually updated.
-        """
-        cur = self.conn.execute(
-            "UPDATE datasets SET status='deleted', updated_at=? WHERE dataset_id=?",
-            (_utcnow(), dataset_id),
-        )
-        self.conn.execute(
-            "DELETE FROM ingestion_history WHERE dataset_id=?", (dataset_id,)
-        )
-        self.conn.commit()
-        return cur.rowcount > 0
+    def delete_dataset(self, dataset_id: str) -> bool:
+        """Finalize an already claimed deletion and purge history atomically."""
+        with self.conn:
+            cur = self.conn.execute(
+                """UPDATE datasets SET status='deleted', updated_at=?
+                     WHERE dataset_id=? AND status='deleting'""",
+                (_utcnow(), dataset_id),
+            )
+            if cur.rowcount == 1:
+                self.conn.execute(
+                    "DELETE FROM ingestion_history WHERE dataset_id=?",
+                    (dataset_id,),
+                )
+                return True
+            row = self.conn.execute(
+                "SELECT status FROM datasets WHERE dataset_id=?",
+                (dataset_id,),
+            ).fetchone()
+            return bool(row is not None and row["status"] == "deleted")
 
     # -- ingestion history --------------------------------------------------
 
@@ -1081,3 +1249,10 @@ class DatasetRepository:
             (dataset_id,),
         ).fetchall()
         return [_row_to_ingestion(r) for r in rows]
+
+    def get_ingestion(self, ingestion_id: str) -> Optional[IngestionRecord]:
+        row = self.conn.execute(
+            "SELECT * FROM ingestion_history WHERE ingestion_id=?",
+            (ingestion_id,),
+        ).fetchone()
+        return _row_to_ingestion(row) if row is not None else None

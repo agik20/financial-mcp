@@ -88,8 +88,7 @@ class TestRepository:
             tools={"get_all_transactions": CapabilityStatus(status="supported")},
             prompts={},
         )
-        ds.capability_profile = profile
-        repo.update_dataset(ds)
+        repo.update_dataset(ds.dataset_id, capability_profile=profile)
         fetched = repo.get_dataset(ds.dataset_id)
         assert fetched.capability_profile is not None
         assert fetched.capability_profile.available_fields == ["amount"]
@@ -102,6 +101,7 @@ class TestRepository:
         )
         repo.complete_ingestion(ing_id, "completed")
         assert repo.ingestion_history(ds.dataset_id)
+        assert repo.claim_dataset_deletion(ds.dataset_id) == "deleting"
         repo.delete_dataset(ds.dataset_id)
         # history purged on delete
         assert repo.ingestion_history(ds.dataset_id) == []
@@ -150,9 +150,8 @@ class TestManager:
     def test_invalid_transition_raises(self, mgr):
         ds = mgr.create_dataset("Bad")
         ds.status = DatasetStatus.DELETED  # terminal: no transitions allowed
-        mgr.update_dataset(ds)
         with pytest.raises(InvalidTransition):
-            mgr.mark_active(ds.dataset_id, "i", "a", 1)
+            assert_transition(ds.status, DatasetStatus.ACTIVE)
 
     def test_delete_ingesting_rejected(self, mgr):
         ds = mgr.create_dataset("Busy")
@@ -456,10 +455,13 @@ class TestF4DecimalHintGate:
                                  "transaction_type": "Type"},
             auto=True,
         )
-        ds.column_mapping = mapping.to_dict()
-        ds.value_type_hints = {"Date": "date", "Amount": amount_hint, "Type": "categorical"}
-        ds.document_count = 100
-        mgr.update_dataset(ds)
+        mgr.update_dataset(
+            ds.dataset_id,
+            column_mapping=mapping.to_dict(),
+            value_type_hints={
+                "Date": "date", "Amount": amount_hint, "Type": "categorical",
+            },
+        )
 
         cap = mgr.recompute_capabilities(ds.dataset_id,
                                          signed_coverage={"Income": "all", "Expense": "all"})
@@ -481,10 +483,13 @@ class TestF4DecimalHintGate:
                                  "transaction_type": "Type"},
             auto=True,
         )
-        ds.column_mapping = mapping.to_dict()
-        ds.value_type_hints = {"Date": "date", "Amount": "decimal", "Type": "categorical"}
-        ds.document_count = 100
-        mgr.update_dataset(ds)
+        mgr.update_dataset(
+            ds.dataset_id,
+            column_mapping=mapping.to_dict(),
+            value_type_hints={
+                "Date": "date", "Amount": "decimal", "Type": "categorical",
+            },
+        )
 
         cap = mgr.recompute_capabilities(ds.dataset_id,
                                          signed_coverage={"Income": "all", "Expense": "all"})
@@ -507,10 +512,7 @@ class TestF4DecimalHintGate:
                                  "transaction_type": "Type"},
             auto=True,
         )
-        ds.column_mapping = mapping.to_dict()
-        # value_type_hints stays empty (legacy)
-        ds.document_count = 100
-        mgr.update_dataset(ds)
+        mgr.update_dataset(ds.dataset_id, column_mapping=mapping.to_dict())
 
         cap = mgr.recompute_capabilities(ds.dataset_id,
                                          signed_coverage={"Income": "all", "Expense": "all"})

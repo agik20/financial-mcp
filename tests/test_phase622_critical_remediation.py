@@ -12,6 +12,7 @@ AC11 — reconcile_stuck_ingestions operational limitation is documented
 AC13 — canonical field single source of truth
 AC14 — dataset A/B/C partition completeness
 """
+from tests.dataset_fixture import persist_dataset_fixture
 
 import json
 import os
@@ -177,7 +178,7 @@ class TestCoverageUnknownVsEmpty:
             coverage_computed=False,  # UNKNOWN — producer never ran
         )
         ds.capability_profile = prof
-        mgr.update_dataset(ds)
+        persist_dataset_fixture(mgr.repo, ds)
 
         mgr2 = _mgr(tmp_path)
         loaded = mgr2.get_dataset(ds.dataset_id)
@@ -198,7 +199,7 @@ class TestCoverageUnknownVsEmpty:
             coverage_computed=True,  # producer ran, found no valid dates
         )
         ds.capability_profile = prof
-        mgr.update_dataset(ds)
+        persist_dataset_fixture(mgr.repo, ds)
 
         mgr2 = _mgr(tmp_path)
         import financial_mcp.server as srv
@@ -215,7 +216,7 @@ class TestCoverageUnknownVsEmpty:
             transaction_month_coverage=["2025-01", "2025-02", "2025-03"],
         )
         ds.capability_profile = prof
-        mgr.update_dataset(ds)
+        persist_dataset_fixture(mgr.repo, ds)
 
         mgr2 = _mgr(tmp_path)
         import financial_mcp.server as srv
@@ -247,7 +248,7 @@ class TestCoverageUnknownVsEmpty:
         )
         ds2 = mgr.get_dataset(ds.dataset_id)
         ds2.capability_profile = prof
-        mgr.update_dataset(ds2)
+        persist_dataset_fixture(mgr.repo, ds2)
 
         import financial_mcp.server as srv
         import financial_mcp.tools.capability_guard as cg
@@ -280,7 +281,7 @@ class TestCoveragePersistenceRoundTrip:
             transaction_month_coverage=months,
         )
         ds.capability_profile = prof
-        mgr.update_dataset(ds)
+        persist_dataset_fixture(mgr.repo, ds)
 
         # Simulate a new process (new manager instance, same DB)
         mgr2 = _mgr(tmp_path)
@@ -312,7 +313,7 @@ class TestCoveragePersistenceRoundTrip:
             transaction_month_coverage=["2025-06", "2025-07"],
         )
         ds.capability_profile = prof
-        mgr.update_dataset(ds)
+        persist_dataset_fixture(mgr.repo, ds)
 
         # Now recompute WITHOUT passing transaction_month_coverage (None → preserve)
         cap = mgr.recompute_capabilities(
@@ -341,7 +342,7 @@ class TestCoveragePersistenceRoundTrip:
             transaction_month_coverage=["2025-01"],
         )
         ds.capability_profile = prof
-        mgr.update_dataset(ds)
+        persist_dataset_fixture(mgr.repo, ds)
 
         new_months = ["2025-03", "2025-04", "2025-05"]
         cap = mgr.recompute_capabilities(
@@ -407,7 +408,7 @@ class TestMonthlyWarningLogic:
         )
         ds2 = mgr.get_dataset(ds.dataset_id)
         ds2.capability_profile = prof
-        mgr.update_dataset(ds2)
+        persist_dataset_fixture(mgr.repo, ds2)
         import financial_mcp.tools.capability_guard as cg
         cg._manager._inst = mgr
         return ds.dataset_id, mgr
@@ -449,7 +450,7 @@ class TestMonthlyWarningLogic:
             coverage_computed=False,
         )
         ds.capability_profile = prof
-        mgr.update_dataset(ds)
+        persist_dataset_fixture(mgr.repo, ds)
         result = srv.monthly_report("2099-12", dataset_id=ds_id)
         assert "PERINGATAN" not in result, \
             f"must not warn when coverage is unknown; got: ...{result[-200:]}"
@@ -566,8 +567,9 @@ class TestConditionalAtomicTransitions:
                             document_count=100)
         repo = self._make_repo(tmp_path)
         # Set ACTIVE directly to simulate a concurrent successful recovery
-        mgr.repo.update_dataset(
-            _set_status(mgr.get_dataset(ds.dataset_id), DatasetStatus.ACTIVE)
+        persist_dataset_fixture(
+            mgr.repo,
+            _set_status(mgr.get_dataset(ds.dataset_id), DatasetStatus.ACTIVE),
         )
         ok = repo.conditional_fail(
             ds.dataset_id, from_status=DatasetStatus.INGESTING,

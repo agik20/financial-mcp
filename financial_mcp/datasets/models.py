@@ -195,6 +195,9 @@ class IngestionRecord(BaseModel):
     file_hash: str = ""
     staging_index: str = ""
     previous_index: Optional[str] = None
+    previous_alias: Optional[str] = None
+    previous_document_count: int = 0
+    previous_status: str = ""
     document_count: int = 0
     status: str = "in_progress"  # in_progress | completed | failed
     error_message: Optional[str] = None
@@ -204,3 +207,12 @@ class IngestionRecord(BaseModel):
     capability_error: Optional[str] = None
     created_at: str = ""
     completed_at: Optional[str] = None
+
+
+class IngestionStartSnapshot(BaseModel):
+    """Dataset state captured inside the transaction that starts ingestion."""
+
+    status: str
+    active_index: Optional[str] = None
+    active_alias: Optional[str] = None
+    document_count: int = 0

@@ -21,6 +21,7 @@ AC07 prompt discovery + healthy monthly_report prompt
 AC08 corrupted monthly_report prompt -> error, session recovers
 AC09 clean session/process shutdown, no orphan, cleanup on failure
 """
+from tests.dataset_fixture import persist_dataset_fixture
 
 import asyncio
 import json
@@ -72,7 +73,7 @@ def _seed_healthy(mgr: DatasetManager, name: str) -> str:
     )
     fresh = mgr.get_dataset(ds.dataset_id)
     fresh.capability_profile = prof
-    mgr.update_dataset(fresh)
+    persist_dataset_fixture(mgr.repo, fresh)
     return ds.dataset_id
 
 

@@ -8,6 +8,7 @@ check_prompt_capability(dataset_id, "monthly_report", month=...) evaluates
 only the selected branch's tools.  A partial/unsupported dependency in the
 *unselected* branch does not degrade the result.
 """
+from tests.dataset_fixture import persist_dataset_fixture
 
 from typing import Dict
 
@@ -84,7 +85,7 @@ class TestBranchAwareMonthlyReport:
             "get_financial_summary": "supported",
         })
         ds.capability_profile = prof
-        mgr.update_dataset(ds)
+        persist_dataset_fixture(mgr.repo, ds)
         guard = check_prompt_capability(ds.dataset_id, "monthly_report", month="2026-01")
         assert guard is None, f"expected None, got {guard}"
 
@@ -102,7 +103,7 @@ class TestBranchAwareMonthlyReport:
             "get_financial_summary": "partial",
         })
         ds.capability_profile = prof
-        mgr.update_dataset(ds)
+        persist_dataset_fixture(mgr.repo, ds)
         guard = check_prompt_capability(ds.dataset_id, "monthly_report", month="2026-01")
         assert guard is None, (
             f"explicit-month branch must not be degraded by "
@@ -123,7 +124,7 @@ class TestBranchAwareMonthlyReport:
             "get_financial_summary": "partial",
         })
         ds.capability_profile = prof
-        mgr.update_dataset(ds)
+        persist_dataset_fixture(mgr.repo, ds)
         guard = check_prompt_capability(ds.dataset_id, "monthly_report", month="")
         assert guard is not None, "expected guard (partial), got None"
         assert guard.get("status") == "partial", f"got {guard}"
@@ -142,7 +143,7 @@ class TestBranchAwareMonthlyReport:
             "get_financial_summary": "supported",
         })
         ds.capability_profile = prof
-        mgr.update_dataset(ds)
+        persist_dataset_fixture(mgr.repo, ds)
         guard = check_prompt_capability(ds.dataset_id, "monthly_report", month="2026-01")
         assert guard is not None, "expected guard (partial), got None"
         assert guard.get("status") == "partial", f"got {guard}"
@@ -161,7 +162,7 @@ class TestBranchAwareMonthlyReport:
             "get_financial_summary": "supported",
         })
         ds.capability_profile = prof
-        mgr.update_dataset(ds)
+        persist_dataset_fixture(mgr.repo, ds)
         guard = check_prompt_capability(ds.dataset_id, "monthly_report", month="")
         assert guard is None, (
             f"no-month branch must not be degraded by "
@@ -182,7 +183,7 @@ class TestBranchAwareMonthlyReport:
             "get_financial_summary": "supported",
         })
         ds.capability_profile = prof
-        mgr.update_dataset(ds)
+        persist_dataset_fixture(mgr.repo, ds)
         guard_explicit = check_prompt_capability(
             ds.dataset_id, "monthly_report", month="2026-01"
         )
@@ -261,7 +262,7 @@ class TestMonthlyReportPromptHandler:
             "get_financial_summary": "supported",
         })
         ds.capability_profile = prof
-        mgr.update_dataset(ds)
+        persist_dataset_fixture(mgr.repo, ds)
         from financial_mcp.server import monthly_report
         result = monthly_report("2026-01", dataset_id=ds.dataset_id)
         assert "tidak dapat digenerate" not in result
