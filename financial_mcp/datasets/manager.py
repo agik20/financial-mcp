@@ -205,6 +205,26 @@ class DatasetManager:
             previous_index=ds.active_index,  # durable previous-active intent (C.2)
         )
 
+    def start_ingestion_with_mapping(
+        self,
+        dataset_id: str,
+        source_filename: str,
+        mapping_dict: Dict[str, Any],
+        value_type_hints: Optional[Dict[str, str]] = None,
+    ) -> tuple[Optional[str], Optional[str], str, Dict[str, Any]]:
+        """Choose/persist the mapping and lock it for a complete ingestion."""
+        try:
+            ds = self.get_dataset(dataset_id)
+        except DatasetNotFound as exc:
+            return None, str(exc), "not_found", {}
+        return self.repo.start_ingestion_with_mapping_atomic(
+            dataset_id,
+            source_filename=source_filename,
+            mapping_dict=mapping_dict,
+            value_type_hints=value_type_hints,
+            previous_index=ds.active_index,
+        )
+
     def note_staging_index(self, ingestion_id: str, staging_index: str) -> bool:
         """Persist the staging-index name on an open ingestion record
         (Phase 6.3, C.1/C.2).
@@ -227,6 +247,7 @@ class DatasetManager:
         active_index: str,
         active_alias: str,
         doc_count: int,
+        defer_activation: bool = False,
     ) -> str:
         """Terminal resolution of a successful attempt (C.4-C.6).
 
@@ -236,6 +257,10 @@ class DatasetManager:
         index the alias already targets — exactly the state
         :meth:`reconcile_stuck_ingestions` resolves by inspecting the
         actual alias (SQLite state is never trusted blindly).
+
+        When ``defer_activation`` is true, verified active-index metadata is
+        persisted while retaining ``INGESTING`` until capability
+        recomputation releases the CSV mapping guard.
 
         Returns ``"ok"`` or ``"failed: <reason>"``; the ingestion's ES
         success is never downgraded by a metadata failure — the
@@ -248,6 +273,21 @@ class DatasetManager:
                 ingestion_id, "completed",
                 staging_index=active_index, document_count=doc_count,
             )
+            if defer_activation:
+                ok = self.repo.conditional_set_ingestion_metadata(
+                    dataset_id,
+                    active_index=active_index,
+                    active_alias=active_alias,
+                    document_count=doc_count,
+                    last_ingested_at=now,
+                )
+                if ok:
+                    return "ok"
+                fresh = self.get_dataset(dataset_id)
+                return (
+                    f"failed: dataset status changed concurrently to "
+                    f"{fresh.status!r}; left INGESTING for reconcile_stuck_ingestions"
+                )
             ok = self.repo.conditional_activate(
                 dataset_id,
                 from_status=DatasetStatus.INGESTING,
@@ -263,6 +303,41 @@ class DatasetManager:
                     and fresh.active_index == active_index
                     and fresh.active_alias == active_alias):
                 return "ok"  # concurrent writer reached the same state
+            return (
+                f"failed: dataset status changed concurrently to "
+                f"{fresh.status!r}; left INGESTING for reconcile_stuck_ingestions"
+            )
+        except Exception as exc:  # noqa: BLE001 — report, never fail the ingest
+            return f"failed: {exc}"
+
+    def activate_after_capability_recomputation(
+        self,
+        dataset_id: str,
+        active_index: str,
+        active_alias: str,
+        doc_count: int,
+    ) -> str:
+        """Release the mapping guard only after its capability profile exists."""
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        try:
+            ok = self.repo.conditional_activate(
+                dataset_id,
+                from_status=DatasetStatus.INGESTING,
+                active_index=active_index,
+                active_alias=active_alias,
+                document_count=doc_count,
+                last_ingested_at=now,
+            )
+            if ok:
+                return "ok"
+            fresh = self.get_dataset(dataset_id)
+            if (
+                fresh.status == DatasetStatus.ACTIVE
+                and fresh.active_index == active_index
+                and fresh.active_alias == active_alias
+            ):
+                return "ok"
             return (
                 f"failed: dataset status changed concurrently to "
                 f"{fresh.status!r}; left INGESTING for reconcile_stuck_ingestions"

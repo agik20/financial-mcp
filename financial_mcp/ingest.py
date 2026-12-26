@@ -1228,11 +1228,13 @@ def run_ingest(
             # confirmed AND final verification passed.  Uncertain outcomes
             # (update_outcome_unknown / postcondition_failed) fall through
             # to the error path below and must NOT mark the dataset active.
-            # Saga ordering: the ingestion record is completed FIRST, then
-            # the dataset row is conditionally activated — a crash between
-            # the two leaves exactly the INGESTING+completed state that
-            # reconcile_stuck_ingestions resolves against the live alias.
+            # Saga ordering: the ingestion record is completed FIRST. CSV
+            # mapping runs defer activation until capability recomputation
+            # finishes, keeping the mapping guard for the entire lifecycle.
             if dataset_id and ingestion_id:
+                mapping_is_locked = mapping_persistence in (
+                    "persisted", "refreshed_auto", "preserved_manual",
+                )
                 try:
                     result.metadata_persistence = (
                         _dataset_manager().finish_ingestion_success(
@@ -1241,6 +1243,7 @@ def run_ingest(
                             active_index=staging,
                             active_alias=alias,
                             doc_count=result.indexed_docs,
+                            defer_activation=mapping_is_locked,
                         )
                     )
                 except Exception as exc:  # noqa: BLE001
@@ -1276,6 +1279,15 @@ def run_ingest(
                             transaction_month_coverage=(
                                 result.transaction_month_coverage
                             ),
+                        )
+                    )
+                if mapping_is_locked and result.metadata_persistence == "ok":
+                    result.metadata_persistence = (
+                        _dataset_manager().activate_after_capability_recomputation(
+                            dataset_id,
+                            active_index=staging,
+                            active_alias=alias,
+                            doc_count=result.indexed_docs,
                         )
                     )
                 # Phase 6.3.2: "consistent" requires the dataset metadata
@@ -1802,9 +1814,18 @@ def ingest_dataset_csv(
         currency = currency or "IDR"
         allow_subunit = allow_subunit or False
 
-    mapping_source = "caller"
     hints: Dict[str, str] = {}
-    if mapping is None or not getattr(mapping, "canonical_to_source", None):
+    has_mapping = bool(getattr(mapping, "canonical_to_source", None))
+    if (
+        not has_mapping
+        and _ds is not None
+        and _ds.column_mapping
+        and not _ds.column_mapping.get("auto", False)
+    ):
+        from financial_mcp.schema.mapper import ColumnMapping
+        mapping = ColumnMapping.from_dict(_ds.column_mapping)
+        has_mapping = True
+    if not has_mapping:
         # F-064: treat an empty/skeleton ColumnMapping the same as "no
         # mapping" — otherwise convert_csv resolves no fields and every row
         # silently becomes a skipped record ("0/N rows converted").
@@ -1819,7 +1840,6 @@ def ingest_dataset_csv(
                 mapping=resolved,
             )
         mapping = resolved
-        mapping_source = "auto"
         # F4 fix: capture source-column type hints now, while the CSV is
         # still profiled in hand.  Later live recompute paths
         # (run_ingest / recompute_capabilities) never re-read the CSV,
@@ -1830,103 +1850,97 @@ def ingest_dataset_csv(
             if isinstance(c, dict) and "name" in c
         }
 
-    # Phase 6.3.1 (P1): persist the RESOLVED column_mapping (auto-generated
-    # or caller-supplied) BEFORE capability recomputation, which rebuilds
-    # its synthetic profile from the stored mapping and would otherwise
-    # fail with "no stored column_mapping" or see an empty mapping.
-    # Phase 6.3.3 (ownership): a stored manual mapping (auto=False) is
-    # NEVER overwritten; a stored automatic mapping (auto=True) is
-    # refreshed; an empty mapping is filled.  The decision is atomic in
-    # SQLite (guarded UPDATE, no app-side read-then-write).
-    result_mapping_policy = _persist_resolved_mapping(
-        dataset_id, mapping, hints, mapping_source,
+    mapping_dict = mapping.to_dict()
+    manager = _dataset_manager()
+    ingestion_id, start_error, result_mapping_policy, authoritative_mapping = (
+        manager.start_ingestion_with_mapping(
+            dataset_id,
+            os.path.basename(csv_path),
+            mapping_dict,
+            hints or None,
+        )
     )
+    if ingestion_id is None:
+        result = IngestResult(
+            error=(
+                "authoritative mapping unavailable; Elasticsearch ingestion "
+                f"aborted: {start_error}"
+            ),
+            mapping_persistence=result_mapping_policy,
+        )
+        logger.error(result.error)
+        return result
+    from financial_mcp.schema.mapper import ColumnMapping
+    mapping = ColumnMapping.from_dict(authoritative_mapping)
 
-    docs, stats = convert_csv(
-        csv_path,
-        dataset_id,
-        mapping,
-        currency=currency,
-        allow_subunit=allow_subunit,
-        delimiter=delimiter,
-    )
+    try:
+        docs, stats = convert_csv(
+            csv_path,
+            dataset_id,
+            mapping,
+            currency=currency,
+            allow_subunit=allow_subunit,
+            delimiter=delimiter,
+        )
+        for idx, doc in enumerate(docs, start=1):
+            doc_clean = {k: v for k, v in doc.items() if not k.startswith("_")}
+            try:
+                validate_flexible_doc(
+                    doc_clean,
+                    currency=currency,
+                    allow_subunit=allow_subunit,
+                )
+            except ValueError as exc:
+                raise ValueError(
+                    f"Flexible validation failed at doc {idx}: {exc}"
+                ) from exc
 
-    # Validate every document with the flexible validator
-    for idx, doc in enumerate(docs, start=1):
-        doc_clean = {k: v for k, v in doc.items() if not k.startswith("_")}
-        try:
-            validate_flexible_doc(
-                doc_clean,
-                currency=currency,
-                allow_subunit=allow_subunit,
-            )
-        except ValueError as exc:
-            raise ValueError(
-                f"Flexible validation failed at doc {idx}: {exc}"
-            ) from exc
+        seen: set = set()
+        for doc in docs:
+            tid = doc["transaction_id"]
+            if tid in seen:
+                raise ValueError(
+                    f"Duplicate transaction_id in source data: {tid}"
+                )
+            seen.add(tid)
 
-    # Duplicate ID check (generated IDs are content-addressed, but source
-    # IDs can repeat if the same transaction appears in two exports)
-    seen: set = set()
-    for doc in docs:
-        tid = doc["transaction_id"]
-        if tid in seen:
-            raise ValueError(f"Duplicate transaction_id in source data: {tid}")
-        seen.add(tid)
+        from financial_mcp.schema.coverage import (
+            compute_post_conversion_coverage,
+            compute_transaction_month_coverage,
+        )
+        _signed_coverage = compute_post_conversion_coverage(docs)
+        _tx_month_coverage = compute_transaction_month_coverage(docs)
 
-    # F-054: post-conversion signed_amount coverage — the canonical signal
-    # for the dataset's "signed_amount" capability.  Computed on the same
-    # document list that is validated and indexed, so it reflects exactly
-    # what the tools will see.
-    from financial_mcp.schema.coverage import (
-        compute_post_conversion_coverage,
-        compute_transaction_month_coverage,
-    )
-    _signed_coverage = compute_post_conversion_coverage(docs)
-    # Phase 6.2.2: extract transaction month coverage from the canonical
-    # transaction_date values in the same in-memory document list.
-    # This is the authoritative producer: no ES aggregation, no full-index
-    # scan — the docs are already in memory before the bulk stage.
-    _tx_month_coverage = compute_transaction_month_coverage(docs)
+        import json as _json
+        from decimal import Decimal as _Decimal
 
-    # Build a JSON payload and run the staging workflow via the existing
-    # dataset-aware path by writing to a temp file that _load_dataset_documents
-    # can read.  This keeps the alias-switch, bulk, and rollback logic in
-    # one place (run_ingest).
-    #
-    # Monetary values may be Decimal (allow_subunit=True).  json.dumps
-    # cannot serialize Decimal natively; encoding it as an exact JSON
-    # number via float keeps the value through the payload -> json.load
-    # round-trip, where the downstream flexible validator accepts int/float
-    # and bulk-ingests it to ES's scaled_float mapping.
-    import tempfile, os, json as _json
-    from decimal import Decimal as _Decimal
+        def _decimal_to_float(o: _Decimal) -> float:
+            return float(o)
 
-    def _decimal_to_float(o: _Decimal) -> float:
-        return float(o)
-
-    payload = _json.dumps(
-        _payload_docs(docs),
-        ensure_ascii=False,
-        default=_decimal_to_float,
-    )
-
-    # When sub-unit precision is enabled the canonical monetary values may
-    # be Decimal/float; the legacy preflight validates via
-    # validate_transaction, which only accepts int.  In that case run the
-    # dataset-aware loader (validate_flexible_doc) which the sub-unit path
-    # is designed for.  Integer-amount datasets use the same dataset-aware
-    # preflight — the flexible validator covers int datasets as well,
-    # and the strict magnitude invariants are re-checked in run_ingest's
-    # bulk stage via the index mapping.
-    documents = _load_dataset_documents_from_payload(
-        payload, dataset_id, currency=currency, allow_subunit=allow_subunit
-    )
-    with tempfile.NamedTemporaryFile(
-        mode="w", suffix=".json", delete=False, encoding="utf-8"
-    ) as tmp:
-        tmp.write(payload)
-        tmp_path = tmp.name
+        payload = _json.dumps(
+            _payload_docs(docs),
+            ensure_ascii=False,
+            default=_decimal_to_float,
+        )
+        _load_dataset_documents_from_payload(
+            payload, dataset_id, currency=currency,
+            allow_subunit=allow_subunit,
+        )
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".json", delete=False, encoding="utf-8"
+        ) as tmp:
+            tmp.write(payload)
+            tmp_path = tmp.name
+    except Exception as exc:
+        manager.finish_ingestion_failure(
+            dataset_id,
+            ingestion_id,
+            str(exc),
+            previous_index=_ds.active_index if _ds else None,
+            previous_alias=_ds.active_alias if _ds else None,
+            previous_doc_count=_ds.document_count if _ds else 0,
+        )
+        raise
 
     try:
         # F-058: run_ingest re-resolves the persisted configuration
@@ -1944,6 +1958,7 @@ def ingest_dataset_csv(
             dataset_id=dataset_id,
             allow_subunit=allow_subunit,
             transaction_month_coverage=_tx_month_coverage,
+            ingestion_id=ingestion_id,
             mapping_persistence=result_mapping_policy,
         )
         result.conversion_stats = {

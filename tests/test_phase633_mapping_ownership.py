@@ -83,6 +83,15 @@ def _manual_without_description():
     return m
 
 
+def _manual_for_renamed_csv():
+    m = _manual_without_description()
+    m["source_to_canonical"]["tanggal"] = m["source_to_canonical"].pop("date")
+    m["source_to_canonical"]["kind"] = m["source_to_canonical"].pop("type")
+    m["canonical_to_source"]["transaction_date"] = "tanggal"
+    m["canonical_to_source"]["transaction_type"] = "kind"
+    return m
+
+
 class TestOwnershipPersistence:
     def test_empty_mapping_persisted(self, tmp_path, monkeypatch):
         db = str(tmp_path / "ds.sqlite3")
@@ -105,9 +114,8 @@ class TestOwnershipPersistence:
 
     def test_manual_mapping_never_overwritten(self, tmp_path, monkeypatch):
         db = str(tmp_path / "ds.sqlite3")
-        mgr, mod = _patch_run_ingest(
-            monkeypatch, tmp_path, db, FakeESClient()
-        )
+        es = FakeESClient()
+        mgr, mod = _patch_run_ingest(monkeypatch, tmp_path, db, es)
         calls = _use_real_recompute(mgr, monkeypatch)
         manual = _manual_mapping()
         ds = mgr.create_dataset(
@@ -125,6 +133,10 @@ class TestOwnershipPersistence:
         assert _stored_mapping(row) == manual
         assert _stored_mapping(row)["auto"] is False
         assert _capability_profile(row) is not None
+        assert len(es.bulk_documents) == 2
+        assert es.bulk_documents[0]["transaction_date"] == "2026-01-01"
+        assert es.bulk_documents[0]["type"] == "Income"
+        assert "date" not in es.bulk_documents[0]
 
 
 class TestAutoMappingRefresh:
@@ -132,9 +144,8 @@ class TestAutoMappingRefresh:
         self, tmp_path, monkeypatch
     ):
         db = str(tmp_path / "ds.sqlite3")
-        mgr, mod = _patch_run_ingest(
-            monkeypatch, tmp_path, db, FakeESClient()
-        )
+        es = FakeESClient()
+        mgr, mod = _patch_run_ingest(monkeypatch, tmp_path, db, es)
         calls = _use_real_recompute(mgr, monkeypatch)
         ds = mgr.create_dataset(
             name="refresh", currency="IDR", allow_subunit=False,
@@ -153,19 +164,21 @@ class TestAutoMappingRefresh:
         stored = _stored_mapping(row)
         assert stored["canonical_to_source"]["transaction_date"] == "tanggal"
         assert stored["auto"] is True
+        assert es.bulk_documents[0]["transaction_date"] == "2026-01-01"
+        assert es.bulk_documents[0]["type"] == "Income"
+        assert "tanggal" not in es.bulk_documents[0]
         # The recomputation used the refreshed mapping.
         profile = _capability_profile(row)
         assert profile is not None
         assert "transaction_date" in profile["available_fields"]
         assert _history(mgr, ds.dataset_id)[0]["status"] == "completed"
 
-    def test_refresh_failure_skips_recomputation(
+    def test_refresh_failure_aborts_before_elasticsearch(
         self, tmp_path, monkeypatch
     ):
         db = str(tmp_path / "ds.sqlite3")
-        mgr, mod = _patch_run_ingest(
-            monkeypatch, tmp_path, db, FakeESClient()
-        )
+        es = FakeESClient()
+        mgr, mod = _patch_run_ingest(monkeypatch, tmp_path, db, es)
         calls = _use_real_recompute(mgr, monkeypatch)
         ds = mgr.create_dataset(
             name="refreshfail", currency="IDR", allow_subunit=False,
@@ -173,26 +186,24 @@ class TestAutoMappingRefresh:
         )
 
         def boom(*a, **kw):
-            raise RuntimeError("sqlite is locked")
-        monkeypatch.setattr(mgr.repo, "persist_resolved_mapping", boom)
+            raise sqlite3.OperationalError("sqlite is locked")
+        monkeypatch.setattr(mgr.repo, "_persist_mapping_for_ingestion", boom)
 
         res = mod.ingest_dataset_csv(
             _make_renamed_csv(tmp_path), ds.dataset_id
         )
 
-        # ES ingestion outcome preserved and reported accurately.
-        assert res.success, res.error
-        assert res.indexed_docs == 2
+        assert not res.success
+        assert "authoritative mapping unavailable" in res.error
+        assert es.bulk_calls == []
         row = _dataset_row(mgr, ds.dataset_id)
-        assert row["status"] == "active"
-        assert row["document_count"] == 2
-        assert _history(mgr, ds.dataset_id)[0]["status"] == "completed"
-        # Refresh failure is explicit; recompute did NOT run on the old map.
+        assert row["status"] == "created"
+        assert _history(mgr, ds.dataset_id) == []
         assert res.mapping_persistence.startswith("failed:")
         assert "sqlite is locked" in res.mapping_persistence
         assert calls == []
-        assert res.capability_recomputation.startswith("skipped:")
-        assert res.metadata_consistency == "inconsistent"
+        assert res.capability_recomputation is None
+        assert res.metadata_consistency is None
         # The stale automatic mapping is untouched and no profile written.
         assert _stored_mapping(row) == _old_auto_mapping()
         assert _capability_profile(row) is None
@@ -209,20 +220,20 @@ class TestAutoMappingRefresh:
         )
         csv_path = _make_renamed_csv(tmp_path)
 
-        orig = mgr.repo.persist_resolved_mapping
+        orig = mgr.repo._persist_mapping_for_ingestion
         state = {"fail": True}
 
         def flaky(*a, **kw):
             if state["fail"]:
-                raise RuntimeError("transient write error")
+                raise sqlite3.OperationalError("transient write error")
             return orig(*a, **kw)
-        monkeypatch.setattr(mgr.repo, "persist_resolved_mapping", flaky)
+        monkeypatch.setattr(mgr.repo, "_persist_mapping_for_ingestion", flaky)
 
         r1 = mod.ingest_dataset_csv(csv_path, ds.dataset_id)
-        assert r1.success, r1.error
+        assert not r1.success
         assert r1.mapping_persistence.startswith("failed:")
-        assert r1.capability_recomputation.startswith("skipped:")
-        assert r1.metadata_consistency == "inconsistent"
+        assert r1.capability_recomputation is None
+        assert r1.metadata_consistency is None
         assert calls == []
         row1 = _dataset_row(mgr, ds.dataset_id)
         assert _stored_mapping(row1) == _old_auto_mapping()
@@ -242,7 +253,7 @@ class TestAutoMappingRefresh:
         assert profile is not None
         assert "transaction_date" in profile["available_fields"]
         hist = _history(mgr, ds.dataset_id)
-        assert [h["status"] for h in hist] == ["completed", "completed"]
+        assert [h["status"] for h in hist] == ["completed"]
 
 
 class TestConcurrentManualUpdate:
@@ -253,15 +264,14 @@ class TestConcurrentManualUpdate:
         refresh UPDATEs execute must survive: the ownership predicate is
         evaluated inside SQLite after the write lock is held."""
         db = str(tmp_path / "ds.sqlite3")
-        mgr, mod = _patch_run_ingest(
-            monkeypatch, tmp_path, db, FakeESClient()
-        )
+        es = FakeESClient()
+        mgr, mod = _patch_run_ingest(monkeypatch, tmp_path, db, es)
         calls = _use_real_recompute(mgr, monkeypatch)
         ds = mgr.create_dataset(
             name="race", currency="IDR", allow_subunit=False,
             column_mapping=_old_auto_mapping(),
         )
-        manual = _manual_without_description()
+        manual = _manual_for_renamed_csv()
         other = sqlite3.connect(db)
 
         def racing_trace(stmt):
@@ -292,8 +302,78 @@ class TestConcurrentManualUpdate:
         stored = _stored_mapping(row)
         assert stored == manual
         assert stored["auto"] is False
+        assert es.bulk_documents[0]["transaction_date"] == "2026-01-01"
+        assert es.bulk_documents[0]["type"] == "Income"
         # Recompute used the manual mapping, not the auto-resolved one.
         profile = _capability_profile(row)
         assert profile is not None
         assert "description" not in profile["available_fields"]
         assert "category" in profile["available_fields"]
+
+    def test_mapping_is_locked_during_capability_recomputation(
+        self, tmp_path, monkeypatch
+    ):
+        db = str(tmp_path / "ds.sqlite3")
+        es = FakeESClient()
+        mgr, mod = _patch_run_ingest(monkeypatch, tmp_path, db, es)
+        orig_recompute = DatasetManager.recompute_capabilities.__get__(
+            mgr, DatasetManager
+        )
+        manual = _manual_mapping()
+        ds = mgr.create_dataset(
+            name="locked", currency="IDR", allow_subunit=False,
+            column_mapping=manual,
+        )
+        other = sqlite3.connect(db)
+        rejected = []
+
+        def racing_recompute(*args, **kwargs):
+            try:
+                other.execute(
+                    "UPDATE datasets SET column_mapping=? WHERE dataset_id=?",
+                    (json.dumps(_manual_without_description()), ds.dataset_id),
+                )
+                other.commit()
+            except sqlite3.IntegrityError as exc:
+                rejected.append(str(exc))
+                other.rollback()
+            return orig_recompute(*args, **kwargs)
+
+        monkeypatch.setattr(mgr, "recompute_capabilities", racing_recompute)
+        try:
+            res = mod.ingest_dataset_csv(_make_csv(tmp_path), ds.dataset_id)
+        finally:
+            other.close()
+
+        assert res.success, res.error
+        assert rejected and "cannot change during ingestion" in rejected[0]
+        assert _stored_mapping(_dataset_row(mgr, ds.dataset_id)) == manual
+        assert es.bulk_documents[0]["type"] == "Income"
+        assert _capability_profile(_dataset_row(mgr, ds.dataset_id)) is not None
+        assert res.metadata_consistency == "consistent"
+
+    def test_unverifiable_mapping_aborts_before_es(
+        self, tmp_path, monkeypatch
+    ):
+        db = str(tmp_path / "ds.sqlite3")
+        es = FakeESClient()
+        mgr, mod = _patch_run_ingest(monkeypatch, tmp_path, db, es)
+        ds = _make_dataset(mgr)
+
+        def fail_resolution(*args, **kwargs):
+            raise sqlite3.OperationalError("mapping store unavailable")
+        monkeypatch.setattr(
+            mgr.repo, "_persist_mapping_for_ingestion", fail_resolution
+        )
+
+        res = mod.ingest_dataset_csv(_make_csv(tmp_path), ds.dataset_id)
+
+        assert not res.success
+        assert "mapping store unavailable" in res.error
+        assert es.bulk_calls == []
+        assert es.aliases == {}
+        assert res.metadata_consistency is None
+        row = _dataset_row(mgr, ds.dataset_id)
+        assert row["status"] == "created"
+        assert _history(mgr, ds.dataset_id) == []
+        assert _stored_mapping(row) == {}

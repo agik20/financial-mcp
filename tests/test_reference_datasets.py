@@ -685,7 +685,7 @@ def test_subunit_decimal_precision_preserved():
 # Audit: conversion stats on IngestResult (item 4)
 # ---------------------------------------------------------------------------
 
-def test_ingest_result_conversion_stats_structure(monkeypatch):
+def test_ingest_result_conversion_stats_structure(monkeypatch, mgr):
     """ingest_dataset_csv must attach conversion_stats to IngestResult
     so skipped rows are never silently discarded."""
     from financial_mcp.ingest import IngestResult, ingest_dataset_csv
@@ -694,12 +694,14 @@ def test_ingest_result_conversion_stats_structure(monkeypatch):
         return IngestResult(success=True, expected_docs=0, indexed_docs=0)
 
     monkeypatch.setattr("financial_mcp.ingest.run_ingest", fake_run_ingest)
+    monkeypatch.setattr("financial_mcp.ingest._dataset_manager", lambda: mgr)
+    ds = mgr.create_dataset(name="stats", currency="IDR", allow_subunit=False)
 
     ref = next(d for d in REF_DATASETS if "Daily Household" in d["name"])
     p = profile_file(ref["path"])
     m = auto_map(p)
     result = ingest_dataset_csv(
-        ref["path"], "ds_stats", mapping=m,
+        ref["path"], ds.dataset_id, mapping=m,
         currency="IDR", allow_subunit=False, delimiter=";",
     )
     assert result.conversion_stats is not None
@@ -715,7 +717,7 @@ def test_ingest_result_conversion_stats_structure(monkeypatch):
     assert cs["id_strategy"] == "generated"
 
 
-def test_ingest_result_conversion_stats_no_skips():
+def test_ingest_result_conversion_stats_no_skips(monkeypatch, mgr):
     """Dataset C has 0 skipped rows → skipped_details must be []."""
     import financial_mcp.ingest as _ing
     from financial_mcp.ingest import IngestResult, ingest_dataset_csv
@@ -723,21 +725,19 @@ def test_ingest_result_conversion_stats_no_skips():
     def fake_run_ingest(data_path, *, dataset_id=None, allow_subunit=False, **kw):
         return IngestResult(success=True, expected_docs=0, indexed_docs=0)
 
-    orig = _ing.run_ingest
-    _ing.run_ingest = fake_run_ingest
-    try:
-        ref = next(d for d in REF_DATASETS if "Financ - Transactions" in d["name"])
-        p = profile_file(ref["path"])
-        m = auto_map(p)
-        result = ingest_dataset_csv(
-            ref["path"], "ds_c_stats", mapping=m,
-            currency="IDR", allow_subunit=False, delimiter=",",
-        )
-        assert result.conversion_stats is not None
-        assert result.conversion_stats["rows_skipped"] == 0
-        assert result.conversion_stats["skipped_details"] == []
-    finally:
-        _ing.run_ingest = orig
+    monkeypatch.setattr(_ing, "run_ingest", fake_run_ingest)
+    monkeypatch.setattr(_ing, "_dataset_manager", lambda: mgr)
+    ds = mgr.create_dataset(name="stats", currency="IDR", allow_subunit=False)
+    ref = next(d for d in REF_DATASETS if "Financ - Transactions" in d["name"])
+    p = profile_file(ref["path"])
+    m = auto_map(p)
+    result = ingest_dataset_csv(
+        ref["path"], ds.dataset_id, mapping=m,
+        currency="IDR", allow_subunit=False, delimiter=",",
+    )
+    assert result.conversion_stats is not None
+    assert result.conversion_stats["rows_skipped"] == 0
+    assert result.conversion_stats["skipped_details"] == []
 
 
 # ---------------------------------------------------------------------------

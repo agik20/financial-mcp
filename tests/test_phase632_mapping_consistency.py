@@ -8,15 +8,16 @@ not call spies.
 Scenarios:
  1. Auto mapping persistence succeeds -> mapping stored, recompute runs,
     metadata consistent.
- 2. Auto mapping persistence fails -> ES success preserved, recompute
-    skipped, metadata inconsistent, stored mapping not treated as current.
+ 2. Auto mapping persistence fails -> ingestion aborts before ES bulk or
+    alias changes; no mapping is treated as authoritative.
  3. Manual mapping exists -> not overwritten, recompute uses it, result
     reports preserved_manual + consistent.
- 4. Persistence failure then retry -> retry recovers, no false success
-    state recorded on the failed attempt, final consistency correct.
+ 4. Persistence failure then retry -> retry recovers, only the successful
+    ES attempt is recorded, final consistency correct.
 """
 
 import json
+import sqlite3
 
 from financial_mcp.datasets.manager import DatasetManager
 from tests.test_phase631_recovery_gap_closure import (
@@ -67,7 +68,7 @@ def _manual_mapping():
     return {
         "source_to_canonical": {
             "date": "transaction_date",
-            "type": "type",
+            "type": "transaction_type",
             "amount": "amount",
             "category": "category",
             "description": "description",
@@ -75,7 +76,7 @@ def _manual_mapping():
         },
         "canonical_to_source": {
             "transaction_date": "date",
-            "type": "type",
+            "transaction_type": "type",
             "amount": "amount",
             "category": "category",
             "description": "description",
@@ -126,28 +127,26 @@ class TestMappingPersistenceFailure:
         )
 
         def boom(*a, **kw):
-            raise RuntimeError("sqlite is locked")
-        monkeypatch.setattr(mgr.repo, "persist_resolved_mapping", boom)
+            raise sqlite3.OperationalError("sqlite is locked")
+        monkeypatch.setattr(mgr.repo, "_persist_mapping_for_ingestion", boom)
 
         ds = _make_dataset(mgr)
         csv_path = _make_csv(tmp_path)
 
         res = mod.ingest_dataset_csv(csv_path, ds.dataset_id)
 
-        # ES ingestion outcome stays accurately represented.
-        assert res.success, res.error
-        assert res.indexed_docs == 2
+        assert not res.success
+        assert "authoritative mapping unavailable" in res.error
+        assert es.bulk_calls == []
         row = _dataset_row(mgr, ds.dataset_id)
-        assert row["status"] == "active"
-        assert row["document_count"] == 2
-        assert _history(mgr, ds.dataset_id)[0]["status"] == "completed"
-        # Mapping persistence failure is explicit and not treated as success.
+        assert row["status"] == "created"
+        assert _history(mgr, ds.dataset_id) == []
         assert res.mapping_persistence.startswith("failed:")
         assert "sqlite is locked" in res.mapping_persistence
         # Capability recomputation did NOT run against empty/stale mapping.
         assert calls == []
-        assert res.capability_recomputation.startswith("skipped:")
-        assert res.metadata_consistency == "inconsistent"
+        assert res.capability_recomputation is None
+        assert res.metadata_consistency is None
         # Stored mapping is still empty — not silently treated as current.
         assert _stored_mapping(row) == {}
         assert _capability_profile(row) in (None, {})
@@ -177,17 +176,18 @@ class TestMappingPersistenceFailure:
         )
 
         def boom(*a, **kw):
-            raise RuntimeError("disk full")
-        monkeypatch.setattr(mgr.repo, "persist_resolved_mapping", boom)
+            raise sqlite3.OperationalError("disk full")
+        monkeypatch.setattr(mgr.repo, "_persist_mapping_for_ingestion", boom)
 
         csv_path = _make_csv(tmp_path)
         res = mod.ingest_dataset_csv(csv_path, ds.dataset_id)
 
-        assert res.success, res.error
+        assert not res.success
+        assert es.bulk_calls == []
         assert res.mapping_persistence.startswith("failed:")
         assert calls == []
-        assert res.capability_recomputation.startswith("skipped:")
-        assert res.metadata_consistency == "inconsistent"
+        assert res.capability_recomputation is None
+        assert res.metadata_consistency is None
         # Stored mapping is untouched (still the stale one).
         assert _stored_mapping(_dataset_row(mgr, ds.dataset_id)) == stale
 
@@ -226,20 +226,21 @@ class TestRetryRecovery:
         ds = _make_dataset(mgr)
         csv_path = _make_csv(tmp_path)
 
-        orig = mgr.repo.persist_resolved_mapping
+        orig = mgr.repo._persist_mapping_for_ingestion
         state = {"fail": True}
 
         def flaky(*a, **kw):
             if state["fail"]:
-                raise RuntimeError("transient write error")
+                raise sqlite3.OperationalError("transient write error")
             return orig(*a, **kw)
-        monkeypatch.setattr(mgr.repo, "persist_resolved_mapping", flaky)
+        monkeypatch.setattr(mgr.repo, "_persist_mapping_for_ingestion", flaky)
 
         r1 = mod.ingest_dataset_csv(csv_path, ds.dataset_id)
-        assert r1.success, r1.error
+        assert not r1.success
+        assert es.bulk_calls == []
         assert r1.mapping_persistence.startswith("failed:")
-        assert r1.capability_recomputation.startswith("skipped:")
-        assert r1.metadata_consistency == "inconsistent"
+        assert r1.capability_recomputation is None
+        assert r1.metadata_consistency is None
         assert calls == []
         assert _stored_mapping(_dataset_row(mgr, ds.dataset_id)) == {}
         assert _capability_profile(_dataset_row(mgr, ds.dataset_id)) in (
@@ -261,4 +262,4 @@ class TestRetryRecovery:
         assert _capability_profile(row) not in (None, {})
 
         hist = _history(mgr, ds.dataset_id)
-        assert [h["status"] for h in hist] == ["completed", "completed"]
+        assert [h["status"] for h in hist] == ["completed"]

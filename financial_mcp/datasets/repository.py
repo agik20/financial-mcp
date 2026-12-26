@@ -207,6 +207,16 @@ class DatasetRepository:
                 f"Dataset DB schema version {version} != expected {SCHEMA_VERSION}; "
                 "this database is newer than the code — refusing to open"
             )
+        conn.execute(
+            """CREATE TRIGGER IF NOT EXISTS prevent_mapping_update_during_ingestion
+               BEFORE UPDATE OF column_mapping ON datasets
+               WHEN OLD.status='ingesting'
+                    AND NEW.column_mapping != OLD.column_mapping
+               BEGIN
+                   SELECT RAISE(ABORT,
+                       'column_mapping cannot change during ingestion');
+               END"""
+        )
         conn.commit()
 
     @property
@@ -348,6 +358,29 @@ class DatasetRepository:
         self.conn.commit()
         return cur.rowcount > 0
 
+    def conditional_set_ingestion_metadata(
+        self,
+        dataset_id: str,
+        active_index: str,
+        active_alias: str,
+        document_count: int,
+        last_ingested_at: str,
+    ) -> bool:
+        """Persist verified index metadata but retain INGESTING and its
+        mapping guard until capability recomputation is complete."""
+        cur = self.conn.execute(
+            """UPDATE datasets
+                 SET active_index=?, active_alias=?, document_count=?,
+                     last_ingested_at=?, updated_at=?
+               WHERE dataset_id=? AND status='ingesting'""",
+            (
+                active_index, active_alias, document_count,
+                last_ingested_at, _utcnow(), dataset_id,
+            ),
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
+
     def conditional_transition(
         self,
         dataset_id: str,
@@ -470,6 +503,160 @@ class DatasetRepository:
         except sqlite3.Error as exc:
             # ``with self.conn`` already rolled the transaction back.
             return None, f"failed to record ingestion attempt: {exc}"
+
+    def start_ingestion_with_mapping_atomic(
+        self,
+        dataset_id: str,
+        source_filename: str,
+        mapping_dict: Dict[str, Any],
+        value_type_hints: Optional[Dict[str, str]],
+        previous_index: Optional[str] = None,
+    ) -> tuple[Optional[str], Optional[str], str, Dict[str, Any]]:
+        """Resolve/persist the authoritative mapping and start ingestion
+        in the same SQLite write transaction."""
+        ingestion_id = f"ing_{secrets.token_hex(6)}"
+        now = _utcnow()
+        policy = "not_attempted"
+        try:
+            with self.conn:
+                locked = self.conn.execute(
+                    "UPDATE datasets SET updated_at=updated_at "
+                    "WHERE dataset_id=?",
+                    (dataset_id,),
+                )
+                if locked.rowcount == 0:
+                    return None, f"dataset {dataset_id!r} not found", "not_found", {}
+                row = self.conn.execute(
+                    "SELECT status FROM datasets WHERE dataset_id=?",
+                    (dataset_id,),
+                ).fetchone()
+                if row is None:
+                    return None, f"dataset {dataset_id!r} not found", "not_found", {}
+                status = row["status"]
+                if status in ("deleting", "deleted", "ingesting"):
+                    return None, (
+                        f"cannot start ingestion for dataset in status {status!r}"
+                    ), policy, {}
+
+                policy = self._persist_mapping_for_ingestion(
+                    dataset_id, mapping_dict, value_type_hints,
+                )
+                if policy not in (
+                    "persisted", "refreshed_auto", "preserved_manual",
+                ):
+                    raise ValueError(
+                        f"mapping persistence did not establish authority: {policy}"
+                    )
+                stored = self.conn.execute(
+                    "SELECT column_mapping FROM datasets WHERE dataset_id=?",
+                    (dataset_id,),
+                ).fetchone()
+                try:
+                    authoritative = json.loads(stored["column_mapping"])
+                except (TypeError, json.JSONDecodeError) as exc:
+                    raise ValueError(
+                        f"authoritative mapping is invalid: {exc}"
+                    ) from exc
+                if (
+                    not isinstance(authoritative, dict)
+                    or not authoritative.get("source_to_canonical")
+                    or not authoritative.get("canonical_to_source")
+                ):
+                    raise ValueError(
+                        "authoritative mapping is empty or incomplete"
+                    )
+
+                if status == "failed":
+                    cur = self.conn.execute(
+                        "UPDATE datasets SET status='validated', updated_at=? "
+                        "WHERE dataset_id=? AND status='failed'",
+                        (now, dataset_id),
+                    )
+                    if cur.rowcount == 0:
+                        return None, (
+                            "concurrent state change while retrying from FAILED"
+                        ), policy, {}
+                    status = "validated"
+                cur = self.conn.execute(
+                    "UPDATE datasets SET status='ingesting', updated_at=? "
+                    "WHERE dataset_id=? AND status=?",
+                    (now, dataset_id, status),
+                )
+                if cur.rowcount == 0:
+                    return None, (
+                        f"concurrent ingestion attempt detected for dataset "
+                        f"{dataset_id!r}; this attempt was rejected before any "
+                        "Elasticsearch state was touched"
+                    ), policy, {}
+                self.conn.execute(
+                    """INSERT INTO ingestion_history
+                       (ingestion_id, dataset_id, source_filename, file_hash,
+                        staging_index, previous_index, document_count, status,
+                        error_message, created_at, completed_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        ingestion_id, dataset_id, source_filename, "",
+                        "", previous_index, 0, "in_progress", None, now, None,
+                    ),
+                )
+            return ingestion_id, None, policy, authoritative
+        except (sqlite3.Error, ValueError) as exc:
+            return (
+                None,
+                f"failed to resolve mapping/start ingestion: {exc}",
+                f"failed: {exc}",
+                {},
+            )
+
+    def _persist_mapping_for_ingestion(
+        self,
+        dataset_id: str,
+        mapping_dict: Dict[str, Any],
+        value_type_hints: Optional[Dict[str, str]],
+    ) -> str:
+        now = _utcnow()
+        hints_json = json.dumps(value_type_hints) if value_type_hints else None
+        cur = self.conn.execute(
+            """UPDATE datasets
+                 SET column_mapping=?, value_type_hints=?, updated_at=?
+               WHERE dataset_id=?
+                 AND (column_mapping IS NULL
+                      OR column_mapping IN ('', '{}', 'null'))""",
+            (
+                json.dumps(mapping_dict), json.dumps(value_type_hints or {}),
+                now, dataset_id,
+            ),
+        )
+        if cur.rowcount:
+            return "persisted"
+        cur = self.conn.execute(
+            """UPDATE datasets
+                 SET column_mapping=?,
+                     value_type_hints=COALESCE(?, value_type_hints),
+                     updated_at=?
+               WHERE dataset_id=?
+                 AND CASE WHEN json_valid(column_mapping)
+                          THEN json_extract(column_mapping, '$.auto')
+                     END = 1""",
+            (json.dumps(mapping_dict), hints_json, now, dataset_id),
+        )
+        if cur.rowcount:
+            return "refreshed_auto"
+        exists = self.conn.execute(
+            "SELECT 1 FROM datasets WHERE dataset_id=?", (dataset_id,)
+        ).fetchone()
+        if not exists:
+            return "not_found"
+        if value_type_hints:
+            self.conn.execute(
+                """UPDATE datasets
+                     SET value_type_hints=?, updated_at=?
+                   WHERE dataset_id=?
+                     AND (value_type_hints IS NULL
+                          OR value_type_hints IN ('', '{}', 'null'))""",
+                (json.dumps(value_type_hints), now, dataset_id),
+            )
+        return "preserved_manual"
 
     def persist_resolved_mapping(
         self,

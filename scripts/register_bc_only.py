@@ -179,6 +179,12 @@ def _refresh_metadata(ds, fname: str, spec, dry_run: bool,
         else {}
     )
     fresh = mgr.get_dataset(ds.dataset_id)
+    if fresh.status == DatasetStatus.INGESTING:
+        print(
+            f"  skip metadata refresh for {fresh.dataset_id}: "
+            "ingestion is in progress"
+        )
+        return fresh
     fresh.column_mapping = mapping.to_dict()
     fresh.value_type_hints = hints
     fresh.capability_profile = cap

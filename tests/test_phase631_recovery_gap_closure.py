@@ -135,6 +135,7 @@ class FakeESClient:
         self.aliases = {}
         self.created_mappings = []
         self.bulk_calls = []
+        self.bulk_documents = []
         self._indexed_docs = 0
         self._indices = FakeIndices(self)
         self._cluster = _FakeCluster()
@@ -156,6 +157,10 @@ class FakeESClient:
             json.loads(a.decode("utf-8") if isinstance(a, (bytes, bytearray)) else a)
             for a in (operations or [])
         ]
+        self.bulk_documents.extend(
+            op for op in ops
+            if isinstance(op, dict) and "transaction_id" in op
+        )
         n = sum(
             1 for a in ops
             if isinstance(a, dict)
@@ -962,7 +967,7 @@ class TestMappingPersistence:
         manual = {
             "source_to_canonical": {
                 "date": "transaction_date",
-                "type": "type",
+                "type": "transaction_type",
                 "amount": "amount",
                 "category": "category",
                 "description": "description",
@@ -970,7 +975,7 @@ class TestMappingPersistence:
             },
             "canonical_to_source": {
                 "transaction_date": "date",
-                "type": "type",
+                "transaction_type": "type",
                 "amount": "amount",
                 "category": "category",
                 "description": "description",
