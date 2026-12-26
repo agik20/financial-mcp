@@ -1,9 +1,4 @@
-"""Tests for the flexible schema pipeline: profiler, mapper, normalizer,
-converter, and capability profile computation.
-
-All tests use synthetic in-memory fixtures or the three real reference CSV
-files under data/ — no live Elasticsearch required.
-"""
+"""Tests for the flexible schema pipeline using synthetic CSV fixtures."""
 
 import csv
 import os
@@ -42,6 +37,8 @@ from financial_mcp.schema.profiler import (
     detect_delimiter,
     profile_file,
 )
+
+FIXTURE_DIR = os.path.join(os.path.dirname(__file__), "fixtures")
 
 
 # ---------------------------------------------------------------------------
@@ -106,7 +103,7 @@ class TestDetectDelimiter:
 
 class TestProfileFile:
     def test_daily_household_profile(self):
-        path = os.path.join("data", "Daily Household Transactions.csv")
+        path = os.path.join(FIXTURE_DIR, "daily_household.csv")
         p = profile_file(path)
         assert p.delimiter == ";"
         assert "Date" in p.header
@@ -115,7 +112,7 @@ class TestProfileFile:
         assert p.row_count > 0
 
     def test_data_finance_profile(self):
-        path = os.path.join("data", "Data_Finance_6_Bulan.csv")
+        path = os.path.join(FIXTURE_DIR, "finance_b.csv")
         p = profile_file(path)
         assert "Date" in p.header
         assert "Title" in p.header
@@ -123,7 +120,7 @@ class TestProfileFile:
         assert "Account" in p.header
 
     def test_financ_profile(self):
-        path = os.path.join("data", "Financ - Transactions.csv")
+        path = os.path.join(FIXTURE_DIR, "financ_c.csv")
         p = profile_file(path)
         assert "ID" in p.header
         assert "Signed Amount" in p.header
@@ -182,7 +179,7 @@ class TestAutoMap:
         assert m.auto
 
     def test_financ_auto_map(self):
-        path = os.path.join("data", "Financ - Transactions.csv")
+        path = os.path.join(FIXTURE_DIR, "financ_c.csv")
         p = profile_file(path)
         m = auto_map(p)
         assert m.auto
@@ -191,7 +188,7 @@ class TestAutoMap:
         assert m.canonical_to_source["pay_cycle"] == "Pay Cycle"
 
     def test_daily_household_auto_map(self):
-        path = os.path.join("data", "Daily Household Transactions.csv")
+        path = os.path.join(FIXTURE_DIR, "daily_household.csv")
         p = profile_file(path)
         m = auto_map(p)
         assert m.auto
@@ -199,7 +196,7 @@ class TestAutoMap:
         assert m.canonical_to_source["sub_category"] == "Subcategory"
 
     def test_data_finance_auto_map(self):
-        path = os.path.join("data", "Data_Finance_6_Bulan.csv")
+        path = os.path.join(FIXTURE_DIR, "finance_b.csv")
         p = profile_file(path)
         m = auto_map(p)
         assert m.auto
@@ -355,7 +352,7 @@ class TestGenerateTransactionId:
 
 class TestConvertCsv:
     def test_financ_reference_full_conversion(self):
-        path = os.path.join("data", "Financ - Transactions.csv")
+        path = os.path.join(FIXTURE_DIR, "financ_c.csv")
         p = profile_file(path)
         m = auto_map(p)
         docs, stats = convert_csv(path, "ds_test", m, currency="IDR", allow_subunit=False)
@@ -367,18 +364,18 @@ class TestConvertCsv:
         assert all(d["currency"] == "IDR" for d in docs)
 
     def test_data_finance_subunit(self):
-        path = os.path.join("data", "Data_Finance_6_Bulan.csv")
+        path = os.path.join(FIXTURE_DIR, "finance_b.csv")
         p = profile_file(path)
         m = auto_map(p)
         docs, stats = convert_csv(path, "ds_test", m, currency="IDR", allow_subunit=True)
-        assert stats["rows_converted"] == 1200
+        assert stats["rows_converted"] == stats["rows_total"] == 2
         assert stats["id_strategy"] == "generated"
         # Sub-unit amounts are Decimals
         subunit_docs = [d for d in docs if isinstance(d["amount"], Decimal)]
         assert len(subunit_docs) > 0
 
     def test_daily_household_skips_bad_rows(self):
-        path = os.path.join("data", "Daily Household Transactions.csv")
+        path = os.path.join(FIXTURE_DIR, "daily_household.csv")
         p = profile_file(path)
         m = auto_map(p)
         docs, stats = convert_csv(path, "ds_test", m, currency="IDR", allow_subunit=False)
@@ -388,7 +385,7 @@ class TestConvertCsv:
 
     def test_generated_id_stability(self):
         """Re-converting the same file must produce the same transaction IDs."""
-        path = os.path.join("data", "Data_Finance_6_Bulan.csv")
+        path = os.path.join(FIXTURE_DIR, "finance_b.csv")
         p = profile_file(path)
         m = auto_map(p)
         docs1, _ = convert_csv(path, "ds_stable", m, currency="IDR", allow_subunit=True)
@@ -412,7 +409,7 @@ class TestBuildIngestPayload:
 
 class TestCapabilityProfile:
     def test_financ_full_capabilities(self):
-        path = os.path.join("data", "Financ - Transactions.csv")
+        path = os.path.join(FIXTURE_DIR, "financ_c.csv")
         p = profile_file(path)
         m = auto_map(p)
         cap = compute_profile("ds_financ", p, m)
@@ -421,7 +418,7 @@ class TestCapabilityProfile:
         assert cap.prompt_status("monthly_report").status == "supported"
 
     def test_daily_household_missing_fields(self):
-        path = os.path.join("data", "Daily Household Transactions.csv")
+        path = os.path.join(FIXTURE_DIR, "daily_household.csv")
         p = profile_file(path)
         m = auto_map(p)
         cap = compute_profile("ds_daily", p, m)

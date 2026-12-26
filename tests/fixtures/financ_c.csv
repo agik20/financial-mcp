@@ -1,0 +1,3 @@
+ID,Date,Category,Type,Account,Destination Account,Amount,Signed Amount,Detail Transaction,Pay Cycle,Parent
+TX-001,2026-05-01,Salary,Income,Bank,Wallet,500000,500000,Salary payment,2026-05-31,Income
+TX-002,2026-05-02,Food,Expense,Wallet,,25000,-25000,Groceries,2026-05-31,Living

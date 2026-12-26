@@ -107,7 +107,7 @@ def registration_modules():
     return _load_root(), bc
 
 
-def _setup_case(tmp_path, monkeypatch, fail_bulk=False):
+def _setup_case(tmp_path, monkeypatch, fail_bulk=False, persist_mapping=True):
     import financial_mcp.datasets.manager as manager_module
     import financial_mcp.es_client as es_module
     import financial_mcp.ingest as ingest_module
@@ -125,11 +125,12 @@ def _setup_case(tmp_path, monkeypatch, fail_bulk=False):
         currency="IDR",
         allow_subunit=True,
     )
-    mgr.update_dataset(
-        ds.dataset_id,
-        column_mapping=MAPPING,
-        value_type_hints={"Amount": "integer"},
-    )
+    if persist_mapping:
+        mgr.update_dataset(
+            ds.dataset_id,
+            column_mapping=MAPPING,
+            value_type_hints={"Amount": "integer"},
+        )
     mgr.mark_validated(ds.dataset_id)
     ds = mgr.get_dataset(ds.dataset_id)
 
@@ -241,4 +242,50 @@ def test_registration_failure_is_recorded_once_by_csv_lifecycle(
     assert after.active_alias is None
     assert es.aliases == {}
     assert es.bulk_documents == []
+    mgr.repo.close()
+
+
+def test_empty_mapping_auto_maps_and_ingests_with_resolved_mapping(
+    tmp_path, monkeypatch,
+):
+    import financial_mcp.schema.mapper as mapper_module
+    from financial_mcp.schema.mapper import ColumnMapping
+
+    mgr, ds, csv_path, es, starts, ingest_module = _setup_case(
+        tmp_path, monkeypatch, persist_mapping=False,
+    )
+    auto_map_calls = []
+    real_auto_map = mapper_module.auto_map
+
+    def observe_auto_map(profile):
+        mapping = real_auto_map(profile)
+        auto_map_calls.append(mapping)
+        return mapping
+
+    monkeypatch.setattr(mapper_module, "auto_map", observe_auto_map)
+    result = ingest_module.ingest_dataset_csv(
+        str(csv_path),
+        ds.dataset_id,
+        mapping=ColumnMapping(),
+        currency="IDR",
+        allow_subunit=True,
+    )
+
+    assert len(auto_map_calls) == 1
+    assert auto_map_calls[0].auto is True
+    assert result.success is True
+    assert result.metadata_consistency == "consistent"
+    assert len(starts) == 1
+    history = mgr.ingestion_history(ds.dataset_id)
+    assert len(history) == 1
+    assert history[0].status == "completed"
+    after = mgr.get_dataset(ds.dataset_id)
+    assert after.status == DatasetStatus.ACTIVE
+    stored_mapping = after.column_mapping["canonical_to_source"]
+    for canonical, source in MAPPING["canonical_to_source"].items():
+        assert stored_mapping[canonical] == source
+    assert len(es.bulk_documents) == 1
+    assert es.bulk_documents[0]["transaction_date"] == "2026-02-03"
+    assert es.bulk_documents[0]["description"] == "Coffee"
+    assert es.bulk_documents[0]["amount"] == 5000
     mgr.repo.close()

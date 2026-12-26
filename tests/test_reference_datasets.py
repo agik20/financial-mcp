@@ -1,4 +1,4 @@
-"""Integration tests: three reference CSVs end-to-end (SQLite + schema only, no ES).
+"""Integration tests for synthetic reference CSVs (SQLite + schema, no ES).
 
 All tests use a temp SQLite DB so no running Elasticsearch is required.
 ES-specific ingestion tests live in test_multi_dataset.py.
@@ -28,36 +28,36 @@ from financial_mcp.tools.capability_guard import (
 # Fixtures
 # ---------------------------------------------------------------------------
 
-_DATA_DIR = os.path.join(os.path.dirname(__file__), "..", "data")
+_DATA_DIR = os.path.join(os.path.dirname(__file__), "fixtures")
 
 # (path, name, currency, allow_subunit, delimiter, expected_rows, expected_doc_count)
 REF_DATASETS = [
     dict(
-        path=os.path.join(_DATA_DIR, "Daily Household Transactions.csv"),
+        path=os.path.join(_DATA_DIR, "daily_household.csv"),
         name="Daily Household Transactions",
         currency="IDR",
         allow_subunit=False,
         delimiter=";",
-        rows=2461,       # total data rows
-        docs=2414,       # 47 rows have #VALUE! in Amount and are skipped
+        rows=10,
+        docs=9,          # one invalid #VALUE! amount row is skipped
     ),
     dict(
-        path=os.path.join(_DATA_DIR, "Data_Finance_6_Bulan.csv"),
+        path=os.path.join(_DATA_DIR, "finance_b.csv"),
         name="Data Finance 6 Bulan",
         currency="IDR",
         allow_subunit=True,
         delimiter=",",
-        rows=1200,
-        docs=1200,
+        rows=2,
+        docs=2,
     ),
     dict(
-        path=os.path.join(_DATA_DIR, "Financ - Transactions.csv"),
+        path=os.path.join(_DATA_DIR, "financ_c.csv"),
         name="Financ - Transactions (Reference)",
         currency="IDR",
         allow_subunit=False,
         delimiter=",",
-        rows=1365,
-        docs=1365,
+        rows=2,
+        docs=2,
     ),
 ]
 
@@ -71,8 +71,8 @@ EXPECTED_ID_STRATEGY = [
 
 @pytest.fixture(scope="module")
 def ref_files() -> list:
-    """Return REF_DATASETS entries whose files exist on disk."""
-    return [d for d in REF_DATASETS if os.path.isfile(d["path"])]
+    """Return the complete, tracked synthetic reference fixture set."""
+    return REF_DATASETS
 
 
 @pytest.fixture
@@ -143,8 +143,6 @@ def test_dataset_c_schemas_auto_map(ref_files):
 
 @pytest.mark.parametrize("ref", REF_DATASETS, ids=[d["name"] for d in REF_DATASETS])
 def test_convert_csv_doc_counts(ref, tmp_path):
-    if not os.path.isfile(ref["path"]):
-        pytest.skip("reference CSV not present")
     p = profile_file(ref["path"])
     m = auto_map(p)
     docs, stats = convert_csv(
@@ -165,8 +163,6 @@ def test_convert_csv_doc_counts(ref, tmp_path):
     (REF_DATASETS[2], "ds_c", "source"),
 ], ids=["dataset-a", "dataset-b", "dataset-c"])
 def test_id_strategy(ref, name, expected_strategy, tmp_path):
-    if not os.path.isfile(ref["path"]):
-        pytest.skip("reference CSV not present")
     p = profile_file(ref["path"])
     m = auto_map(p)
     _, stats = convert_csv(
@@ -180,8 +176,6 @@ def test_id_strategy(ref, name, expected_strategy, tmp_path):
 
 @pytest.mark.parametrize("ref", REF_DATASETS, ids=[d["name"] for d in REF_DATASETS])
 def test_no_duplicate_generated_ids(ref, tmp_path):
-    if not os.path.isfile(ref["path"]):
-        pytest.skip("reference CSV not present")
     p = profile_file(ref["path"])
     m = auto_map(p)
     docs, _ = convert_csv(
@@ -200,8 +194,6 @@ def test_no_duplicate_generated_ids(ref, tmp_path):
 
 @pytest.mark.parametrize("ref", REF_DATASETS, ids=[d["name"] for d in REF_DATASETS])
 def test_capability_profile_computed(ref, tmp_path):
-    if not os.path.isfile(ref["path"]):
-        pytest.skip("reference CSV not present")
     p = profile_file(ref["path"])
     m = auto_map(p)
     cap = compute_profile("ds_test", p, m, allow_subunit=ref.get("allow_subunit", False))
@@ -253,8 +245,7 @@ def test_dataset_b_partial_summary(ref_files):
 # ---------------------------------------------------------------------------
 
 def test_register_three_datasets_unique_ids(mgr, ref_files):
-    if len(ref_files) < 3:
-        pytest.skip("reference CSVs not all present")
+    assert len(ref_files) == 3
     ids = []
     for ref in ref_files:
         ds = mgr.create_dataset(
@@ -707,9 +698,9 @@ def test_ingest_result_conversion_stats_structure(monkeypatch, mgr):
     )
     assert result.conversion_stats is not None
     cs = result.conversion_stats
-    assert cs["rows_total"] == 2461
-    assert cs["rows_converted"] == 2414
-    assert cs["rows_skipped"] == 47
+    assert cs["rows_total"] == 10
+    assert cs["rows_converted"] == 9
+    assert cs["rows_skipped"] == 1
     assert len(cs["skipped_details"]) > 0
     first_skip = cs["skipped_details"][0]
     assert "row" in first_skip
