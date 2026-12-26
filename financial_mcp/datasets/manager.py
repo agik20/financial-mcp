@@ -603,6 +603,10 @@ class DatasetManager:
     def ingestion_history(self, dataset_id: str) -> List[IngestionRecord]:
         return self.repo.ingestion_history(dataset_id)
 
+    def latest_ingestion(self, dataset_id: str) -> Optional[IngestionRecord]:
+        """Return the most recently inserted attempt (insertion order)."""
+        return self.repo.latest_ingestion(dataset_id)
+
     def reconcile_stuck_ingestions(
         self,
         resolve_alias_target: "Callable[[str], Optional[str]]",

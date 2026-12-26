@@ -2,6 +2,19 @@
 
 Product-facing milestones, organized by project phase rather than release date.
 
+## Phase 7 - Local operations dashboard
+
+- Added an optional web dashboard, loopback-bound by default, for dataset status, CSV uploads, ingestion history, Elasticsearch index observations, and local service health.
+- Routed dashboard uploads through the existing dataset ingestion lifecycle and added process heartbeat observations for the separate MCP stdio server.
+- Kept SQLite and Elasticsearch as separate systems; the dashboard does not introduce a cross-system atomic transaction.
+- Hardened local uploads with pre-parser request limits, early capacity reservations, private temporary storage, cleanup, loopback enforcement, and same-origin checks.
+- Restored Indonesian interface text, CSV drag-and-drop, and live Elasticsearch index search and sorting.
+- Made the dashboard report metadata-inconsistent outcomes for manual investigation rather than presenting them as successful ingestion.
+- Made MCP runtime heartbeats fail-open so heartbeat I/O errors never block MCP startup or shutdown.
+- Raised the minimum `python-multipart` to 0.0.37 (and `requires-python` to 3.11) to clear known multipart DoS advisories.
+- Classified ambiguous ingestion outcomes (open durable attempt or recovery-required alias switch) as `needs_investigation` without automatic recovery.
+- Reduced peak upload memory by spooling multipart file parts to disk beyond 1 MiB.
+
 ## Phase 6.3 - Ingestion lifecycle hardening
 
 - Added dataset-scoped CSV ingestion with durable attempt history, staged Elasticsearch indexing, and dataset-alias switching.

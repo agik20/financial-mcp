@@ -1,12 +1,12 @@
 # Financial MCP User Manual
 
-This manual covers local setup, dataset registration, CSV ingestion, and use of the Financial MCP tools and prompts. The server communicates with an MCP client over stdio; it does not host an LLM or provide an HTTP dashboard.
+This manual covers local setup, the optional operations dashboard, dataset registration, CSV ingestion, and use of the Financial MCP tools and prompts. The MCP server communicates with an MCP client over stdio and does not host an LLM. The dashboard is a separate local HTTP process.
 
 ## 1. Prerequisites and installation
 
 Install:
 
-- Python 3.10 or newer
+- Python 3.11 or newer
 - [`uv`](https://docs.astral.sh/uv/)
 - Docker Desktop with Docker Compose, for the included local Elasticsearch service
 - Claude Desktop or another MCP client that supports stdio MCP servers
@@ -82,6 +82,22 @@ uv run python -m financial_mcp.server
 
 This runs the stdio server in the current terminal. To use it in an MCP client, configure that client to launch the process rather than typing commands into its stdio stream.
 
+### Optional local operations dashboard
+
+In a separate PowerShell terminal, run:
+
+```powershell
+uv run financial-mcp-dashboard
+```
+
+Open `http://127.0.0.1:8765`. This launches a separate FastAPI/Uvicorn process; it does not replace the stdio MCP server. The dashboard uses the same SQLite registry and delegates CSV processing to the normal `ingest_dataset_csv()` pipeline. It shows dataset metadata, ingestion history, capability summaries, Elasticsearch index observations, dependency health, and MCP heartbeat observations. Heartbeats indicate process activity only and do not verify an active Claude Desktop session.
+
+By default the dashboard binds to `127.0.0.1`. `FINANCIAL_MCP_DASHBOARD_HOST` accepts only loopback IP addresses or `localhost` when it resolves exclusively to loopback; non-loopback binds are refused because the dashboard has no authentication. `FINANCIAL_MCP_DASHBOARD_PORT` changes the local port. State-changing requests require a matching same-origin header.
+
+CSV files are limited to 25 MiB by default. The raw multipart request is bounded to the file limit plus 1 MiB before multipart parsing, and at most two upload bodies are accepted concurrently. A total of eight queued or running ingestion admissions are allowed; capacity is reserved before the body is read. Set `FINANCIAL_MCP_MAX_UPLOAD_BYTES` to a positive byte count to change the per-file and corresponding request limit. Uploads use a private per-process temporary directory and generated filenames; identified orphan uploads are cleaned at startup. The dashboard does not send CSV contents to an LLM.
+
+Dashboard job IDs and their live status exist only in memory. Durable ingestion attempts remain in SQLite. After a restart, an in-progress history record or dataset status of `ingesting` requires investigation; the dashboard does not automatically reconcile Elasticsearch aliases or lifecycle state. A heartbeat is a process observation, not an ingestion status.
+
 ## 4. Register a dataset
 
 In the connected MCP client, call `create_dataset` with a name and the dataset's actual currency. For example:
@@ -118,6 +134,8 @@ The pipeline profiles the CSV, attempts automatic column mapping, converts and v
 The CSV command has no generic `--dry-run` option. Do not add `--currency`, `--allow-subunit`, or `--no-allow-subunit` unless the supplied value matches the dataset's stored configuration; mismatches are rejected. The legacy `--force-global-alias` flag is for compatibility and is not the supported path for new datasets.
 
 The profile and automatic mapper recognize common transaction column names. Date, amount, and transaction type are required for ingestion; other fields may be absent and affect capability support. If the source headers are ambiguous or required fields are missing, the pipeline raises a mapping error before Elasticsearch indexing. There is no interactive MCP mapping editor. For an application-specific mapping, the Python API provides `profile_file`, `auto_map`, `resolve_ambiguities`, `ColumnMapping`, and `ingest_dataset_csv` under `financial_mcp.schema` and `financial_mcp.ingest`.
+
+In the dashboard, an unresolved mapping is presented with automatic suggestions and source-to-canonical selectors. Review the assignments and submit the CSV again to continue. A persisted manual mapping is authoritative; the dashboard does not silently replace it.
 
 After a successful run, check:
 

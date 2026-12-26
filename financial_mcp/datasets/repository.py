@@ -1257,3 +1257,18 @@ class DatasetRepository:
             (ingestion_id,),
         ).fetchone()
         return _row_to_ingestion(row) if row is not None else None
+
+    def latest_ingestion(self, dataset_id: str) -> Optional[IngestionRecord]:
+        """Return the most recently inserted attempt for *dataset_id*.
+
+        Uses authoritative insertion order (``rowid``) instead of the
+        presentation ordering in :meth:`ingestion_history`, so a legacy
+        record with a malformed ``created_at`` cannot be mistaken for the
+        newest attempt.
+        """
+        row = self.conn.execute(
+            "SELECT * FROM ingestion_history WHERE dataset_id=? "
+            "ORDER BY rowid DESC LIMIT 1",
+            (dataset_id,),
+        ).fetchone()
+        return _row_to_ingestion(row) if row is not None else None
