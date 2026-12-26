@@ -7,6 +7,7 @@ The server does not run or host an LLM. The MCP client (for example, Claude Desk
 ## Key features
 
 - Register and inspect datasets, ingestion history, and data capabilities.
+- Manage datasets and submit CSV ingestion from an optional local operations dashboard.
 - Convert CSV transactions into a canonical schema and ingest them through a staged Elasticsearch workflow.
 - Query transactions and produce category, summary, and time-series analyses.
 - Scope financial queries and prompts to an explicit dataset.
@@ -22,9 +23,13 @@ MCP client and its configured LLM
      Financial MCP server
        +-- SQLite registry, mappings, capabilities, ingestion history
        +-- Elasticsearch transaction indexes and dataset aliases
+
+Browser --> separate local FastAPI dashboard process
+                  +-- same SQLite registry
+                  +-- same CSV ingestion pipeline and Elasticsearch cluster
 ```
 
-The server exposes MCP tools and prompts. SQLite is the metadata and lifecycle registry; Elasticsearch stores the converted transaction documents. Each dataset uses a stable alias such as `financial-ds_a1b2c3d4-active` pointing at a physical index created for an ingestion. CSV ingestion stages and verifies data before switching that alias.
+The MCP server uses stdio; the optional dashboard is a separate HTTP process and does not replace or change the MCP transport. Both use SQLite as the metadata and lifecycle registry and Elasticsearch for converted transaction documents. Each dataset uses a stable alias such as `financial-ds_a1b2c3d4-active` pointing at a physical index created for an ingestion. CSV ingestion stages and verifies data before switching that alias. The dashboard delegates CSV uploads to the same `ingest_dataset_csv()` pipeline.
 
 SQLite and Elasticsearch are separate systems. The ingestion flow records lifecycle state and supports recovery, but it is not a distributed atomic transaction across the database and Elasticsearch.
 
@@ -38,8 +43,9 @@ The mapping used for CSV conversion is persisted as dataset metadata and is also
 
 ## Technology stack
 
-- Python 3.10 or newer
+- Python 3.11 or newer
 - FastMCP / MCP Python SDK
+- FastAPI and Uvicorn for the optional local dashboard
 - Elasticsearch 8.x Python client and Elasticsearch 8.x server
 - SQLite for dataset metadata and ingestion records
 - Pydantic for data models and validation
@@ -49,7 +55,7 @@ The mapping used for CSV conversion is persisted as dataset metadata and is also
 
 ## Installation and prerequisites
 
-Install Python 3.10 or newer, [`uv`](https://docs.astral.sh/uv/), and Docker with the Compose plugin. From a local checkout:
+Install Python 3.11 or newer, [`uv`](https://docs.astral.sh/uv/), and Docker with the Compose plugin. From a local checkout:
 
 ```powershell
 git clone https://github.com/agik20/financial-mcp.git
@@ -113,6 +119,14 @@ Financial tools and prompts require an explicit dataset ID. Use `list_datasets` 
 - Use an authenticated, appropriately secured Elasticsearch service outside local development.
 - The included Docker Compose service is unauthenticated; its loopback binding is a local-development safeguard, not production security.
 - The server communicates with its MCP client over stdio. The MCP client and configured LLM provider determine how prompts and returned financial data are handled.
+
+The optional local operations dashboard runs separately:
+
+```powershell
+uv run financial-mcp-dashboard
+```
+
+It binds to `127.0.0.1:8765` by default and refuses non-loopback bind addresses. It has no login, so keep it local and do not expose it to a LAN or the internet. State-changing requests require a matching same-origin header. Upload request bodies are bounded before multipart parsing; the default file limit is 25 MiB, with at most two bodies accepted at once. See the [User Manual](USER_MANUAL.md) for upload, mapping, and status details.
 - Restrict access to the computer, project files, Elasticsearch service, and any backups containing financial information.
 
 ## Testing and CI

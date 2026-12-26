@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#10151d">
+  <title>Financial MCP · Operations</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">F</div>
+          <div><div class="brand-title">Financial MCP</div><div class="brand-subtitle">Operasional lokal</div></div>
+      </div>
+        <div class="nav-label">Ruang kerja</div>
+        <nav aria-label="Bagian dashboard">
+          <button class="nav-item active" data-view="overview"><span class="nav-icon">◈</span>Ringkasan</button>
+          <button class="nav-item" data-view="datasets"><span class="nav-icon">▤</span>Dataset</button>
+          <button class="nav-item" data-view="indices"><span class="nav-icon">▦</span>Indeks Elasticsearch</button>
+          <button class="nav-item" data-view="history"><span class="nav-icon">◷</span>Riwayat ingestion</button>
+          <button class="nav-item" data-view="system"><span class="nav-icon">⌁</span>Kesehatan sistem</button>
+      </nav>
+      <div class="sidebar-bottom">
+          <div class="local-note"><strong>Dashboard lokal</strong>CSV diproses oleh pipeline lokal. Dashboard ini tidak mengirim isi CSV ke LLM.</div>
+      </div>
+    </aside>
+
+    <main>
+      <header class="topbar">
+        <div class="crumb">Ruang kerja <span aria-hidden="true">/</span> <strong id="section-label">Ringkasan</strong></div>
+        <div class="top-actions">
+          <span class="health-chip" id="top-health"><span class="dot"></span><span>Memeriksa layanan</span></span>
+          <button class="button ghost small" id="refresh-button" type="button">↻ Perbarui</button>
+        </div>
+      </header>
+
+      <div class="content">
+        <section class="view active" id="view-overview">
+          <div class="page-heading">
+            <div><h1>Ringkasan operasional</h1><p class="subtitle">Pantau dataset lokal dan jalankan ingestion CSV melalui lifecycle terdaftar.</p></div>
+            <button class="button primary" type="button" data-action="create-dataset">＋ Dataset baru</button>
+          </div>
+          <div class="kpis">
+            <article class="kpi"><div class="kpi-head">Dataset terdaftar <span class="kpi-icon">◈</span></div><div class="kpi-value" id="kpi-datasets">—</div><div class="kpi-foot" id="kpi-active">Memuat registry</div></article>
+            <article class="kpi"><div class="kpi-head">Dokumen aktif <span class="kpi-icon">▤</span></div><div class="kpi-value" id="kpi-documents">—</div><div class="kpi-foot">Dari catatan dataset aktif di SQLite</div></article>
+            <article class="kpi"><div class="kpi-head">Indeks fisik <span class="kpi-icon">▦</span></div><div class="kpi-value" id="kpi-indices">—</div><div class="kpi-foot">Teramati di Elasticsearch</div></article>
+            <article class="kpi"><div class="kpi-head">Runtime MCP <span class="kpi-icon">⌁</span></div><div class="kpi-value" id="kpi-runtime">—</div><div class="kpi-foot" id="kpi-runtime-note">Pengamatan heartbeat</div></article>
+          </div>
+
+          <div class="dashboard-grid">
+            <div class="stack">
+              <section class="card ingest-card" id="ingest-card">
+                <div class="card-head"><div><h2 class="card-title">Ingestion CSV</h2><div class="card-subtitle">Pilih atau buat dataset, lalu kirim file CSV dari komputer ini.</div></div><span class="pill">Dikelola lifecycle</span></div>
+                <div class="card-body">
+                  <form id="ingest-form">
+                    <div class="form-grid">
+                    <div class="field full"><label for="dataset-select">Dataset tujuan</label><select id="dataset-select" required><option value="">Memuat dataset…</option></select></div>
+                    <div class="field full">
+                      <span class="field-label">File CSV</span>
+                      <div class="file-drop" id="file-drop" role="region" aria-label="Area seret dan lepas file CSV">
+                        <div class="drop-icon" aria-hidden="true">↑</div>
+                        <strong>Seret dan lepaskan file CSV di sini</strong>
+                        <span>atau</span>
+                        <button class="button ghost small" id="choose-file" type="button">Pilih file</button>
+                        <span class="hint" id="selected-file">Belum ada file dipilih.</span>
+                        <input id="csv-file" class="visually-hidden" type="file" accept=".csv,text/csv" tabindex="-1" aria-label="Pilih file CSV">
+                      </div>
+                      <span class="hint" id="upload-limit">Batas unggahan mengikuti konfigurasi layanan lokal.</span>
+                    </div>
+                    </div>
+                  <div class="form-actions"><button class="button primary" id="ingest-button" type="submit">Mulai ingestion</button><span class="hint">Dashboard memakai pipeline ingestion yang sama dengan MCP server.</span></div>
+                  </form>
+                  <div class="notice" id="ingest-notice" role="status" aria-live="polite"></div>
+                  <div class="mapping-panel" id="mapping-panel"></div>
+                </div>
+              </section>
+              <section class="card">
+                <div class="card-head"><div><h2 class="card-title">Riwayat ingestion terbaru</h2><div class="card-subtitle">Catatan permanen dari registry dataset.</div></div><button class="button ghost small" data-view-link="history" type="button">Lihat semua</button></div>
+                <div class="card-body"><div class="notice investigation-notice" id="investigation-notice" role="status" aria-live="polite"></div></div>
+                <div class="table-wrap"><table><thead><tr><th>Dataset</th><th>Sumber</th><th>Status</th><th>Dokumen</th><th>Dimulai</th></tr></thead><tbody id="recent-history"><tr><td colspan="5" class="empty">Memuat riwayat…</td></tr></tbody></table></div>
+              </section>
+            </div>
+            <div class="stack">
+              <section class="card">
+                <div class="card-head"><div><h2 class="card-title">Dataset</h2><div class="card-subtitle">Status registry dan cakupan capability.</div></div><button class="button ghost small" data-view-link="datasets" type="button">Lihat semua</button></div>
+                <div class="card-body"><div class="dataset-list" id="dataset-list"><div class="empty">Memuat dataset…</div></div></div>
+              </section>
+              <section class="card">
+                <div class="card-head"><div><h2 class="card-title">Kesehatan layanan</h2><div class="card-subtitle">Pemeriksaan langsung dari proses dashboard lokal.</div></div><span class="status" id="health-summary">Memeriksa</span></div>
+                <div class="card-body"><div class="health-list" id="health-list"><div class="loading">Memeriksa SQLite dan Elasticsearch…</div></div></div>
+              </section>
+            </div>
+          </div>
+        </section>
+
+        <section class="view" id="view-datasets">
+          <div class="page-heading"><div><h1>Dataset</h1><p class="subtitle">Status registry, alias aktif, dan ringkasan capability.</p></div><button class="button primary" type="button" data-action="create-dataset">＋ Dataset baru</button></div>
+          <section class="card"><div class="table-wrap"><table><thead><tr><th>Dataset</th><th>ID</th><th>Status</th><th>Dokumen</th><th>Mata uang</th><th>Capability</th><th>Alias aktif</th><th>Diperbarui</th></tr></thead><tbody id="datasets-table"><tr><td colspan="8" class="empty">Memuat dataset…</td></tr></tbody></table></div></section>
+          <div class="footer">Capability dihitung oleh pipeline ingestion dan profil capability.</div>
+        </section>
+
+        <section class="view" id="view-indices">
+          <div class="page-heading"><div><h1>Indeks Elasticsearch</h1><p class="subtitle">Metadata indeks fisik dan target alias dataset dari Elasticsearch.</p></div></div>
+          <section class="card">
+            <div class="card-body index-controls"><label class="search-field" for="index-search">Cari indeks<input id="index-search" type="search" placeholder="Nama, status, atau alias…"></label><span class="hint" id="index-count">Memuat indeks…</span></div>
+            <div class="table-wrap"><table><thead><tr><th data-sort-column="health"><button class="sort-button" data-index-sort="health" type="button">Kesehatan</button></th><th data-sort-column="index"><button class="sort-button" data-index-sort="index" type="button">Indeks</button></th><th data-sort-column="status"><button class="sort-button" data-index-sort="status" type="button">Status</button></th><th data-sort-column="docs_count"><button class="sort-button" data-index-sort="docs_count" type="button">Dokumen</button></th><th data-sort-column="primary_shards"><button class="sort-button" data-index-sort="primary_shards" type="button">Primer / replika</button></th><th data-sort-column="store_size_bytes"><button class="sort-button" data-index-sort="store_size_bytes" type="button">Penyimpanan</button></th><th data-sort-column="active_alias_targets"><button class="sort-button" data-index-sort="active_alias_targets" type="button">Target alias aktif</button></th></tr></thead><tbody id="indices-table"><tr><td colspan="7" class="empty">Memuat katalog indeks…</td></tr></tbody></table></div>
+          </section>
+          <div class="footer">Jumlah indeks berasal dari Elasticsearch; KPI dataset aktif berasal dari registry SQLite.</div>
+        </section>
+
+        <section class="view" id="view-history">
+          <div class="page-heading"><div><h1>Riwayat ingestion</h1><p class="subtitle">Percobaan ingestion tersimpan dan hasil penghitungan ulang capability.</p></div><div class="field"><label for="history-dataset">Filter dataset</label><select id="history-dataset" class="small-select"><option value="">Semua dataset</option></select></div></div>
+          <section class="card"><div class="card-body"><div class="notice investigation-notice" id="history-investigation-notice" role="status" aria-live="polite"></div></div><div class="table-wrap"><table><thead><tr><th>Dimulai</th><th>Dataset</th><th>Sumber</th><th>Status</th><th>Dokumen</th><th>Capability</th><th>Indeks staging</th></tr></thead><tbody id="history-table"><tr><td colspan="7" class="empty">Memuat riwayat…</td></tr></tbody></table></div></section>
+          <div class="footer">Detail exception disembunyikan karena dapat memuat informasi keuangan.</div>
+        </section>
+
+        <section class="view" id="view-system">
+          <div class="page-heading"><div><h1>Kesehatan sistem</h1><p class="subtitle">Pemeriksaan layanan dan heartbeat proses MCP yang teramati.</p></div></div>
+          <div class="dashboard-grid">
+            <section class="card"><div class="card-head"><div><h2 class="card-title">Dependensi</h2><div class="card-subtitle">Hasil pemeriksaan layanan saat pembaruan terakhir.</div></div></div><div class="card-body"><div class="health-list" id="system-health-list"></div></div></section>
+            <section class="card"><div class="card-head"><div><h2 class="card-title">Instance runtime MCP</h2><div class="card-subtitle">Heartbeat dari proses MCP lokal.</div></div></div><div class="card-body"><div id="runtime-list" class="dataset-list"><div class="loading">Memuat pengamatan runtime…</div></div><div class="runtime-note" id="runtime-note">Heartbeat hanya menunjukkan aktivitas proses. Ini tidak memverifikasi sesi MCP JSON-RPC di Claude Desktop.</div></div></section>
+          </div>
+        </section>
+
+        <section class="card hidden" id="create-panel" aria-labelledby="create-title">
+          <div class="card-head"><div><h2 class="card-title" id="create-title">Buat dataset</h2><div class="card-subtitle">Buat entri registry sebelum mengunggah data.</div></div><button class="button ghost small" type="button" id="close-create">Tutup</button></div>
+          <div class="card-body">
+            <form id="create-form">
+              <div class="form-grid">
+                <div class="field"><label for="dataset-name">Nama dataset</label><input id="dataset-name" maxlength="200" required placeholder="Transaksi pribadi"></div>
+                <div class="field"><label for="dataset-currency">Kode mata uang</label><input id="dataset-currency" value="IDR" pattern="[A-Z]{3}" maxlength="3" required></div>
+                <div class="field full"><label for="dataset-description">Deskripsi</label><textarea id="dataset-description" maxlength="2000" rows="2" placeholder="Tujuan atau catatan sumber (opsional)"></textarea></div>
+                <div class="field full"><label for="dataset-source">Nama file sumber (opsional)</label><input id="dataset-source" maxlength="255" placeholder="transaksi.csv"></div>
+                <label class="check-row field full"><input id="dataset-subunit" type="checkbox"> Pertahankan presisi pecahan mata uang</label>
+              </div>
+              <div class="form-actions"><button class="button primary" type="submit">Buat dataset</button><button class="button ghost" type="button" id="cancel-create">Batal</button></div>
+            </form>
+            <div class="notice" id="create-notice" role="status"></div>
+          </div>
+        </section>
+        <div class="footer">Financial MCP adalah layanan data lokal. SQLite menyimpan registry dan metadata lifecycle; Elasticsearch menyimpan dokumen transaksi yang dapat dicari.</div>
+      </div>
+    </main>
+  </div>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

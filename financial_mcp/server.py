@@ -9,19 +9,27 @@ stdio when executed directly::
 
 import calendar
 import re
+from contextlib import asynccontextmanager
 from datetime import datetime
-from typing import Optional
+from typing import AsyncIterator, Optional
 
 from mcp.server.fastmcp import FastMCP
 
 from financial_mcp.datasets.repository import CorruptCapabilityProfileError
+from financial_mcp.runtime import RuntimeHeartbeat
 from financial_mcp.tools.analytics import register_analytics_tools
 from financial_mcp.tools.capability_guard import check_prompt_capability
 from financial_mcp.tools.datasets import register_dataset_tools
 from financial_mcp.tools.transactions import register_transaction_tools
 
 # Create the FastMCP instance
-mcp = FastMCP("financial-transactions")
+@asynccontextmanager
+async def _mcp_lifespan(_server: FastMCP) -> AsyncIterator[dict[str, object]]:
+    async with RuntimeHeartbeat():
+        yield {}
+
+
+mcp = FastMCP("financial-transactions", lifespan=_mcp_lifespan)
 
 # Register tools
 register_transaction_tools(mcp)

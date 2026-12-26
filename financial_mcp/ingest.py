@@ -1781,6 +1781,8 @@ def ingest_dataset_csv(
     allow_subunit: Optional[bool] = None,
     delimiter: str = "",
     file_hash: str = "",
+    source_filename: Optional[str] = None,
+    value_type_hints: Optional[Dict[str, str]] = None,
 ) -> IngestResult:
     """Full pipeline: CSV → profile → map → normalize → ingest.
 
@@ -1805,6 +1807,10 @@ def ingest_dataset_csv(
             (the default) uses the persisted value.
         delimiter: CSV delimiter; auto-detected when empty.
         file_hash: Optional source hash to persist with the lifecycle record.
+        source_filename: Optional display filename to persist instead of
+            the server-side temporary upload name.
+        value_type_hints: Optional profiler hints for a caller-supplied
+            mapping, such as a mapping resolved through the dashboard.
 
     Returns:
         The :class:`IngestResult` from the staging workflow.
@@ -1847,7 +1853,7 @@ def ingest_dataset_csv(
         currency = currency or "IDR"
         allow_subunit = allow_subunit or False
 
-    hints: Dict[str, str] = {}
+    hints: Dict[str, str] = dict(value_type_hints or {})
     has_mapping = bool(getattr(mapping, "canonical_to_source", None))
     if (
         not has_mapping
@@ -1877,13 +1883,22 @@ def ingest_dataset_csv(
         # still profiled in hand.  Later live recompute paths
         # (run_ingest / recompute_capabilities) never re-read the CSV,
         # so these are the only hints they will see.
-        hints = {
+        profiled_hints = {
             c["name"]: c["value_type_hint"]
             for c in (getattr(profile, "columns", None) or [])
             if isinstance(c, dict) and "name" in c
         }
+        profiled_hints.update(hints)
+        hints = profiled_hints
 
     mapping_dict = mapping.to_dict()
+    lifecycle_filename = source_filename or os.path.basename(csv_path)
+    if (
+        lifecycle_filename.replace("\\", "/").rsplit("/", 1)[-1]
+        != lifecycle_filename
+        or any(ord(char) < 32 for char in lifecycle_filename)
+    ):
+        raise ValueError("source_filename must be a plain filename")
     manager = _dataset_manager()
     (
         ingestion_id,
@@ -1894,7 +1909,7 @@ def ingest_dataset_csv(
     ) = (
         manager.start_ingestion_with_mapping(
             dataset_id,
-            os.path.basename(csv_path),
+            lifecycle_filename,
             mapping_dict,
             hints or None,
             file_hash=file_hash,
