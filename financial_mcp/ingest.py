@@ -1853,6 +1853,19 @@ def ingest_dataset_csv(
         currency = currency or "IDR"
         allow_subunit = allow_subunit or False
 
+    # Phase 8.2: the persisted Dataset.locale is the single authoritative
+    # source for monetary parsing.  There is deliberately NO independent
+    # locale override parameter and locale is never inferred from currency.
+    # An invalid persisted value is rejected earlier by
+    # repository._row_to_dataset (CorruptLocaleError) before this function
+    # receives the dataset record, so it fails closed before conversion or
+    # ingestion work starts.  validate_locale remains as defense-in-depth
+    # for callers that construct Dataset objects without repository I/O.
+    locale: Optional[str] = None
+    if _ds is not None:
+        from financial_mcp.datasets.models import validate_locale
+        locale = validate_locale(_ds.locale)
+
     hints: Dict[str, str] = dict(value_type_hints or {})
     has_mapping = bool(getattr(mapping, "canonical_to_source", None))
     if (
@@ -1937,6 +1950,7 @@ def ingest_dataset_csv(
             currency=currency,
             allow_subunit=allow_subunit,
             delimiter=delimiter,
+            locale=locale,
         )
         for idx, doc in enumerate(docs, start=1):
             doc_clean = {k: v for k, v in doc.items() if not k.startswith("_")}

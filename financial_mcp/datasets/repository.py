@@ -12,7 +12,7 @@ import os
 import secrets
 import sqlite3
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from pydantic import ValidationError
 
@@ -21,6 +21,7 @@ from financial_mcp.datasets.models import (
     Dataset,
     IngestionRecord,
     IngestionStartSnapshot,
+    validate_locale,
 )
 
 
@@ -42,7 +43,25 @@ class CorruptCapabilityProfileError(RuntimeError):
         )
 
 
-SCHEMA_VERSION = 5
+class CorruptLocaleError(ValueError):
+    """A persisted ``locale`` value is not a supported locale tag.
+
+    Phase 8.2 Stage 2.2: fails closed like
+    :class:`CorruptCapabilityProfileError` — the invalid value is never
+    coerced to ``None`` and never silently falls back to legacy parsing.
+    The original ``pydantic.ValidationError`` is preserved as
+    ``__cause__``.
+    """
+
+    def __init__(self, dataset_id: str, reason: str) -> None:
+        self.dataset_id = dataset_id
+        self.reason = reason
+        super().__init__(
+            f"persisted locale for dataset {dataset_id!r} is invalid: {reason}"
+        )
+
+
+SCHEMA_VERSION = 6
 
 #: Migration steps from version N-1 to N, keyed by the version being
 #: *reached*.  Each entry is a list of raw SQL statements executed in
@@ -80,6 +99,10 @@ _SCHEMA_MIGRATIONS: Dict[int, List[str]] = {
                "ALTER TABLE ingestion_history ADD COLUMN previous_document_count INTEGER NOT NULL DEFAULT 0",
                "ALTER TABLE ingestion_history ADD COLUMN previous_status TEXT NOT NULL DEFAULT ''",
     ],
+    6: [
+        # Phase 8.2: persist the monetary parsing locale (NULL = legacy).
+        "ALTER TABLE datasets ADD COLUMN locale TEXT",
+    ],
 }
 
 _DEFAULT_DB_PATH = os.path.normpath(
@@ -106,6 +129,7 @@ CREATE TABLE IF NOT EXISTS datasets (
     active_alias      TEXT,
     document_count    INTEGER NOT NULL DEFAULT 0,
     allow_subunit     INTEGER NOT NULL DEFAULT 0,
+    locale            TEXT,
     created_at        TEXT NOT NULL,
     updated_at        TEXT NOT NULL,
     last_ingested_at  TEXT
@@ -154,27 +178,36 @@ def _row_to_dataset(row: sqlite3.Row) -> Dataset:
                     dataset_id, f"validation failed ({exc})"
                 ) from exc
     allow_subunit_raw = row["allow_subunit"] if "allow_subunit" in row.keys() else 0
-    return Dataset(
-        dataset_id=dataset_id,
-        dataset_name=row["dataset_name"],
-        description=row["description"],
-        status=row["status"],
-        source_filename=row["source_filename"],
-        file_path=row["file_path"],
-        currency=row["currency"],
-        allow_subunit=bool(int(allow_subunit_raw or 0)),
-        column_mapping=json.loads(row["column_mapping"]) or {},
-        value_type_hints=json.loads(
-            row["value_type_hints"] if "value_type_hints" in row.keys() else "{}"
-        ) or {},
-        capability_profile=profile,
-        active_index=row["active_index"],
-        active_alias=row["active_alias"],
-        document_count=row["document_count"],
-        created_at=row["created_at"],
-        updated_at=row["updated_at"],
-        last_ingested_at=row["last_ingested_at"],
-    )
+    locale_raw = row["locale"] if "locale" in row.keys() else None
+    try:
+        return Dataset(
+            dataset_id=dataset_id,
+            dataset_name=row["dataset_name"],
+            description=row["description"],
+            status=row["status"],
+            source_filename=row["source_filename"],
+            file_path=row["file_path"],
+            currency=row["currency"],
+            allow_subunit=bool(int(allow_subunit_raw or 0)),
+            locale=locale_raw,
+            column_mapping=json.loads(row["column_mapping"]) or {},
+            value_type_hints=json.loads(
+                row["value_type_hints"] if "value_type_hints" in row.keys() else "{}"
+            ) or {},
+            capability_profile=profile,
+            active_index=row["active_index"],
+            active_alias=row["active_alias"],
+            document_count=row["document_count"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+            last_ingested_at=row["last_ingested_at"],
+        )
+    except ValidationError as exc:
+        # Translate only locale-field errors; any other validation failure
+        # is a different corruption and must propagate untouched.
+        if all(error.get("loc") == ("locale",) for error in exc.errors()):
+            raise CorruptLocaleError(dataset_id, f"validation failed ({exc})") from exc
+        raise
 
 
 def _row_to_ingestion(row: sqlite3.Row) -> IngestionRecord:
@@ -310,16 +343,18 @@ class DatasetRepository:
         capability_profile: Optional[str] = None,
         allow_subunit: bool = False,
         value_type_hints: Optional[Dict[str, str]] = None,
+        locale: Optional[str] = None,
     ) -> Dataset:
+        locale = validate_locale(locale)
         dataset_id = f"ds_{secrets.token_hex(4)}"
         now = _utcnow()
         self.conn.execute(
             """INSERT INTO datasets
                (dataset_id, dataset_name, description, status, source_filename,
-                file_path, currency, allow_subunit, column_mapping, value_type_hints,
-                capability_profile,
+                file_path, currency, allow_subunit, locale, column_mapping,
+                value_type_hints, capability_profile,
                 active_index, active_alias, document_count, created_at, updated_at, last_ingested_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 dataset_id,
                 dataset_name,
@@ -329,6 +364,7 @@ class DatasetRepository:
                 file_path,
                 currency,
                 int(allow_subunit),
+                locale,
                 json.dumps(column_mapping or {}),
                 json.dumps(value_type_hints or {}),
                 capability_profile or "null",
@@ -356,6 +392,29 @@ class DatasetRepository:
         rows = self.conn.execute(query).fetchall()
         return [_row_to_dataset(r) for r in rows]
 
+    def list_datasets_with_errors(
+        self, include_deleted: bool = False
+    ) -> Tuple[List[Dataset], List[CorruptLocaleError]]:
+        """Like :meth:`list_datasets`, but isolates corrupt-locale rows.
+
+        A single row with an invalid persisted locale is returned as a
+        :class:`CorruptLocaleError` instead of poisoning the whole
+        listing.  Other corruption (e.g. ``capability_profile``) still
+        raises as before.
+        """
+        query = "SELECT * FROM datasets"
+        if not include_deleted:
+            query += " WHERE status != 'deleted'"
+        rows = self.conn.execute(query).fetchall()
+        datasets: List[Dataset] = []
+        errors: List[CorruptLocaleError] = []
+        for row in rows:
+            try:
+                datasets.append(_row_to_dataset(row))
+            except CorruptLocaleError as exc:
+                errors.append(exc)
+        return datasets, errors
+
     def update_dataset(self, dataset_id: str, **changes: Any) -> Dataset:
         """Apply an explicit mutable-metadata patch, never a stale row image."""
         if not isinstance(dataset_id, str):
@@ -363,6 +422,11 @@ class DatasetRepository:
                 "update_dataset requires a dataset_id and explicit metadata "
                 "fields; Dataset snapshots cannot be saved"
             )
+        # Phase 8.2: ``locale=None`` means "unchanged" — drop it before
+        # validation so an explicit None never clears a persisted value
+        # (clearing an explicit locale is out of scope for this phase).
+        if "locale" in changes and changes["locale"] is None:
+            changes = {k: v for k, v in changes.items() if k != "locale"}
         allowed_fields = {
             "dataset_name",
             "description",
@@ -370,6 +434,7 @@ class DatasetRepository:
             "file_path",
             "currency",
             "allow_subunit",
+            "locale",
             "column_mapping",
             "value_type_hints",
             "capability_profile",
@@ -391,6 +456,7 @@ class DatasetRepository:
             "file_path",
             "currency",
             "allow_subunit",
+            "locale",
             "column_mapping",
             "value_type_hints",
             "capability_profile",
@@ -398,6 +464,11 @@ class DatasetRepository:
         assignments: List[str] = []
         params: List[Any] = []
         for field, value in changes.items():
+            if field == "locale":
+                # Repository-level validation: protects direct repository
+                # callers that bypass DatasetManager.  Empty strings are
+                # rejected (not silently coerced to None).
+                value = validate_locale(value)
             if field in ("column_mapping", "value_type_hints"):
                 value = json.dumps(value)
             elif field == "capability_profile":

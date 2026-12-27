@@ -35,7 +35,7 @@ SQLite and Elasticsearch are separate systems. The ingestion flow records lifecy
 
 ## Dataset management and ingestion lifecycle
 
-Create a dataset with the `create_dataset` MCP tool, then ingest a CSV using the dataset's ID. The CSV pipeline profiles the file, resolves or validates a column mapping, converts and validates documents, writes to a staging index, switches the dataset alias, and recomputes capabilities. The dataset's currency and subunit setting are persisted in its SQLite record.
+Create a dataset with the `create_dataset` MCP tool, then ingest a CSV using the dataset's ID. The CSV pipeline profiles the file, resolves or validates a column mapping, converts and validates documents, writes to a staging index, switches the dataset alias, and recomputes capabilities. The dataset's currency, subunit setting, and optional monetary parsing `locale` (`id_ID`/`en_US`; omitted = legacy) are persisted in its SQLite record. The dashboard API accepts and returns `locale`, but the dashboard frontend does not yet expose locale configuration; use MCP or the API to set it.
 
 Dataset lifecycle states include `created`, `profiling`, `mapping_required`, `validated`, `ingesting`, `active`, `failed`, `deleting`, and `deleted`. An ingestion attempt has a corresponding history record. Queries are scoped to one registered dataset; financial tools and prompts do not silently fall back to the legacy global alias.
 

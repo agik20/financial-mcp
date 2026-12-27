@@ -36,6 +36,7 @@ class DatasetCreateRequest(BaseModel):
     source_filename: str = Field(default="", max_length=255)
     currency: str = Field(default="IDR", pattern=r"^[A-Z]{3}$")
     allow_subunit: bool = False
+    locale: Optional[Literal["id_ID", "en_US"]] = None
 
 
 class DatasetResponse(BaseModel):
@@ -45,6 +46,7 @@ class DatasetResponse(BaseModel):
     status: str
     currency: str
     allow_subunit: bool
+    locale: Optional[Literal["id_ID", "en_US"]] = None
     document_count: int
     active_index: Optional[str] = None
     active_alias: Optional[str] = None

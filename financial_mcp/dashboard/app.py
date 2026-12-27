@@ -44,6 +44,7 @@ from financial_mcp.dashboard.schemas import (
     ServiceHealth,
 )
 from financial_mcp.datasets.manager import DatasetManager, DatasetNotFound
+from financial_mcp.datasets.repository import CorruptLocaleError
 from financial_mcp.datasets.models import Dataset, IngestionRecord
 from financial_mcp.es_client import create_es_client, dataset_alias
 from financial_mcp.ingest import MappingRequired, ingest_dataset_csv
@@ -575,6 +576,7 @@ def _dataset_response(dataset: Dataset) -> DatasetResponse:
         status=dataset.status,
         currency=dataset.currency,
         allow_subunit=dataset.allow_subunit,
+        locale=dataset.locale,
         document_count=dataset.document_count,
         active_index=dataset.active_index,
         active_alias=dataset.active_alias,
@@ -1279,7 +1281,7 @@ def create_app(
 
         try:
             with _manager_scope(manager_factory) as manager:
-                manager.list_datasets()
+                manager.list_datasets_with_errors()
         except Exception as exc:
             logger.warning("Dashboard SQLite health check failed (%s)", type(exc).__name__)
             sqlite_health = ServiceHealth(
@@ -1351,10 +1353,13 @@ def create_app(
 
     @application.get("/api/datasets")
     def list_datasets() -> dict[str, Any]:
+        # Phase 8.2 Stage 2.2: corrupt-locale rows are isolated instead of
+        # poisoning the whole listing — healthy datasets remain reachable
+        # and the corrupt ones are surfaced as explicit metadata errors.
         with _manager_scope(manager_factory) as manager:
-            datasets = manager.list_datasets()
+            datasets, locale_errors = manager.list_datasets_with_errors()
         active = [dataset for dataset in datasets if dataset.status == "active"]
-        return {
+        payload: dict[str, Any] = {
             "count": len(datasets),
             "active_count": len(active),
             "active_document_count": sum(
@@ -1362,6 +1367,12 @@ def create_app(
             ),
             "datasets": [_dataset_response(dataset).model_dump() for dataset in datasets],
         }
+        if locale_errors:
+            payload["metadata_errors"] = [
+                {"dataset_id": exc.dataset_id, "error": str(exc)}
+                for exc in locale_errors
+            ]
+        return payload
 
     @application.post(
         "/api/datasets",
@@ -1377,6 +1388,7 @@ def create_app(
                     source_filename=payload.source_filename or None,
                     currency=payload.currency,
                     allow_subunit=payload.allow_subunit,
+                    locale=payload.locale,
                 )
                 return _dataset_response(dataset)
         except ValueError as exc:
@@ -1398,6 +1410,14 @@ def create_app(
                     detail=_error_response(
                         "dataset_not_found",
                         "Dataset was not found.",
+                    ).model_dump(),
+                ) from exc
+            except CorruptLocaleError as exc:
+                raise HTTPException(
+                    status_code=409,
+                    detail=_error_response(
+                        "dataset_metadata_error",
+                        str(exc),
                     ).model_dump(),
                 ) from exc
             records = manager.ingestion_history(dataset_id)
@@ -1515,6 +1535,14 @@ def create_app(
                             "Dataset was not found.",
                         ).model_dump(),
                     ) from exc
+                except CorruptLocaleError as exc:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=_error_response(
+                            "dataset_metadata_error",
+                            str(exc),
+                        ).model_dump(),
+                    ) from exc
                 if (
                     choices is not None
                     and dataset.column_mapping
@@ -1618,6 +1646,14 @@ def create_app(
                         "Dataset was not found.",
                     ).model_dump(),
                 ) from exc
+            except CorruptLocaleError as exc:
+                raise HTTPException(
+                    status_code=409,
+                    detail=_error_response(
+                        "dataset_metadata_error",
+                        str(exc),
+                    ).model_dump(),
+                ) from exc
         return _dataset_response(dataset)
 
     @application.get("/api/ingestions/{ingestion_id}")
@@ -1637,7 +1673,7 @@ def create_app(
     @application.get("/api/elasticsearch/indices")
     def get_elasticsearch_indices() -> dict[str, Any]:
         with _manager_scope(manager_factory) as manager:
-            datasets = manager.list_datasets()
+            datasets, _locale_errors = manager.list_datasets_with_errors()
         client: Optional[Elasticsearch] = None
         try:
             client = es_client_factory()

@@ -93,6 +93,7 @@ def convert_csv(
     currency: str = "IDR",
     allow_subunit: bool = False,
     delimiter: str = "",
+    locale: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Convert a CSV file to canonical transaction documents.
 
@@ -107,6 +108,9 @@ def convert_csv(
             (e.g. 15907.28).  When False, amounts are quantized to whole
             currency units (the legacy IDR contract).
         delimiter: CSV delimiter.  Auto-detected from the file when empty.
+        locale: Explicit monetary separator convention (``"id_ID"`` or
+            ``"en_US"``).  ``None`` (default) uses the legacy parser —
+            backward-compatible, byte-identical to pre-Phase 8.1 behavior.
 
     Returns:
         A tuple of ``(documents, stats)`` where *documents* is a list of
@@ -120,6 +124,11 @@ def convert_csv(
           ``"generated"`` otherwise
         - ``allow_subunit``: whether sub-unit precision was preserved
     """
+    # Phase 8.2 Stage 2.2: validate locale once before any row work so an
+    # unsupported locale fails fast instead of being counted as skipped rows.
+    from financial_mcp.datasets.models import validate_locale
+    locale = validate_locale(locale)
+
     if delimiter:
         delim = delimiter
     else:
@@ -161,6 +170,7 @@ def convert_csv(
                     has_source_id,
                     currency,
                     allow_subunit,
+                    locale,
                 )
             except ConversionError as exc:
                 skipped.append({
@@ -209,6 +219,7 @@ def _convert_row(
     has_source_id: bool,
     currency: str,
     allow_subunit: bool,
+    locale: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Convert one raw CSV row to a canonical document.
 
@@ -255,7 +266,9 @@ def _convert_row(
             field="transaction_date", value=date_raw,
         )
 
-    amount_val = normalize_amount(amount_raw, allow_subunit=allow_subunit)
+    amount_val = normalize_amount(
+        amount_raw, allow_subunit=allow_subunit, locale=locale,
+    )
     if amount_val is None:
         raise ConversionError(
             f"cannot parse amount",
@@ -298,7 +311,7 @@ def _convert_row(
     signed_amount_raw = get("signed_amount")
     if signed_amount_raw:
         signed_amount = normalize_signed_amount(
-            signed_amount_raw, allow_subunit=allow_subunit
+            signed_amount_raw, allow_subunit=allow_subunit, locale=locale,
         )
     else:
         # Derive signed_amount from type + amount only when the convention

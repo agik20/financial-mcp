@@ -30,6 +30,7 @@ Run from the project root.
 import argparse
 import hashlib
 import logging
+from typing import Optional
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
 logger = logging.getLogger("register_bc_only")
@@ -41,14 +42,17 @@ class _Spec:
     description: str
     currency: str
     allow_subunit: bool
+    locale: Optional[str]
 
     def __init__(self, path: str, name: str, description: str,
-                 currency: str, allow_subunit: bool) -> None:
+                 currency: str, allow_subunit: bool,
+                 locale: Optional[str] = None) -> None:
         self.path = path
         self.name = name
         self.description = description
         self.currency = currency
         self.allow_subunit = allow_subunit
+        self.locale = locale
 
 
 #: The two datasets this script manages, keyed by source filename.
@@ -106,6 +110,12 @@ def _validate_active(ds, spec) -> None:
             f"allow_subunit={ds.allow_subunit} but spec requires "
             f"{spec.allow_subunit} — persisted config diverged from source "
             "spec; re-register explicitly to reconcile"
+        )
+    if spec.locale is not None and ds.locale != spec.locale:
+        problems.append(
+            f"locale={ds.locale!r} but spec requires {spec.locale!r} — "
+            "persisted config diverged from source spec; re-register "
+            "explicitly to reconcile"
         )
     if ds.active_alias and ds.active_alias != dataset_alias(ds.dataset_id):
         problems.append(
@@ -246,6 +256,7 @@ def register(mgr, dry_run: bool = False) -> dict:
                 file_path=spec.path,
                 currency=spec.currency,
                 allow_subunit=spec.allow_subunit,
+                locale=spec.locale,
             )
             print(f"  created {ds.dataset_id} ({fname})")
         else:

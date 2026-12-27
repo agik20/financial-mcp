@@ -116,6 +116,8 @@ The tool returns a generated ID such as `ds_a1b2c3d4e5f67890`. Use that exact ID
 
 `currency` defaults to `IDR` when omitted. Choose it deliberately. Set `allow_subunit=true` when the currency data needs decimal/subunit precision. If you later change currency or subunit handling, use `update_dataset` and re-ingest; updating SQLite metadata does not retroactively change an existing Elasticsearch index.
 
+`locale` (optional) selects the monetary separator convention for ingestion: `"id_ID"` (dot thousands, comma decimal) or `"en_US"` (comma thousands, dot decimal). Omitted/`null` preserves legacy parsing. The persisted value is authoritative for every future ingestion run and is never inferred from currency. An unsupported value is rejected. The dashboard API accepts and returns `locale`, but the dashboard frontend does not yet expose locale configuration; locale can be set through the MCP tools or the API. A dataset row whose persisted `locale` is corrupt is reported as a metadata error (isolated from healthy datasets in listings) and is never silently coerced to legacy parsing.
+
 Use `list_datasets` to find IDs. Use `get_dataset_info` to inspect a dataset's status, active index/alias, mapping, and stored capability profile.
 
 ## 5. Ingest a CSV

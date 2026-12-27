@@ -11,6 +11,7 @@ from typing import Any, Dict, Optional
 from mcp.server.fastmcp import FastMCP
 
 from financial_mcp.datasets.manager import DatasetManager, DatasetNotFound
+from financial_mcp.datasets.repository import CorruptLocaleError
 from financial_mcp.datasets.models import Dataset, IngestionRecord
 from financial_mcp.es_client import dataset_alias, query_elasticsearch
 
@@ -33,6 +34,7 @@ def register_dataset_tools(mcp: FastMCP) -> None:
         source_filename: str = "",
         currency: str = "IDR",
         allow_subunit: bool = False,
+        locale: Optional[str] = None,
     ) -> str:
         """Register a new dataset.
 
@@ -57,6 +59,10 @@ def register_dataset_tools(mcp: FastMCP) -> None:
                 deliberate ``update_dataset`` call followed by a
                 re-ingest (an existing index's mapping is not retroactively
                 altered).
+            locale: Phase 8.2: monetary parsing locale tag — ``"id_ID"``
+                or ``"en_US"``.  Omitted/None means legacy parsing.  The
+                persisted value is authoritative for every future
+                ingestion run and is never inferred from currency.
 
         Returns:
             JSON with the new dataset's full metadata including its
@@ -69,6 +75,7 @@ def register_dataset_tools(mcp: FastMCP) -> None:
             source_filename=source_filename or None,
             currency=currency,
             allow_subunit=allow_subunit,
+            locale=locale,
         )
         return _to_json({
             "created": True,
@@ -78,6 +85,7 @@ def register_dataset_tools(mcp: FastMCP) -> None:
                 "status": ds.status,
                 "currency": ds.currency,
                 "allow_subunit": ds.allow_subunit,
+                "locale": ds.locale,
                 "created_at": ds.created_at,
             },
             "message": (
@@ -99,8 +107,10 @@ def register_dataset_tools(mcp: FastMCP) -> None:
             JSON array of dataset summaries.
         """
         mgr = _manager()
-        datasets = mgr.list_datasets(include_deleted=include_deleted)
-        return _to_json({
+        datasets, locale_errors = mgr.list_datasets_with_errors(
+            include_deleted=include_deleted
+        )
+        payload: Dict[str, Any] = {
             "count": len(datasets),
             "datasets": [
                 {
@@ -109,13 +119,20 @@ def register_dataset_tools(mcp: FastMCP) -> None:
                     "status": d.status,
                     "currency": d.currency,
                     "allow_subunit": d.allow_subunit,
+                    "locale": d.locale,
                     "document_count": d.document_count,
                     "active_alias": d.active_alias,
                     "last_ingested_at": d.last_ingested_at,
                 }
                 for d in datasets
             ],
-        })
+        }
+        if locale_errors:
+            payload["metadata_errors"] = [
+                {"dataset_id": exc.dataset_id, "error": str(exc)}
+                for exc in locale_errors
+            ]
+        return _to_json(payload)
 
     @mcp.tool()
     async def get_dataset_info(dataset_id: str) -> str:
@@ -136,6 +153,12 @@ def register_dataset_tools(mcp: FastMCP) -> None:
                 "error": f"dataset {dataset_id!r} not found",
                 "hint": "Use list_datasets to see available dataset IDs.",
             })
+        except CorruptLocaleError as exc:
+            return _to_json({
+                "error": str(exc),
+                "metadata_error": True,
+                "dataset_id": exc.dataset_id,
+            })
         return _to_json({
             "dataset": {
                 "dataset_id": ds.dataset_id,
@@ -146,6 +169,7 @@ def register_dataset_tools(mcp: FastMCP) -> None:
                 "file_path": ds.file_path,
                 "currency": ds.currency,
                 "allow_subunit": ds.allow_subunit,
+                "locale": ds.locale,
                 "column_mapping": ds.column_mapping,
                 "active_index": ds.active_index,
                 "active_alias": ds.active_alias,
@@ -240,6 +264,7 @@ def register_dataset_tools(mcp: FastMCP) -> None:
         description: str = "",
         currency: str = "",
         allow_subunit: Optional[bool] = None,
+        locale: Optional[str] = None,
     ) -> str:
         """Update mutable fields on an existing dataset.
 
@@ -259,6 +284,10 @@ def register_dataset_tools(mcp: FastMCP) -> None:
                 pipeline); until then the next ingestion will use the new
                 value and SQLite will be consistent with the new index,
                 while the old index keeps its old mapping.
+            locale: Phase 8.2: monetary parsing locale tag — ``"id_ID"``
+                or ``"en_US"``.  Omitted/None leaves the persisted value
+                unchanged; an unsupported value is rejected.  Clearing an
+                explicit locale is not supported in this phase.
 
         Returns:
             JSON with the updated dataset.
@@ -273,6 +302,8 @@ def register_dataset_tools(mcp: FastMCP) -> None:
             changes["currency"] = currency
         if allow_subunit is not None:
             changes["allow_subunit"] = allow_subunit
+        if locale is not None:
+            changes["locale"] = locale
         try:
             ds = mgr.update_dataset(dataset_id, **changes)
         except LookupError:
@@ -285,6 +316,7 @@ def register_dataset_tools(mcp: FastMCP) -> None:
             "dataset_name": ds.dataset_name,
             "currency": ds.currency,
             "allow_subunit": ds.allow_subunit,
+            "locale": ds.locale,
         })
 
     @mcp.tool()

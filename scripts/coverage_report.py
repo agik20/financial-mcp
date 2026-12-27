@@ -210,9 +210,12 @@ def main():
 
     for path, label, currency, allow_subunit in DATASETS:
         mapping, src_desc = load_mapping(path, args.db_path)
+        # Phase 8.2: this diagnostic has no Dataset record to read locale
+        # from, so it deliberately uses locale=None (legacy parsing).
         docs, stats = convert_csv(
             path, f"{args.dataset_id_prefix}_{label}", mapping,
             currency=currency, allow_subunit=allow_subunit,
+            locale=None,
         )
         n = len(docs)
         print(f"=== Dataset {label}: {path}")
