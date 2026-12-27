@@ -75,6 +75,7 @@ def main() -> None:
             docs, stats = convert_csv(
                 path, ds.dataset_id, mapping,
                 currency=ds.currency, allow_subunit=ds.allow_subunit,
+                locale=ds.locale,
             )
             for idx, doc in enumerate(docs, start=1):
                 doc_clean = {k: v for k, v in doc.items() if not k.startswith("_")}

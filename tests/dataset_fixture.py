@@ -16,7 +16,7 @@ def persist_dataset_fixture(repo: DatasetRepository, dataset: Dataset) -> None:
         repo.conn.execute(
             """UPDATE datasets
                  SET dataset_name=?, description=?, status=?, source_filename=?,
-                     file_path=?, currency=?, allow_subunit=?, column_mapping=?,
+                     file_path=?, currency=?, allow_subunit=?, locale=?, column_mapping=?,
                      value_type_hints=?, capability_profile=?, active_index=?,
                      active_alias=?, document_count=?, created_at=?, updated_at=?,
                      last_ingested_at=?
@@ -29,6 +29,7 @@ def persist_dataset_fixture(repo: DatasetRepository, dataset: Dataset) -> None:
                 dataset.file_path,
                 dataset.currency,
                 int(dataset.allow_subunit),
+                dataset.locale,
                 json.dumps(dataset.column_mapping),
                 json.dumps(dataset.value_type_hints),
                 profile,

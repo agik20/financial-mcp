@@ -27,6 +27,7 @@ Run from the project root.
 import argparse
 import logging
 import os
+from typing import Optional
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
 logger = logging.getLogger("register_datasets")
@@ -38,13 +39,16 @@ class _Spec:
     description: str
     currency: str
     allow_subunit: bool
+    locale: Optional[str]
 
-    def __init__(self, path, name, description, currency, allow_subunit):
+    def __init__(self, path, name, description, currency, allow_subunit,
+                 locale: Optional[str] = None):
         self.path = path
         self.name = name
         self.description = description
         self.currency = currency
         self.allow_subunit = allow_subunit
+        self.locale = locale
 
 
 _SPEC_A = _Spec(
@@ -199,6 +203,7 @@ def _ingest_one(mgr, ds, spec, dry_run: bool) -> bool:
         docs, stats = convert_csv(
             spec.path, ds.dataset_id, mapping,
             currency=spec.currency, allow_subunit=spec.allow_subunit,
+            locale=ds.locale,
         )
         for idx, doc in enumerate(docs, start=1):
             doc_clean = {k: v for k, v in doc.items() if not k.startswith("_")}
@@ -282,6 +287,7 @@ def main() -> None:
                 file_path=spec.path,
                 currency=spec.currency,
                 allow_subunit=spec.allow_subunit,
+                locale=spec.locale,
             )
             print(f"  created dataset {ds.dataset_id}")
 

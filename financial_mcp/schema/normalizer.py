@@ -52,17 +52,30 @@ def normalize_date(value: Any) -> Optional[str]:
 
 _RP_PREFIX_RE = re.compile(r"^[+-]?\s*(Rp|IDR)\s*", re.IGNORECASE)
 
+#: Explicit locale separator conventions (Phase 8.1).
+#: - ``id_ID``: decimal comma, thousands dot (``1.234,56`` == 1234.56).
+#: - ``en_US``: decimal dot, thousands comma (``1,234.56`` == 1234.56).
+#: Thousands groups must be exactly 3 digits; the decimal part may carry
+#: any number of digits (precision is governed by ``allow_subunit`` and
+#: the ES storage contract, not by the parser).
+_LOCALE_SEPARATORS: Dict[str, Dict[str, str]] = {
+    "id_ID": {"thousands": ".", "decimal": ","},
+    "en_US": {"thousands": ",", "decimal": "."},
+}
+
 
 def normalize_amount(
     value: Any,
     *,
     allow_subunit: bool = False,
+    locale: Optional[str] = None,
 ) -> Optional[Decimal]:
     """Parse a raw monetary cell into a positive :class:`Decimal`.
 
     Handles:
       - plain integers / floats  (``30000``, ``15907.28``)
-      - IDR currency prefix      (``Rp588,000``, ``-Rp588,000``)
+      - IDR currency prefix      (``Rp588,000``, ``-Rp588,000``,
+        ``Rp -588,000``)
       - Indonesian thousand-separator dots  (``Rp1.000.000``)
       - Indonesian decimal commas           (``Rp1.234,56``)
 
@@ -70,8 +83,20 @@ def normalize_amount(
     (the existing 12-field IDR contract).  When True sub-unit precision is
     preserved (Dataset B's decimal amounts).
 
-    Returns ``None`` for blank cells.  Raises :class:`ValueError` for
-    unparseable values.
+    *locale* selects the separator convention (Phase 8.1):
+
+    - ``None`` (default) — the legacy parser, byte-identical to the
+      pre-Phase 8.1 behavior.  A cell containing both ``.`` and ``,`` is
+      always treated as Indonesian (dot thousands, comma decimal).
+    - ``"id_ID"`` — decimal comma, thousands dot, with strict 3-digit
+      thousands grouping; malformed or ambiguous input raises
+      :class:`ValueError` instead of being silently reinterpreted.
+    - ``"en_US"`` — decimal dot, thousands comma, with strict 3-digit
+      thousands grouping.
+
+    The locale is an explicit input; it is never inferred from the
+    currency.  Returns ``None`` for blank cells.  Raises
+    :class:`ValueError` for unparseable values or an unknown locale.
     """
     if value is None:
         return None
@@ -79,46 +104,64 @@ def normalize_amount(
     if not s or s.lower() in ("nan", "none", "null") or s.startswith("#"):
         return None
 
-    neg = s.startswith("-")
-    if neg:
-        s = s[1:]
+    if locale is None:
+        # Legacy parser (byte-identical to pre-Phase 8.1 behavior):
+        # the historical both-separator branch assumes Indonesian
+        # formatting for every input.
+        neg = s.startswith("-")
+        if neg:
+            s = s[1:]
 
-    # strip currency prefix
-    m = _RP_PREFIX_RE.match(s)
-    if m:
-        s = s[m.end():]
+        # strip currency prefix
+        m = _RP_PREFIX_RE.match(s)
+        if m:
+            s = s[m.end():]
 
-    # Indonesian decimal format: "1.234,56" (dot=thousand, comma=decimal)
-    if "." in s and "," in s:
-        s = s.replace(".", "").replace(",", ".")
-    # Indonesian thousands format: "1.000.000" or "Rp1,000,000"
-    elif "," in s:
-        # "Rp588,000" -> 588000 ; "1,5" -> 1.5
-        parts = s.split(",")
-        if len(parts) == 2 and len(parts[1]) == 1:
-            s = parts[0] + "." + parts[1]   # decimal comma with single digit
-        else:
-            s = s.replace(",", "")          # thousands separator
-    elif "." in s:
-        parts = s.split(".")
-        # Indonesian thousands dots: "1.000" / "1.000.000" (2+ dot-groups of
-        # exactly 3 digits) -> strip separators.  Distinguishes from a
-        # decimal fraction "15907.28" (a non-3-digit fractional part).
-        # (Legacy clean_currency treats any "X.YYY" group as thousands;
-        # a 2-group "1.5" decimal-fraction input is a format the legacy
-        # converter never documented, so the stricter rule is safe.)
-        if len(parts) >= 2 and all(len(p) == 3 for p in parts[1:]):
-            s = s.replace(".", "")
-        # else: "15907.28" -> keep as decimal
+        # Indonesian decimal format: "1.234,56" (dot=thousand, comma=decimal)
+        if "." in s and "," in s:
+            s = s.replace(".", "").replace(",", ".")
+        # Indonesian thousands format: "1.000.000" or "Rp1,000,000"
+        elif "," in s:
+            # "Rp588,000" -> 588000 ; "1,5" -> 1.5
+            parts = s.split(",")
+            if len(parts) == 2 and len(parts[1]) == 1:
+                s = parts[0] + "." + parts[1]   # decimal comma with single digit
+            else:
+                s = s.replace(",", "")          # thousands separator
+        elif "." in s:
+            parts = s.split(".")
+            # Indonesian thousands dots: "1.000" / "1.000.000" (2+ dot-groups
+            # of exactly 3 digits) -> strip separators.  Distinguishes from a
+            # decimal fraction "15907.28" (a non-3-digit fractional part).
+            # (Legacy clean_currency treats any "X.YYY" group as thousands;
+            # a 2-group "1.5" decimal-fraction input is a format the legacy
+            # converter never documented, so the stricter rule is safe.)
+            if len(parts) >= 2 and all(len(p) == 3 for p in parts[1:]):
+                s = s.replace(".", "")
+            # else: "15907.28" -> keep as decimal
 
-    try:
-        d = Decimal(s)
-    except InvalidOperation:
-        raise ValueError(f"unparseable amount: {value!r}") from None
+        try:
+            d = Decimal(s)
+        except InvalidOperation:
+            raise ValueError(f"unparseable amount: {value!r}") from None
 
+        if neg:
+            d = -d
+
+        if not allow_subunit:
+            d = d.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        return abs(d)
+
+    if locale not in _LOCALE_SEPARATORS:
+        raise ValueError(
+            f"unsupported amount locale {locale!r}; "
+            f"supported: {sorted(_LOCALE_SEPARATORS)}"
+        )
+    body = _strip_currency_prefix(s, value)
+    neg, digits = _extract_sign(body)
+    d = _parse_locale_amount(digits, locale, value)
     if neg:
         d = -d
-
     if not allow_subunit:
         d = d.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
     return abs(d)
@@ -128,38 +171,172 @@ def normalize_signed_amount(
     value: Any,
     *,
     allow_subunit: bool = False,
+    locale: Optional[str] = None,
 ) -> Optional[Decimal]:
-    """Like :func:`normalize_amount` but preserves the sign."""
+    """Like :func:`normalize_amount` but preserves the sign.
+
+    With an explicit locale both negative formats resolve to a negative
+    value: ``-Rp588,000`` (sign before the prefix) and ``Rp -588,000``
+    (sign after the prefix).
+
+    When *locale* is ``None`` the legacy parser runs, byte-identical to
+    the pre-Phase 8.1 behavior (which already resolved ``Rp -588,000``
+    to a negative via the prefix regex's inner-sign swallowing).
+    """
     if value is None:
         return None
     s = str(value).strip()
     if not s or s.lower() in ("nan", "none", "null"):
         return None
-    neg = s.startswith("-")
+
+    if locale is None:
+        neg = s.startswith("-")
+        if neg:
+            s = s[1:]
+        m = _RP_PREFIX_RE.match(s)
+        if m:
+            s = s[m.end():]
+        # Byte-identical to the base commit: the remainder is handed
+        # straight to Decimal.  For "Rp -588,000" the regex leaves
+        # "-588,000" and Decimal parses it negative; for "Rp --588,000"
+        # Decimal raises on the double sign.  Do NOT strip an inner sign
+        # here — that would silently accept malformed multiple signs and
+        # diverge from the legacy contract.
+        if "." in s and "," in s:
+            s = s.replace(".", "").replace(",", ".")
+        elif "," in s:
+            parts = s.split(",")
+            if len(parts) == 2 and len(parts[1]) == 1:
+                s = parts[0] + "." + parts[1]
+            else:
+                s = s.replace(",", "")
+        elif "." in s:
+            parts = s.split(".")
+            if len(parts) >= 2 and all(len(p) == 3 for p in parts[1:]):
+                s = s.replace(".", "")
+        try:
+            d = Decimal(s)
+        except InvalidOperation:
+            raise ValueError(f"unparseable signed amount: {value!r}")
+        if not allow_subunit:
+            d = d.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        return -d if neg and d > 0 else d
+
+    if locale not in _LOCALE_SEPARATORS:
+        raise ValueError(
+            f"unsupported amount locale {locale!r}; "
+            f"supported: {sorted(_LOCALE_SEPARATORS)}"
+        )
+    body = _strip_currency_prefix(s, value)
+    neg, digits = _extract_sign(body)
+    d = _parse_locale_amount(digits, locale, value)
     if neg:
+        d = -d
+    if not allow_subunit:
+        d = d.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    return d
+
+
+# ---------------------------------------------------------------------------
+# Locale-aware parsing helpers (Phase 8.1)
+# ---------------------------------------------------------------------------
+
+def _extract_sign(s: str) -> Tuple[bool, str]:
+    """Split an optional leading ``-`` off *s*; the remainder never starts
+    with a sign.
+    """
+    neg = s.startswith("-")
+    return (True, s[1:]) if neg else (False, s)
+
+
+def _strip_currency_prefix(s: str, value: Any) -> str:
+    """Strip a leading ``Rp`` / ``IDR`` prefix and return the remaining
+    signed numeric body (at most one leading ``-``).
+
+    Strict sign validation (Phase 8.1.1): the input may carry at most ONE
+    sign character, either before the currency prefix (``-Rp588,000``) or
+    after it (``Rp -588,000``).  Multiple or conflicting signs
+    (``--Rp588,000``, ``Rp --588,000``, ``-Rp -588,000``) raise
+    :class:`ValueError` instead of being collapsed into a single sign.
+
+    - ``-Rp588,000``  -> ``-588,000``
+    - ``Rp -588,000`` -> ``-588,000``
+    - ``Rp588,000``   -> ``588,000``
+    """
+    sign_count = s.count("-") + s.count("+")
+    if sign_count > 1:
+        raise ValueError(
+            f"unparseable amount: {value!r} (multiple sign characters)"
+        )
+    neg, s = _extract_sign(s)
+    if s.startswith("+"):
         s = s[1:]
     m = _RP_PREFIX_RE.match(s)
     if m:
         s = s[m.end():]
-    if "." in s and "," in s:
-        s = s.replace(".", "").replace(",", ".")
-    elif "," in s:
-        parts = s.split(",")
-        if len(parts) == 2 and len(parts[1]) == 1:
-            s = parts[0] + "." + parts[1]
-        else:
-            s = s.replace(",", "")
-    elif "." in s:
-        parts = s.split(".")
-        if len(parts) >= 2 and all(len(p) == 3 for p in parts[1:]):
-            s = s.replace(".", "")
-    try:
-        d = Decimal(s)
-    except InvalidOperation:
-        raise ValueError(f"unparseable signed amount: {value!r}")
-    if not allow_subunit:
-        d = d.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
-    return -d if neg and d > 0 else d
+    neg_after, s = _extract_sign(s)
+    if s.startswith("+"):
+        s = s[1:]
+    if neg:
+        return "-" + s
+    if neg_after:
+        return "-" + s
+    return s
+
+
+def _valid_thousands(whole: str, thousands: str) -> bool:
+    """Strict 3-digit thousands grouping: a 1-3 digit leading group
+    followed by groups of exactly 3 digits."""
+    groups = whole.split(thousands)
+    return len(groups[0]) in (1, 2, 3) and all(len(g) == 3 for g in groups[1:])
+
+
+def _parse_locale_amount(s: str, locale: str, value: Any) -> Decimal:
+    """Parse *s* (no sign, no currency prefix) under *locale*.
+
+    - plain digits (``15907``) -> 15907
+    - only the decimal separator (``15907.28`` en_US, ``15907,28``
+      id_ID) -> 15907.28
+    - only the thousands separator: strict 3-digit groups
+      (``1.234.567`` id_ID, ``1,234,567`` en_US) -> 1234567
+    - both separators: strict 3-digit thousands groups plus a decimal part
+
+    Malformed grouping raises :class:`ValueError` — ambiguous input is
+    never silently reinterpreted as a different monetary value.
+    """
+    conf = _LOCALE_SEPARATORS[locale]
+    th, dec = conf["thousands"], conf["decimal"]
+    frac = ""
+    if dec in s:
+        if s.count(dec) > 1:
+            raise ValueError(
+                f"unparseable amount: {value!r} "
+                "(multiple decimal separators)"
+            )
+        whole, _, frac = s.partition(dec)
+        if th in whole:
+            if not _valid_thousands(whole, th):
+                raise ValueError(
+                    f"unparseable amount: {value!r} "
+                    f"(invalid thousands grouping for locale {locale})"
+                )
+            whole = whole.replace(th, "")
+        if not whole.isdigit():
+            raise ValueError(f"unparseable amount: {value!r}")
+    else:
+        whole = s
+        if th in whole:
+            if not _valid_thousands(whole, th):
+                raise ValueError(
+                    f"unparseable amount: {value!r} "
+                    f"(invalid thousands grouping for locale {locale})"
+                )
+            whole = whole.replace(th, "")
+        if not whole.isdigit():
+            raise ValueError(f"unparseable amount: {value!r}")
+    if frac and not frac.isdigit():
+        raise ValueError(f"unparseable amount: {value!r} (bad decimal digits)")
+    return Decimal(f"{whole}.{frac}" if frac else whole)
 
 
 # ---------------------------------------------------------------------------

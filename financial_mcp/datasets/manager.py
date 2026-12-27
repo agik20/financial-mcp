@@ -74,6 +74,7 @@ class DatasetManager:
         column_mapping: Optional[dict] = None,
         allow_subunit: bool = False,
         value_type_hints: Optional[Dict[str, str]] = None,
+        locale: Optional[str] = None,
     ) -> Dataset:
         if not name.strip():
             raise ValueError("dataset name must not be empty")
@@ -86,10 +87,14 @@ class DatasetManager:
             column_mapping=column_mapping,
             allow_subunit=allow_subunit,
             value_type_hints=value_type_hints,
+            locale=locale,
         )
 
     def list_datasets(self, include_deleted: bool = False) -> List[Dataset]:
         return self.repo.list_datasets(include_deleted=include_deleted)
+
+    def list_datasets_with_errors(self, include_deleted: bool = False):
+        return self.repo.list_datasets_with_errors(include_deleted=include_deleted)
 
     def get_dataset(self, dataset_id: str) -> Dataset:
         ds = self.repo.get_dataset(dataset_id)

@@ -1,7 +1,7 @@
 """Pydantic models for dataset metadata and capability profiles."""
 
 from datetime import datetime
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -137,6 +137,29 @@ class CapabilityProfile(BaseModel):
 # Dataset
 # ---------------------------------------------------------------------------
 
+#: Supported monetary parsing locale tags (Phase 8.2).  Kept in sync
+#: with ``financial_mcp.schema.normalizer._LOCALE_SEPARATORS``.
+SUPPORTED_LOCALES: Tuple[str, ...] = ("id_ID", "en_US")
+
+
+def validate_locale(value: Any) -> Optional[str]:
+    """Validate a dataset locale tag.
+
+    ``None`` is always accepted and means "legacy parsing".  Any other
+    value must be one of :data:`SUPPORTED_LOCALES`; an unsupported value
+    raises :class:`ValueError` — it is never inferred from currency and
+    never silently coerced.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str) or value not in SUPPORTED_LOCALES:
+        raise ValueError(
+            f"unsupported dataset locale {value!r}; "
+            f"supported: {list(SUPPORTED_LOCALES)} or None"
+        )
+    return value
+
+
 class Dataset(BaseModel):
     """A registered dataset in the metadata store."""
 
@@ -156,6 +179,11 @@ class Dataset(BaseModel):
     #: gates "amounts_parseable" on the amount column's type hint:
     #: "decimal" hints are rejected unless this flag is set.
     allow_subunit: bool = False
+    #: Phase 8.2: monetary parsing locale convention for this dataset's
+    #: source amounts.  ``None`` means legacy parsing (pre-Phase 8.1
+    #: behavior).  Only the supported locale tags are accepted; the
+    #: value is never inferred from :attr:`currency`.
+    locale: Optional[Literal["id_ID", "en_US"]] = None
     column_mapping: Dict[str, Any] = Field(default_factory=dict)
     #: F4 fix: source column name -> profiler value_type_hint (e.g. "numeric",
     #: "date", "decimal", "unknown") captured at first profiling.  Used by
