@@ -82,10 +82,88 @@ class IngestSkip(Exception):
 
 
 def _find_dataset(mgr, source_filename: str):
-    for d in mgr.list_datasets():
+    """Find the managed dataset registered for *source_filename*.
+
+    Phase 9.2: corrupt registry rows (a bad persisted locale) are
+    isolated — classified from the raw identity projection and returned
+    as :class:`_CorruptDatasetReference` so the caller can report and
+    repair them.  They are never constructed, never written to, and
+    never auto-activated.
+    """
+    datasets, corrupt = mgr.list_datasets_with_errors()
+    for d in datasets:
         if d.source_filename == source_filename:
             return d
+    if corrupt:
+        rows = {
+            row["dataset_id"]: row
+            for row in mgr.list_dataset_identities()
+        }
+        for exc in corrupt:
+            row = rows.get(exc.dataset_id, {})
+            if row.get("source_filename") == source_filename:
+                print(
+                    f"  [corrupt] dataset {exc.dataset_id!r} persists an "
+                    f"invalid locale ({exc.reason}); matching by identity "
+                    f"column source_filename={source_filename!r}."
+                )
+                return _CorruptDatasetReference(
+                    dataset_id=exc.dataset_id,
+                    name=row.get("dataset_name"),
+                    source_filename=row.get("source_filename"),
+                    status=row.get("status"),
+                    locale=row.get("locale"),
+                    error=str(exc),
+                )
     return None
+
+
+class _CorruptDatasetReference:
+    """Identity-only view of a corrupt dataset row (Phase 9.2).
+
+    Carries just the raw persisted identity columns plus the
+    :class:`CorruptLocaleError`.  It is *not* a ``Dataset``: no methods
+    that mutate state.  ``status`` is the persisted status string and
+    ``column_mapping``/``capability_profile``/``document_count`` are
+    sentinel values that keep the downstream ACTIVE-skip and
+    validation paths in a safe, non-activating, non-rewriting state
+    for these rows.
+    """
+
+    __slots__ = (
+        "dataset_id",
+        "name",
+        "source_filename",
+        "status",
+        "locale",
+        "error",
+        "column_mapping",
+        "capability_profile",
+        "allow_subunit",
+        "document_count",
+    )
+
+    def __init__(self, dataset_id, name, source_filename, status, locale, error):
+        self.dataset_id = dataset_id
+        self.name = name
+        self.source_filename = source_filename
+        self.status = status
+        self.locale = locale
+        self.error = error
+        self.column_mapping = None
+        self.capability_profile = None
+        self.allow_subunit = None
+        self.document_count = 0
+
+    @property
+    def dataset_name(self):
+        return self.name
+
+    def __repr__(self) -> str:  # pragma: no cover - debugging aid
+        return (
+            f"_CorruptDatasetReference(dataset_id={self.dataset_id!r}, "
+            f"status={self.status!r}, error={self.error!r})"
+        )
 
 
 def _file_hash(path: str) -> str:
@@ -231,6 +309,17 @@ def register(mgr, dry_run: bool = False) -> dict:
     out: dict = {}
     for fname, spec in DATASETS.items():
         ds = _find_dataset(mgr, fname)
+
+        # Phase 9.2: a corrupt reference is never auto-activated and
+        # never rewritten — report it and move on.
+        if isinstance(ds, _CorruptDatasetReference):
+            print(
+                f"  [skipped_corrupt] {ds.dataset_id} ({fname}) persists "
+                f"an invalid locale ({ds.error}); repair it "
+                f"(update_dataset locale=<supported tag>) then re-run."
+            )
+            out[fname] = None
+            continue
 
         # D3: already ACTIVE -> validate, then skip all mutation paths.
         if ds is not None and ds.status == DatasetStatus.ACTIVE:

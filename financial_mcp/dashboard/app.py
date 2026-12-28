@@ -1356,8 +1356,17 @@ def create_app(
         # Phase 8.2 Stage 2.2: corrupt-locale rows are isolated instead of
         # poisoning the whole listing — healthy datasets remain reachable
         # and the corrupt ones are surfaced as explicit metadata errors.
+        # Phase 9.2: two-source listing.  Corrupt rows are isolated and
+        # classified from the raw identity projection (never reconstructed
+        # into a Dataset), so a bad locale can never poison the healthy
+        # listing and a corrupt row stays visible with its persisted
+        # identity columns alongside its error.
         with _manager_scope(manager_factory) as manager:
             datasets, locale_errors = manager.list_datasets_with_errors()
+            identities = {
+                row["dataset_id"]: row
+                for row in manager.list_dataset_identities()
+            }
         active = [dataset for dataset in datasets if dataset.status == "active"]
         payload: dict[str, Any] = {
             "count": len(datasets),
@@ -1368,10 +1377,19 @@ def create_app(
             "datasets": [_dataset_response(dataset).model_dump() for dataset in datasets],
         }
         if locale_errors:
-            payload["metadata_errors"] = [
-                {"dataset_id": exc.dataset_id, "error": str(exc)}
-                for exc in locale_errors
-            ]
+            error_entries = []
+            for exc in locale_errors:
+                row = identities.get(exc.dataset_id, {})
+                entry = {
+                    "dataset_id": exc.dataset_id,
+                    "dataset_name": row.get("dataset_name"),
+                    "source_filename": row.get("source_filename"),
+                    "status": row.get("status"),
+                    "locale": row.get("locale"),
+                    "error": str(exc),
+                }
+                error_entries.append(entry)
+            payload["metadata_errors"] = error_entries
         return payload
 
     @application.post(

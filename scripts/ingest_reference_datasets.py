@@ -43,8 +43,24 @@ def main() -> None:
                         help="Profile + convert, but do not write to ES")
     args = parser.parse_args()
 
+    # Phase 9.2: isolated listing — a corrupt row (bad persisted locale)
+    # is classified from the raw identity projection, reported, and
+    # skipped; it is never constructed and never ingested.
     mgr = DatasetManager()
-    existing = {d.dataset_name: d for d in mgr.list_datasets()}
+    datasets, corrupt = mgr.list_datasets_with_errors()
+    existing = {d.dataset_name: d for d in datasets}
+    if corrupt:
+        rows = {row["dataset_id"]: row for row in mgr.list_dataset_identities()}
+        for exc in corrupt:
+            row = rows.get(exc.dataset_id, {})
+            print(
+                f"[skipped_corrupt] dataset {exc.dataset_id!r} "
+                f"(dataset_name={row.get('dataset_name')!r}, "
+                f"source_filename={row.get('source_filename')!r}, "
+                f"status={row.get('status')!r}, locale={row.get('locale')!r}) "
+                f"— persisted locale is invalid ({exc.reason}); repair it "
+                f"before re-ingesting."
+            )
 
     for name, currency, path in REFERENCE_DATASETS:
         ds = existing.get(name)

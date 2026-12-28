@@ -15,7 +15,10 @@ from typing import AsyncIterator, Optional
 
 from mcp.server.fastmcp import FastMCP
 
-from financial_mcp.datasets.repository import CorruptCapabilityProfileError
+from financial_mcp.datasets.repository import (
+    CorruptCapabilityProfileError,
+    CorruptLocaleError,
+)
 from financial_mcp.runtime import RuntimeHeartbeat
 from financial_mcp.tools.analytics import register_analytics_tools
 from financial_mcp.tools.capability_guard import check_prompt_capability
@@ -71,6 +74,12 @@ def _coverage_months(dataset_id: str) -> Optional[set]:
     except CorruptCapabilityProfileError:
         # Phase 6.2.5 (Defect B): persisted profile corruption must
         # never be downgraded to UNKNOWN.
+        raise
+    except CorruptLocaleError:
+        # Phase 9.2: a corrupt persisted locale is corruption, not a
+        # missing profile — re-raise explicitly so it is never
+        # downgraded to UNKNOWN by the broad fallback below.  The
+        # original exception is preserved as __cause__.
         raise
     except Exception:
         return None

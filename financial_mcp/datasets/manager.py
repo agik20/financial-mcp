@@ -96,6 +96,9 @@ class DatasetManager:
     def list_datasets_with_errors(self, include_deleted: bool = False):
         return self.repo.list_datasets_with_errors(include_deleted=include_deleted)
 
+    def list_dataset_identities(self, include_deleted: bool = False):
+        return self.repo.list_dataset_identities(include_deleted=include_deleted)
+
     def get_dataset(self, dataset_id: str) -> Dataset:
         ds = self.repo.get_dataset(dataset_id)
         if ds is None:
@@ -661,12 +664,58 @@ class DatasetManager:
             A list of diagnostic dicts, one per stuck dataset:
             ``{"dataset_id", "action", "detail"}`` where ``action`` is
             one of ``"recovered"`` or ``"ambiguous"``.
+
+            Phase 9.2: the registry listing isolates corrupt rows —
+            a dataset whose persisted locale fails validation is never
+            reconstructed (and therefore never mutates state).  It is
+            reported as an entry with ``action="skipped_corrupt"`` whose
+            ``detail`` states that the stored locale is corrupt and that
+            ingestion history was not inspected, so the open-record
+            state is unknown.  Any unexpected failure while reading a
+            dataset's ingestion history (e.g. a torn row) produces the
+            same read-only diagnostic with the note that history
+            inspection failed.  Healthy datasets keep their prior
+            behavior; corrupt rows are never written to.
         """
         from financial_mcp.datasets.models import DatasetStatus
         from financial_mcp.es_client import dataset_alias
 
         results: List[Dict[str, Any]] = []
-        for ds in self.repo.list_datasets():
+        datasets, corrupt = self.repo._load_dataset_rows()
+        for exc in corrupt:
+            results.append({
+                "dataset_id": exc.dataset_id,
+                "action": "skipped_corrupt",
+                "detail": (
+                    f"persisted locale for dataset {exc.dataset_id!r} is "
+                    f"invalid ({exc.reason}); dataset metadata was not "
+                    "inspected and its ingestion history was not read; "
+                    "the open-record state is unknown. Repair the stored "
+                    "locale (update_dataset locale=<supported tag>), "
+                    "then reconcile again."
+                ),
+            })
+        for ds in datasets:
+            # Phase 9.2: per-dataset ingestion-history read with fault
+            # isolation — an unexpected history-read failure never mutates
+            # dataset state; it yields the same read-only diagnostic as
+            # a corrupt row (open-record state unknown), naming the
+            # failed read.
+            try:
+                history = self.repo.ingestion_history(ds.dataset_id)
+            except Exception as exc:  # noqa: BLE001 — read-only diagnostic
+                results.append({
+                    "dataset_id": ds.dataset_id,
+                    "action": "skipped_corrupt",
+                    "detail": (
+                        f"ingestion history inspection failed for dataset "
+                        f"{ds.dataset_id!r} ({type(exc).__name__}: "
+                        f"{exc}); the open-record state is unknown. No "
+                        "dataset state was changed; inspect the durable "
+                        "ingestion history manually and reconcile again."
+                    ),
+                })
+                continue
             if ds.status == DatasetStatus.ACTIVE:
                 # Phase 6.3.1 (P0): repair the legacy intermediate state
                 # ACTIVE + open record.  The pre-6.3.1 in_progress path
@@ -675,7 +724,6 @@ class DatasetManager:
                 # the old reconcile skipped forever (it only scanned
                 # INGESTING).  The alias remains the ground truth; no write
                 # is ever driven by an unresolvable lookup.
-                history = self.repo.ingestion_history(ds.dataset_id)
                 last_ing = history[0] if history else None
                 if last_ing is None or last_ing.status != "in_progress":
                     continue
@@ -745,7 +793,6 @@ class DatasetManager:
             if ds.status != DatasetStatus.INGESTING:
                 continue
 
-            history = self.repo.ingestion_history(ds.dataset_id)
             # Phase 6.3 (D4): ingestion_history is ordered created_at DESC,
             # so the NEWEST attempt is history[0].  The pre-6.3 code read
             # history[-1] — the OLDEST record — so any dataset with more

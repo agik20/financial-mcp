@@ -405,6 +405,16 @@ class DatasetRepository:
         query = "SELECT * FROM datasets"
         if not include_deleted:
             query += " WHERE status != 'deleted'"
+        return self._load_dataset_rows(include_deleted)
+
+    def _load_dataset_rows(
+        self, include_deleted: bool = False
+    ) -> Tuple[List[Dataset], List[CorruptLocaleError]]:
+        """Shared listing implementation: healthy ``Dataset`` objects plus
+        isolated :class:`CorruptLocaleError` entries (Phase 8.2)."""
+        query = "SELECT * FROM datasets"
+        if not include_deleted:
+            query += " WHERE status != 'deleted'"
         rows = self.conn.execute(query).fetchall()
         datasets: List[Dataset] = []
         errors: List[CorruptLocaleError] = []
@@ -414,6 +424,40 @@ class DatasetRepository:
             except CorruptLocaleError as exc:
                 errors.append(exc)
         return datasets, errors
+
+    def list_dataset_identities(
+        self, include_deleted: bool = False
+    ) -> List[Dict[str, Optional[str]]]:
+        """Raw identity projection of every dataset row — no ``Dataset``.
+
+        Phase 9.2 (§5.1): operator scripts correlate this listing with
+        :meth:`list_datasets_with_errors` by ``dataset_id`` so a corrupt
+        row can be classified from its stored identity columns without
+        ever constructing a ``Dataset`` (and without re-reading the row).
+
+        Identical ``include_deleted`` semantics to
+        :meth:`list_datasets`.  Deterministic ordering by
+        ``dataset_id`` (byte order).  Values are the raw persisted
+        strings — never validated, never coerced.
+        """
+        query = (
+            "SELECT dataset_id, dataset_name, source_filename, status, locale "
+            "FROM datasets"
+        )
+        if not include_deleted:
+            query += " WHERE status != 'deleted'"
+        query += " ORDER BY dataset_id"
+        rows = self.conn.execute(query).fetchall()
+        return [
+            {
+                "dataset_id": row["dataset_id"],
+                "dataset_name": row["dataset_name"],
+                "source_filename": row["source_filename"],
+                "status": row["status"],
+                "locale": row["locale"],
+            }
+            for row in rows
+        ]
 
     def update_dataset(self, dataset_id: str, **changes: Any) -> Dataset:
         """Apply an explicit mutable-metadata patch, never a stale row image."""
