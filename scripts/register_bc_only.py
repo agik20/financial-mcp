@@ -90,9 +90,10 @@ def discover_targets(mgr, target_keys, key: str):
     (``source_filename`` or ``dataset_name``).  Corrupt rows are never
     constructed as ``Dataset``; they are classified from the raw
     identity projection only.  Returns
-    ``(healthy_by_key, warnings, stop_reason)`` — a non-None
-    *stop_reason* means the caller must print it and exit 2 without
-    writing anything.
+    ``(healthy_by_key, warnings, stops)`` — every stop condition is
+    collected (no diagnostic is suppressed by an earlier one); a
+    non-empty *stops* means the caller must print each line and exit 2
+    without writing anything.
     """
     targets = set(target_keys)
     identities = mgr.list_dataset_identities(include_deleted=False)
@@ -107,21 +108,19 @@ def discover_targets(mgr, target_keys, key: str):
         )
 
     warnings = []
-    stop_reason = None
+    stops = []
     for exc in sorted(errors, key=lambda e: e.dataset_id):
         value = identity_by_id[exc.dataset_id].get(key)
         if not value:
-            if stop_reason is None:
-                stop_reason = (
-                    f"[fail] cannot classify corrupt row "
-                    f"dataset_id={exc.dataset_id}: {key} is NULL/empty"
-                )
+            stops.append(
+                f"[fail] cannot classify corrupt row "
+                f"dataset_id={exc.dataset_id}: {key} is NULL/empty"
+            )
         elif value in targets:
-            if stop_reason is None:
-                stop_reason = (
-                    f"[fail] corrupt metadata for target {value!r} "
-                    f"dataset_id={exc.dataset_id}: {exc.reason}"
-                )
+            stops.append(
+                f"[fail] corrupt metadata for target {value!r} "
+                f"dataset_id={exc.dataset_id}: {exc.reason}"
+            )
         else:
             warnings.append(
                 f"[warn] corrupt non-target row dataset_id={exc.dataset_id} "
@@ -134,8 +133,8 @@ def discover_targets(mgr, target_keys, key: str):
         if value in targets:
             groups.setdefault(value, []).append(row["dataset_id"])
     for value, ids in groups.items():
-        if len(ids) > 1 and stop_reason is None:
-            stop_reason = (
+        if len(ids) > 1:
+            stops.append(
                 f"[fail] duplicate target identity {key}={value!r}: "
                 f"dataset_ids={sorted(ids)}"
             )
@@ -145,7 +144,7 @@ def discover_targets(mgr, target_keys, key: str):
         value = identity_by_id[ds_id].get(key)
         if value in targets:
             healthy_by_key[value] = ds
-    return healthy_by_key, warnings, stop_reason
+    return healthy_by_key, warnings, stops
 
 
 def _file_hash(path: str) -> str:
@@ -293,13 +292,14 @@ def register(mgr, dry_run: bool = False) -> dict:
     """
     from financial_mcp.datasets.models import DatasetStatus
 
-    healthy_by_key, warnings, stop_reason = discover_targets(
+    healthy_by_key, warnings, stops = discover_targets(
         mgr, DATASETS.keys(), key="source_filename",
     )
     for warning in warnings:
         print(f"  {warning}")
-    if stop_reason:
-        print(f"  {stop_reason}")
+    if stops:
+        for stop in stops:
+            print(f"  {stop}")
         raise SystemExit(2)
 
     out: dict = {}

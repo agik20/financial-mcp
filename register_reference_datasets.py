@@ -27,7 +27,7 @@ Run from the project root.
 import argparse
 import logging
 import os
-from typing import Optional
+from typing import Any, Optional
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
 logger = logging.getLogger("register_datasets")
@@ -63,7 +63,7 @@ _SPEC_A = _Spec(
 # in exactly one place.
 from scripts.register_bc_only import _B, _C as _BC  # noqa: E402
 
-_SPEC_BY_FILENAME = {
+_SPEC_BY_FILENAME: dict[str, Any] = {
     os.path.basename(_SPEC_A.path): _SPEC_A,
     os.path.basename(_B.path): _B,
     os.path.basename(_BC.path): _BC,
@@ -262,13 +262,14 @@ def main() -> None:
 
     from scripts.register_bc_only import discover_targets
 
-    healthy_by_key, warnings, stop_reason = discover_targets(
+    healthy_by_key, warnings, stops = discover_targets(
         mgr, _SPEC_BY_FILENAME.keys(), key="source_filename",
     )
     for warning in warnings:
         print(f"  {warning}")
-    if stop_reason:
-        print(f"  {stop_reason}")
+    if stops:
+        for stop in stops:
+            print(f"  {stop}")
         raise SystemExit(2)
 
     summary = []

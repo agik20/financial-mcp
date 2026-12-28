@@ -49,13 +49,14 @@ def main() -> None:
     from scripts.register_bc_only import discover_targets
 
     mgr = DatasetManager()
-    healthy_by_key, warnings, stop_reason = discover_targets(
+    healthy_by_key, warnings, stops = discover_targets(
         mgr, [name for name, _, _ in REFERENCE_DATASETS], key="dataset_name",
     )
     for warning in warnings:
         print(warning)
-    if stop_reason:
-        print(stop_reason)
+    if stops:
+        for stop in stops:
+            print(stop)
         raise SystemExit(2)
 
     for name, currency, path in REFERENCE_DATASETS:
