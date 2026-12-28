@@ -81,89 +81,71 @@ class IngestSkip(Exception):
     doing: every managed dataset is already ACTIVE with valid metadata."""
 
 
-def _find_dataset(mgr, source_filename: str):
-    """Find the managed dataset registered for *source_filename*.
+def discover_targets(mgr, target_keys, key: str):
+    """Two-result correlation of the registry for operator scripts
+    (Phase 9.2 §5.1): classify corrupt rows and duplicate targets before
+    any write.
 
-    Phase 9.2: corrupt registry rows (a bad persisted locale) are
-    isolated — classified from the raw identity projection and returned
-    as :class:`_CorruptDatasetReference` so the caller can report and
-    repair them.  They are never constructed, never written to, and
-    never auto-activated.
+    *key* is the raw identity column the script matches targets on
+    (``source_filename`` or ``dataset_name``).  Corrupt rows are never
+    constructed as ``Dataset``; they are classified from the raw
+    identity projection only.  Returns
+    ``(healthy_by_key, warnings, stop_reason)`` — a non-None
+    *stop_reason* means the caller must print it and exit 2 without
+    writing anything.
     """
-    datasets, corrupt = mgr.list_datasets_with_errors()
-    for d in datasets:
-        if d.source_filename == source_filename:
-            return d
-    if corrupt:
-        rows = {
-            row["dataset_id"]: row
-            for row in mgr.list_dataset_identities()
-        }
-        for exc in corrupt:
-            row = rows.get(exc.dataset_id, {})
-            if row.get("source_filename") == source_filename:
-                print(
-                    f"  [corrupt] dataset {exc.dataset_id!r} persists an "
-                    f"invalid locale ({exc.reason}); matching by identity "
-                    f"column source_filename={source_filename!r}."
-                )
-                return _CorruptDatasetReference(
-                    dataset_id=exc.dataset_id,
-                    name=row.get("dataset_name"),
-                    source_filename=row.get("source_filename"),
-                    status=row.get("status"),
-                    locale=row.get("locale"),
-                    error=str(exc),
-                )
-    return None
-
-
-class _CorruptDatasetReference:
-    """Identity-only view of a corrupt dataset row (Phase 9.2).
-
-    Carries just the raw persisted identity columns plus the
-    :class:`CorruptLocaleError`.  It is *not* a ``Dataset``: no methods
-    that mutate state.  ``status`` is the persisted status string and
-    ``column_mapping``/``capability_profile``/``document_count`` are
-    sentinel values that keep the downstream ACTIVE-skip and
-    validation paths in a safe, non-activating, non-rewriting state
-    for these rows.
-    """
-
-    __slots__ = (
-        "dataset_id",
-        "name",
-        "source_filename",
-        "status",
-        "locale",
-        "error",
-        "column_mapping",
-        "capability_profile",
-        "allow_subunit",
-        "document_count",
-    )
-
-    def __init__(self, dataset_id, name, source_filename, status, locale, error):
-        self.dataset_id = dataset_id
-        self.name = name
-        self.source_filename = source_filename
-        self.status = status
-        self.locale = locale
-        self.error = error
-        self.column_mapping = None
-        self.capability_profile = None
-        self.allow_subunit = None
-        self.document_count = 0
-
-    @property
-    def dataset_name(self):
-        return self.name
-
-    def __repr__(self) -> str:  # pragma: no cover - debugging aid
-        return (
-            f"_CorruptDatasetReference(dataset_id={self.dataset_id!r}, "
-            f"status={self.status!r}, error={self.error!r})"
+    targets = set(target_keys)
+    identities = mgr.list_dataset_identities(include_deleted=False)
+    healthy, errors = mgr.list_datasets_with_errors(include_deleted=False)
+    identity_by_id = {row["dataset_id"]: row for row in identities}
+    healthy_by_id = {d.dataset_id: d for d in healthy}
+    error_ids = {exc.dataset_id for exc in errors}
+    if set(identity_by_id) != set(healthy_by_id) | error_ids:
+        raise RuntimeError(
+            "dataset identity listing diverged from validated listing; "
+            "refusing to classify targets"
         )
+
+    warnings = []
+    stop_reason = None
+    for exc in sorted(errors, key=lambda e: e.dataset_id):
+        value = identity_by_id[exc.dataset_id].get(key)
+        if not value:
+            if stop_reason is None:
+                stop_reason = (
+                    f"[fail] cannot classify corrupt row "
+                    f"dataset_id={exc.dataset_id}: {key} is NULL/empty"
+                )
+        elif value in targets:
+            if stop_reason is None:
+                stop_reason = (
+                    f"[fail] corrupt metadata for target {value!r} "
+                    f"dataset_id={exc.dataset_id}: {exc.reason}"
+                )
+        else:
+            warnings.append(
+                f"[warn] corrupt non-target row dataset_id={exc.dataset_id} "
+                f"{key}={value!r}"
+            )
+
+    groups: dict = {}
+    for row in identities:
+        value = row.get(key)
+        if value in targets:
+            groups.setdefault(value, []).append(row["dataset_id"])
+    for value, ids in groups.items():
+        if len(ids) > 1 and stop_reason is None:
+            stop_reason = (
+                f"[fail] duplicate target identity {key}={value!r}: "
+                f"dataset_ids={sorted(ids)}"
+            )
+
+    healthy_by_key = {}
+    for ds_id, ds in healthy_by_id.items():
+        value = identity_by_id[ds_id].get(key)
+        if value in targets:
+            healthy_by_key[value] = ds
+    return healthy_by_key, warnings, stop_reason
 
 
 def _file_hash(path: str) -> str:
@@ -303,23 +285,26 @@ def register(mgr, dry_run: bool = False) -> dict:
     creation, no status transition, no metadata update.  It reports
     the planned actions.  For ACTIVE datasets the validation is
     purely on persisted state (no CSV profiling).
+
+    Phase 9.2: before any write the registry is classified per audit
+    §5.1 — corrupt target (A), unclassifiable corrupt row (C) or
+    duplicate target identity (D) stops the run with exit code 2;
+    corrupt non-target rows (B) are printed as warnings.
     """
     from financial_mcp.datasets.models import DatasetStatus
 
+    healthy_by_key, warnings, stop_reason = discover_targets(
+        mgr, DATASETS.keys(), key="source_filename",
+    )
+    for warning in warnings:
+        print(f"  {warning}")
+    if stop_reason:
+        print(f"  {stop_reason}")
+        raise SystemExit(2)
+
     out: dict = {}
     for fname, spec in DATASETS.items():
-        ds = _find_dataset(mgr, fname)
-
-        # Phase 9.2: a corrupt reference is never auto-activated and
-        # never rewritten — report it and move on.
-        if isinstance(ds, _CorruptDatasetReference):
-            print(
-                f"  [skipped_corrupt] {ds.dataset_id} ({fname}) persists "
-                f"an invalid locale ({ds.error}); repair it "
-                f"(update_dataset locale=<supported tag>) then re-run."
-            )
-            out[fname] = None
-            continue
+        ds = healthy_by_key.get(fname)
 
         # D3: already ACTIVE -> validate, then skip all mutation paths.
         if ds is not None and ds.status == DatasetStatus.ACTIVE:

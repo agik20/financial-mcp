@@ -406,6 +406,15 @@ def register_dataset_tools(mcp: FastMCP) -> None:
             ds = mgr.get_dataset(dataset_id)
         except DatasetNotFound:
             return _to_json({"error": f"dataset {dataset_id!r} not found"})
+        except CorruptLocaleError as exc:
+            # Phase 9.2.1: corrupt persisted metadata is a metadata error,
+            # never a missing profile.  Returned before any Elasticsearch
+            # coverage query is issued — corrupt rows never reach ES.
+            return _to_json({
+                "error": str(exc),
+                "metadata_error": True,
+                "dataset_id": exc.dataset_id,
+            })
 
         if not ds.active_alias:
             return _to_json({

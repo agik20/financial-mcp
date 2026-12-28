@@ -671,11 +671,12 @@ class DatasetManager:
             reported as an entry with ``action="skipped_corrupt"`` whose
             ``detail`` states that the stored locale is corrupt and that
             ingestion history was not inspected, so the open-record
-            state is unknown.  Any unexpected failure while reading a
-            dataset's ingestion history (e.g. a torn row) produces the
-            same read-only diagnostic with the note that history
-            inspection failed.  Healthy datasets keep their prior
-            behavior; corrupt rows are never written to.
+            state is unknown.  An I/O failure while reading a dataset's
+            ingestion history (``sqlite3.Error`` or ``OSError``) produces
+            the same read-only diagnostic with the note that history
+            inspection failed; any other exception propagates.  Healthy
+            datasets keep their prior behavior; corrupt rows are never
+            written to.
         """
         from financial_mcp.datasets.models import DatasetStatus
         from financial_mcp.es_client import dataset_alias
@@ -696,14 +697,15 @@ class DatasetManager:
                 ),
             })
         for ds in datasets:
-            # Phase 9.2: per-dataset ingestion-history read with fault
-            # isolation — an unexpected history-read failure never mutates
-            # dataset state; it yields the same read-only diagnostic as
-            # a corrupt row (open-record state unknown), naming the
-            # failed read.
+            # Phase 9.2.1: per-dataset ingestion-history read with a
+            # narrow fault boundary.  Only I/O-level failures
+            # (``sqlite3.Error``, ``OSError``) are isolated into the
+            # read-only diagnostic — a programming error must propagate
+            # rather than be silently downgraded to a skipped row.
+            # Nothing has been mutated at this point.
             try:
                 history = self.repo.ingestion_history(ds.dataset_id)
-            except Exception as exc:  # noqa: BLE001 — read-only diagnostic
+            except (sqlite3.Error, OSError) as exc:
                 results.append({
                     "dataset_id": ds.dataset_id,
                     "action": "skipped_corrupt",

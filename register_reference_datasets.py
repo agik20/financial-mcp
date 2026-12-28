@@ -72,96 +72,6 @@ _SPEC_BY_FILENAME = {
 _DATASET_A_FILENAME = os.path.basename(_SPEC_A.path)
 
 
-def _find_dataset(mgr, source_filename: str):
-    """Find the dataset registered for *source_filename*.
-
-    Returns a healthy :class:`~financial_mcp.datasets.models.Dataset`,
-    a :class:`_CorruptDatasetReference` (identity-only view of a corrupt
-    row), or ``None`` when no row matches.
-
-    Phase 9.2: corrupt registry rows (a bad persisted locale) are
-    isolated — they are classified from the raw identity projection and
-    returned as :class:`_CorruptDatasetReference` so the caller can
-    report and repair them.  They are never constructed, never written
-    to, and never auto-activated.
-    """
-    datasets, corrupt = mgr.list_datasets_with_errors()
-    for d in datasets:
-        if d.source_filename == source_filename:
-            return d
-    if corrupt:
-        rows = {
-            row["dataset_id"]: row
-            for row in mgr.list_dataset_identities()
-        }
-        for exc in corrupt:
-            row = rows.get(exc.dataset_id, {})
-            if row.get("source_filename") == source_filename:
-                print(
-                    f"  [corrupt] dataset {exc.dataset_id!r} persists an "
-                    f"invalid locale ({exc.reason}); classified by "
-                    f"source_filename={source_filename!r}."
-                )
-                return _CorruptDatasetReference(
-                    dataset_id=exc.dataset_id,
-                    name=row.get("dataset_name"),
-                    source_filename=row.get("source_filename"),
-                    status=row.get("status"),
-                    locale=row.get("locale"),
-                    error=str(exc),
-                )
-    return None
-
-
-class _CorruptDatasetReference:
-    """Identity-only view of a corrupt dataset row.
-
-    Carries just the raw persisted identity columns plus the
-    :class:`CorruptLocaleError`; it is *not* a Dataset and has no
-    methods that mutate state.  ``status != "active"`` and
-    ``column_mapping is None`` keep auto-activation and ingestion
-    disabled for these rows.
-    """
-
-    __slots__ = (
-        "dataset_id",
-        "name",
-        "source_filename",
-        "status",
-        "locale",
-        "error",
-        "column_mapping",
-        "capability_profile",
-        "allow_subunit",
-        "document_count",
-    )
-
-    def __init__(self, dataset_id, name, source_filename, status, locale, error):
-        self.dataset_id = dataset_id
-        self.name = name
-        self.source_filename = source_filename
-        self.status = status
-        self.locale = locale
-        self.error = error
-        # Sentinel attributes keep downstream helpers in a safe,
-        # non-activating path (no metadata, no capability profile,
-        # unknown allow_subunit).
-        self.column_mapping = None
-        self.capability_profile = None
-        self.allow_subunit = None
-        self.document_count = 0
-
-    @property
-    def dataset_name(self):
-        return self.name
-
-    def __repr__(self) -> str:  # pragma: no cover - debugging aid
-        return (
-            f"_CorruptDatasetReference(dataset_id={self.dataset_id!r}, "
-            f"status={self.status!r}, error={self.error!r})"
-        )
-
-
 def _refresh_metadata(ds, spec, dry_run: bool, mgr):
     """Re-profile *spec.path* in memory and, unless *dry_run*, persist the
     refreshed mapping + capability on *ds*.
@@ -350,33 +260,22 @@ def main() -> None:
 
     mgr = DatasetManager(db_path=args.db_path)
 
+    from scripts.register_bc_only import discover_targets
+
+    healthy_by_key, warnings, stop_reason = discover_targets(
+        mgr, _SPEC_BY_FILENAME.keys(), key="source_filename",
+    )
+    for warning in warnings:
+        print(f"  {warning}")
+    if stop_reason:
+        print(f"  {stop_reason}")
+        raise SystemExit(2)
+
     summary = []
     for fname, spec in _SPEC_BY_FILENAME.items():
         print(f"\n{'='*60}\n{spec.name}  ({spec.path})\n{'='*60}")
 
-        ds = _find_dataset(mgr, fname)
-        if isinstance(ds, _CorruptDatasetReference):
-            # Phase 9.2: the row is corrupt — report it, never activate
-            # or write to it, and continue to the next dataset.
-            # Use only the identity-only attributes (typed on the
-            # reference itself) so mypy can resolve them without the
-            # object-union of _find_dataset's return type.
-            print(
-                f"  [skipped_corrupt] {ds.dataset_id} "
-                f"(source_filename={ds.source_filename!r}, "
-                f"status={ds.status!r}, locale={ds.locale!r}) — "
-                f"{ds.error}\n"
-                f"  repair the persisted locale (update_dataset "
-                f"locale=<supported tag>), then re-run this script."
-            )
-            summary.append({
-                "name": spec.name,
-                "dataset_id": ds.dataset_id,
-                "documents": 0,
-                "ingestion_ok": False,
-                "reason": "skipped_corrupt: invalid persisted locale",
-            })
-            continue
+        ds = healthy_by_key.get(fname)
         if ds is None:
             if args.dry_run:
                 print(f"  [dry-run] would create dataset for {spec.name} "
