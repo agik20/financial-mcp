@@ -41,6 +41,12 @@ Dataset lifecycle states include `created`, `profiling`, `mapping_required`, `va
 
 The mapping used for CSV conversion is persisted as dataset metadata and is also used to compute the dataset capability profile. The MCP tools expose capability inspection and recomputation; there is no interactive MCP mapping editor. For command examples and operational details, see the [User Manual](USER_MANUAL.md).
 
+Transaction dates are canonical calendar dates (`YYYY-MM-DD`) without a
+retained timezone. User-supplied date filters include both calendar-date
+endpoints. Raw transaction queries use stable date and transaction ID ordering
+and return `offset`, `has_more`, and `next_offset`. Category and account filters
+are exact keyword matches that ignore case.
+
 ## Technology stack
 
 - Python 3.11 or newer
@@ -144,7 +150,7 @@ GitHub Actions runs tests and mypy on Python 3.14 and includes a Gitleaks secret
 ## Known limitations
 
 - SQLite and Elasticsearch updates are coordinated as a recoverable ingestion lifecycle, not one atomic transaction. An ambiguous Elasticsearch alias outcome may require operator investigation and recovery.
-- Recovery reconciliation is available through the Python `DatasetManager` API; it is not exposed as an MCP tool or a command-line recovery command.
+- Stuck ingestion reconciliation is available through `scripts/reconcile_ingestions.py`; inspection and apply are separate commands, and recovery is not exposed as an MCP tool.
 - Deleting a dataset changes its registry lifecycle state; it does not automatically remove Elasticsearch indexes.
 - Reference-dataset scripts expect local CSV files that are not distributed with the repository. They are not generic CSV registration commands.
 - Automatic mapping may not resolve every CSV layout. The MCP interface has no interactive mapping editor; ambiguous mappings require an explicit mapping through the Python ingestion API or a suitable application-specific workflow.

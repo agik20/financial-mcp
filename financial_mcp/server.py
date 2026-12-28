@@ -14,10 +14,11 @@ from datetime import datetime
 from typing import AsyncIterator, Optional
 
 from mcp.server.fastmcp import FastMCP
+from mcp.shared.exceptions import McpError
+from mcp.types import ErrorData
 
 from financial_mcp.datasets.repository import (
-    CorruptCapabilityProfileError,
-    CorruptLocaleError,
+    CorruptDatasetRowError,
 )
 from financial_mcp.runtime import RuntimeHeartbeat
 from financial_mcp.tools.analytics import register_analytics_tools
@@ -46,6 +47,22 @@ register_dataset_tools(mcp)
 _MONTH_RE = re.compile(r"^[0-9]{4}-(0[1-9]|1[0-2])$")
 
 
+def _prompt_capability_guard(
+    dataset_id: str, prompt_name: str, month: str = "",
+):
+    """Fail closed with an MCP error when persisted metadata is corrupt."""
+    try:
+        return check_prompt_capability(dataset_id, prompt_name, month=month)
+    except CorruptDatasetRowError as exc:
+        raise McpError(ErrorData(
+            code=-32603,
+            message=(
+                f"dataset metadata is corrupt for {exc.dataset_id!r}; "
+                "prompt generation was refused"
+            ),
+        )) from None
+
+
 def _coverage_months(dataset_id: str) -> Optional[set]:
     """Return the set of ``YYYY-MM`` strings stored in
     ``transaction_month_coverage`` for *dataset_id*.
@@ -61,28 +78,16 @@ def _coverage_months(dataset_id: str) -> Optional[set]:
     - non-empty set → ``coverage_computed`` is True and months are present
                       → KNOWN.
     """
-    try:
-        from financial_mcp.tools.capability_guard import _manager
-        ds = _manager().get_dataset(dataset_id)
-        cap = ds.capability_profile
-        if cap is None:
-            return None  # profile not computed yet → unknown
-        # Explicit computed-state discriminator: no empty-list ambiguity.
-        if not getattr(cap, "coverage_computed", False):
-            return None  # UNKNOWN — producer never ran
-        return set(cap.transaction_month_coverage)
-    except CorruptCapabilityProfileError:
-        # Phase 6.2.5 (Defect B): persisted profile corruption must
-        # never be downgraded to UNKNOWN.
-        raise
-    except CorruptLocaleError:
-        # Phase 9.2: a corrupt persisted locale is corruption, not a
-        # missing profile — re-raise explicitly so it is never
-        # downgraded to UNKNOWN by the broad fallback below.  The
-        # original exception is preserved as __cause__.
-        raise
-    except Exception:
-        return None
+    from financial_mcp.tools.capability_guard import _manager
+
+    ds = _manager().get_dataset(dataset_id)
+    cap = ds.capability_profile
+    if cap is None:
+        return None  # profile not computed yet → unknown
+    # Explicit computed-state discriminator: no empty-list ambiguity.
+    if not getattr(cap, "coverage_computed", False):
+        return None  # UNKNOWN — producer never ran
+    return set(cap.transaction_month_coverage)
 
 
 @mcp.prompt()
@@ -116,7 +121,7 @@ def monthly_report(month: str = "", *, dataset_id: str) -> str:
 
     # Phase 6.2.2: pass the validated month so branch-specific capability
     # evaluation uses only the selected branch's tool dependencies.
-    guard = check_prompt_capability(dataset_id, "monthly_report", month=month)
+    guard = _prompt_capability_guard(dataset_id, "monthly_report", month=month)
     if guard is not None and guard.get("status") == "unsupported":
         return (
             f"Laporan bulanan untuk dataset {dataset_id!r} tidak dapat "
@@ -144,7 +149,16 @@ def monthly_report(month: str = "", *, dataset_id: str) -> str:
         # Phase 6.2.5 (Defect A): CONFIRMED_EMPTY (coverage_computed=True,
         # months == set()) warns for every month; UNKNOWN (None) never warns.
         _month_no_data_note = ""
-        _coverage = _coverage_months(dataset_id)
+        try:
+            _coverage = _coverage_months(dataset_id)
+        except CorruptDatasetRowError as exc:
+            raise McpError(ErrorData(
+                code=-32603,
+                message=(
+                    f"dataset metadata is corrupt for {exc.dataset_id!r}; "
+                    "prompt generation was refused"
+                ),
+            )) from None
         if _coverage is not None and month not in _coverage:
             if _coverage:
                 _coverage_detail = (
@@ -212,7 +226,7 @@ def spending_analysis(
         A prompt string for the LLM to call weekly-aggregation and
         category tools, both scoped to the requested date range.
     """
-    guard = check_prompt_capability(dataset_id, "spending_analysis")
+    guard = _prompt_capability_guard(dataset_id, "spending_analysis")
     if guard is not None and guard.get("status") == "unsupported":
         return (
             f"Analisis pengeluaran untuk dataset {dataset_id!r} tidak dapat "
@@ -258,7 +272,7 @@ def cashflow_check(dataset_id: str) -> str:
         A prompt string instructing the LLM to call summary and
         monthly-trend tools, scoped to the requested dataset.
     """
-    guard = check_prompt_capability(dataset_id, "cashflow_check")
+    guard = _prompt_capability_guard(dataset_id, "cashflow_check")
     if guard is not None and guard.get("status") == "unsupported":
         return (
             f"Pengecekan cashflow untuk dataset {dataset_id!r} tidak dapat "

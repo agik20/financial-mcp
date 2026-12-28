@@ -14,14 +14,21 @@ from financial_mcp.es_client import (
 from financial_mcp.models import QueryTransactionParams
 from financial_mcp.tools.capability_guard import (
     check_tool_capability,
+    dataset_error_json,
+    DatasetRequirementError,
     guard_response,
     require_dataset,
 )
+from financial_mcp.datasets.repository import CorruptDatasetRowError
 from financial_mcp.tools.money import (
     MonetaryCoercionError,
     coerce_count,
     coerce_monetary,
     monetary_error,
+)
+from financial_mcp.tools.query_helpers import (
+    date_range_clause,
+    exact_case_insensitive_term,
 )
 
 
@@ -60,6 +67,7 @@ def _compute_has_more(
     total_value: int,
     returned: int,
     relation: str,
+    offset: int = 0,
 ) -> Optional[bool]:
     """Return the ``has_more`` value for a raw-record response.
 
@@ -70,8 +78,8 @@ def _compute_has_more(
     - gte + total <= returned-> None  (completeness unknown)
     """
     if relation == "eq":
-        return total_value > returned
-    if total_value > returned:
+        return total_value > offset + returned
+    if total_value > offset + returned:
         return True
     return None
 
@@ -84,8 +92,12 @@ def register_transaction_tools(mcp: FastMCP) -> None:
     """
 
     @mcp.tool()
-    async def get_all_transactions(dataset_id: str = "") -> str:
+    async def get_all_transactions(dataset_id: str = "", offset: int = 0) -> str:
         """Get the most recent 50 financial transactions from a dataset.
+
+        Results are ordered by date descending then transaction ID ascending.
+        Pass ``offset`` to retrieve subsequent pages; the response reports
+        ``has_more`` and ``next_offset``.
 
         Args:
             dataset_id: The dataset to query.  An explicit, valid
@@ -97,17 +109,27 @@ def register_transaction_tools(mcp: FastMCP) -> None:
             A JSON string containing the total record count, the number
             of records returned, and the list of transaction objects.
         """
-        required = require_dataset(dataset_id, "get_all_transactions")
-        if required is not None:
-            return json.dumps(required, indent=2, ensure_ascii=False)
-        guard = check_tool_capability(dataset_id, "get_all_transactions")
+        if offset < 0 or offset > 9950:
+            return json.dumps({
+                "error": "invalid_offset",
+                "message": "offset must be between 0 and 9950 for 50-row pages.",
+            })
+        try:
+            require_dataset(dataset_id, "get_all_transactions")
+            guard = check_tool_capability(dataset_id, "get_all_transactions")
+        except (DatasetRequirementError, CorruptDatasetRowError) as exc:
+            return dataset_error_json(exc)
         if guard is not None and guard.get("status") == "unsupported":
             return guard_response(guard, dataset_id) or ""
         partial_guard = guard  # non-None and partial → merge into response
         alias = _resolve_alias(dataset_id)
         query: Dict[str, Any] = {
+            "from": offset,
             "size": 50,
-            "sort": [{"transaction_date": {"order": "desc"}}],
+            "sort": [
+                {"transaction_date": {"order": "desc"}},
+                {"transaction_id": {"order": "asc"}},
+            ],
             "query": {"match_all": {}},
             "track_total_hits": True,
         }
@@ -118,11 +140,15 @@ def register_transaction_tools(mcp: FastMCP) -> None:
 
         hits = data["hits"]["hits"]
         records = [h["_source"] for h in hits]
-        total_records, _ = _parse_es_total(data["hits"]["total"])
+        total_records, relation = _parse_es_total(data["hits"]["total"])
+        has_more = _compute_has_more(total_records, len(records), relation, offset)
         resp: Dict[str, Any] = {
             "dataset_id": dataset_id or None,
             "total_records": total_records,
             "returned": len(records),
+            "offset": offset,
+            "has_more": has_more,
+            "next_offset": offset + len(records) if has_more else None,
             "data": records,
         }
         if partial_guard is not None:
@@ -146,6 +172,8 @@ def register_transaction_tools(mcp: FastMCP) -> None:
         * Source account filter (``source_account``; the legacy
           ``source_name`` parameter still works and is folded into
           ``source_account`` by the model).
+        * Category and source-account filters are exact and case-insensitive.
+        * Both calendar-date range endpoints are inclusive.
 
         When ``params.aggregation`` is set, the response contains
         time-series buckets keyed on ``transaction_date`` with the
@@ -188,10 +216,11 @@ def register_transaction_tools(mcp: FastMCP) -> None:
             A JSON string.  When ``params.aggregation`` is set the result
             contains time-series buckets; otherwise it contains raw records.
         """
-        required = require_dataset(params.dataset_id, "query_transactions")
-        if required is not None:
-            return json.dumps(required, indent=2, ensure_ascii=False)
-        guard = check_tool_capability(params.dataset_id or "", "query_transactions")
+        try:
+            require_dataset(params.dataset_id, "query_transactions")
+            guard = check_tool_capability(params.dataset_id or "", "query_transactions")
+        except (DatasetRequirementError, CorruptDatasetRowError) as exc:
+            return dataset_error_json(exc)
         if guard is not None and guard.get("status") == "unsupported":
             return guard_response(guard, params.dataset_id or "") or ""
         partial_guard = guard  # non-None and partial → merge into response
@@ -199,24 +228,23 @@ def register_transaction_tools(mcp: FastMCP) -> None:
         must_clauses: list[Dict[str, Any]] = []
 
         if params.start_date or params.end_date:
-            date_range: Dict[str, str] = {}
-            if params.start_date:
-                date_range["gte"] = params.start_date
-            if params.end_date:
-                date_range["lte"] = params.end_date
-            must_clauses.append(
-                {"range": {"transaction_date": date_range}}
-            )
+            date_clause = date_range_clause(params.start_date, params.end_date)
+            if date_clause is not None:
+                must_clauses.append(date_clause)
 
         if params.type:
             must_clauses.append({"term": {"type": params.type}})
 
         if params.category:
-            must_clauses.append({"term": {"category": params.category}})
+            must_clauses.append(
+                exact_case_insensitive_term("category", params.category)
+            )
 
         if params.effective_source_account:
             must_clauses.append(
-                {"term": {"source_account": params.effective_source_account}},
+                exact_case_insensitive_term(
+                    "source_account", params.effective_source_account,
+                )
             )
 
         es_query: Dict[str, Any] = {
@@ -226,10 +254,14 @@ def register_transaction_tools(mcp: FastMCP) -> None:
                 else {"match_all": {}}
             ),
             "size": 0 if params.aggregation else params.limit,
+            **({} if params.aggregation else {"from": params.offset}),
             "sort": (
                 []
                 if params.aggregation
-                else [{"transaction_date": {"order": "desc"}}]
+                else [
+                    {"transaction_date": {"order": "desc"}},
+                    {"transaction_id": {"order": "asc"}},
+                ]
             ),
         }
 
@@ -416,12 +448,16 @@ def register_transaction_tools(mcp: FastMCP) -> None:
         hits = data["hits"]["hits"]
         records = [h["_source"] for h in hits]
         total_matched, total_relation = _parse_es_total(data["hits"]["total"])
-        has_more = _compute_has_more(total_matched, len(records), total_relation)
+        has_more = _compute_has_more(
+            total_matched, len(records), total_relation, params.offset,
+        )
         list_resp: Dict[str, Any] = {
             "dataset_id": params.dataset_id,
             "total_matched": total_matched,
             "returned": len(records),
+            "offset": params.offset,
             "has_more": has_more,
+            "next_offset": params.offset + len(records) if has_more else None,
             "total_relation": total_relation,
             "data": records,
         }

@@ -1,11 +1,14 @@
 
 import json
 import logging
+import uuid
 from contextlib import asynccontextmanager
 from datetime import date
-from typing import Any, AsyncGenerator, Dict, Iterator, List, Optional
+from decimal import Decimal, InvalidOperation, localcontext
+from typing import Any, AsyncGenerator, Dict, Iterator, List, Optional, cast
 
 from elasticsearch import AsyncElasticsearch, Elasticsearch
+from elasticsearch.serializer import JsonSerializer, NdjsonSerializer
 
 import re as _re
 import time as _time
@@ -13,6 +16,72 @@ import time as _time
 from financial_mcp.config import ES_API_KEY, ES_HOST, ES_INDEX
 
 logger = logging.getLogger(__name__)
+
+
+class _ExactDecimalSerializerMixin:
+    """Serialize Decimal values as exact JSON numbers, never binary floats."""
+
+    def json_dumps(self, data: Any) -> bytes:
+        prefix = f"__financial_mcp_decimal_{uuid.uuid4().hex}_"
+        values: Dict[str, str] = {}
+
+        def encode_default(value: Any) -> Any:
+            if isinstance(value, Decimal):
+                if not value.is_finite():
+                    raise ValueError("non-finite Decimal cannot be serialized")
+                marker = f"{prefix}{len(values)}__"
+                values[marker] = str(value)
+                return marker
+            return cast(JsonSerializer, self).default(value)
+
+        encoded = json.dumps(
+            data, default=encode_default, ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        for marker, decimal_text in values.items():
+            encoded = encoded.replace(json.dumps(marker), decimal_text)
+        return encoded.encode("utf-8", "surrogatepass")
+
+
+class ExactDecimalJsonSerializer(_ExactDecimalSerializerMixin, JsonSerializer):
+    """Elasticsearch JSON serializer that preserves Decimal wire precision."""
+
+
+class ExactDecimalNdjsonSerializer(_ExactDecimalSerializerMixin, NdjsonSerializer):
+    """Elasticsearch NDJSON serializer that preserves Decimal wire precision."""
+
+
+def _install_exact_decimal_serializers(client: Elasticsearch) -> None:
+    serializers = client.transport.serializers.serializers
+    serializers["application/json"] = ExactDecimalJsonSerializer()
+    serializers["application/x-ndjson"] = ExactDecimalNdjsonSerializer()
+    serializers["application/vnd.elasticsearch+json"] = ExactDecimalJsonSerializer()
+    serializers["application/vnd.elasticsearch+x-ndjson"] = ExactDecimalNdjsonSerializer()
+
+
+def _validate_scaled_amount(value: Any, field: str, transaction_id: str) -> None:
+    """Reject values that scaled_float(100) cannot represent exactly."""
+    try:
+        amount = value if isinstance(value, Decimal) else Decimal(str(value))
+    except InvalidOperation:
+        raise ValueError(f"{transaction_id}{field} must be a finite amount") from None
+    if not amount.is_finite():
+        raise ValueError(f"{transaction_id}{field} must be a finite amount")
+    parts = amount.as_tuple()
+    exponent = parts.exponent
+    if not isinstance(exponent, int):
+        raise ValueError(f"{transaction_id}{field} must be a finite amount")
+    try:
+        with localcontext() as context:
+            context.prec = max(28, len(parts.digits) + abs(exponent) + 4)
+            scaled = amount * Decimal(100)
+            if scaled != scaled.to_integral_value():
+                raise ValueError(
+                    f"{transaction_id}{field} has more than two decimal places; "
+                    "the dataset mapping supports at most two"
+                )
+    except InvalidOperation:
+        raise ValueError(f"{transaction_id}{field} is outside supported precision") from None
 
 #: Valid dataset_id: lowercase alphanumerics and underscores, 3-40 chars.
 DATASET_ID_RE = _re.compile(r"^ds_[a-z0-9_]{3,40}$")
@@ -536,6 +605,7 @@ def validate_flexible_doc(
         from decimal import Decimal as _D
         if isinstance(amount, bool) or not isinstance(amount, (int, _D, float)):
             raise ValueError(f"{tid}amount must be int or Decimal when sub-unit precision enabled")
+        _validate_scaled_amount(amount, "amount", tid)
         if amount < 0:
             raise ValueError(f"{tid}amount must be non-negative")
     else:
@@ -550,6 +620,7 @@ def validate_flexible_doc(
             from decimal import Decimal as _D2
             if isinstance(signed, bool) or not isinstance(signed, (int, _D2, float)):
                 raise ValueError(f"{tid}signed_amount must be int or Decimal")
+            _validate_scaled_amount(signed, "signed_amount", tid)
         else:
             from decimal import Decimal as _Dint
             if isinstance(signed, bool) or not isinstance(signed, (int, _Dint)):
@@ -762,6 +833,12 @@ def validate_transaction(doc: Dict[str, Any]) -> None:
 # ---------------------------------------------------------------------------
 
 def create_es_client() -> Optional[Elasticsearch]:
+    """Create the sync client used by ingestion and operator mutations.
+
+    Automatic timeout retries stay disabled here because bulk and alias
+    operations can have ambiguous outcomes; ingestion owns their recovery
+    decisions. Read-only async query calls use bounded retries below.
+    """
     client = None
 
     try:
@@ -769,10 +846,19 @@ def create_es_client() -> Optional[Elasticsearch]:
             client = Elasticsearch(
                 hosts=[ES_HOST],
                 api_key=ES_API_KEY,
+                request_timeout=10,
+                max_retries=0,
+                retry_on_timeout=False,
             )
         else:
-            client = Elasticsearch(hosts=[ES_HOST])
+            client = Elasticsearch(
+                hosts=[ES_HOST],
+                request_timeout=10,
+                max_retries=0,
+                retry_on_timeout=False,
+            )
 
+        _install_exact_decimal_serializers(client)
         if not client.ping():
             raise ConnectionError("Could not connect to Elasticsearch")
 
@@ -800,7 +886,12 @@ def create_es_client() -> Optional[Elasticsearch]:
 
 @asynccontextmanager
 async def get_async_es_client() -> AsyncGenerator[AsyncElasticsearch, None]:
-    options: Dict[str, Any] = {"hosts": [ES_HOST]}
+    options: Dict[str, Any] = {
+        "hosts": [ES_HOST],
+        "request_timeout": 10,
+        "max_retries": 2,
+        "retry_on_timeout": True,
+    }
     if ES_API_KEY:
         options["api_key"] = ES_API_KEY
     client = AsyncElasticsearch(**options)

@@ -19,12 +19,15 @@ import sqlite3
 
 import pytest
 from pydantic import ValidationError
+from mcp.shared.exceptions import McpError
 
 import financial_mcp.server as srv
 import financial_mcp.tools.capability_guard as cg
 from financial_mcp.datasets.manager import DatasetManager, DatasetNotFound
 from financial_mcp.datasets.models import CapabilityStatus
 from financial_mcp.datasets.repository import CorruptCapabilityProfileError
+from financial_mcp.datasets.repository import CorruptDatasetRowError
+from financial_mcp.tools.capability_guard import DatasetRequirementError
 from tests.profile_factory import make_profile
 
 
@@ -175,9 +178,10 @@ class TestCorruptProfileFailClosed:
             tmp_path, coverage=[], coverage_computed=True, name="prompt-corrupt",
         )
         _corrupt_profile_column(tmp_path, ds_id, "{broken")
-        with pytest.raises(CorruptCapabilityProfileError) as exc_info:
+        with pytest.raises(McpError) as exc_info:
             srv.monthly_report("2099-12", dataset_id=ds_id)
         assert ds_id in str(exc_info.value)
+        assert "prompt generation was refused" in str(exc_info.value)
 
     def test_capability_guard_propagates_corruption(self, tmp_path):
         mgr, ds_id = _active_dataset(
@@ -190,3 +194,26 @@ class TestCorruptProfileFailClosed:
             cg.check_tool_capability(ds_id, "query_transactions")
         with pytest.raises(CorruptCapabilityProfileError):
             cg.check_prompt_capability(ds_id, "monthly_report", month="2099-12")
+
+    def test_require_dataset_returns_dataset_and_raises_typed_gate_errors(self, tmp_path):
+        mgr, ds_id = _active_dataset(
+            tmp_path, coverage=[], coverage_computed=True, name="typed-gate",
+        )
+        ds = cg.require_dataset(ds_id, "query_transactions")
+        assert ds.dataset_id == ds_id
+        assert not isinstance(ds, dict)
+        with pytest.raises(DatasetRequirementError) as exc_info:
+            cg.require_dataset("bad-id", "query_transactions")
+        assert exc_info.value.code == "invalid_dataset_id"
+
+    def test_corrupt_profile_listing_isolates_healthy_rows(self, tmp_path):
+        mgr, good_id = _active_dataset(
+            tmp_path, coverage=[], coverage_computed=True, name="good-list-row",
+        )
+        bad = mgr.create_dataset(name="bad-list-row")
+        _corrupt_profile_column(tmp_path, bad.dataset_id, "{broken")
+        healthy, errors = mgr.repo.list_datasets_with_errors()
+        assert [dataset.dataset_id for dataset in healthy] == [good_id]
+        assert len(errors) == 1
+        assert isinstance(errors[0], CorruptDatasetRowError)
+        assert errors[0].dataset_id == bad.dataset_id

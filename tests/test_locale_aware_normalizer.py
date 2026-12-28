@@ -146,6 +146,18 @@ class TestSubunitQuantization:
         # 1234,5 -> 1235
         assert normalize_amount("1.234,5", locale="id_ID") == Decimal("1235")
 
+    def test_large_values_quantize_without_default_context_overflow(self):
+        source = "123456789012345678901234567890.5"
+        assert normalize_amount(source, locale="en_US") == Decimal(
+            "123456789012345678901234567891"
+        )
+
+    @pytest.mark.parametrize("normalizer", [normalize_amount, normalize_signed_amount])
+    @pytest.mark.parametrize("value", [float("inf"), float("-inf"), "Infinity"])
+    def test_non_finite_values_are_rejected(self, normalizer, value):
+        with pytest.raises(ValueError, match="non-finite"):
+            normalizer(value, allow_subunit=True)
+
 
 # ---------------------------------------------------------------------------
 # Magnitude contract: normalize_amount always returns non-negative

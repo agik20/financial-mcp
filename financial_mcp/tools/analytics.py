@@ -35,15 +35,22 @@ from financial_mcp.es_client import (
 from financial_mcp.models import QueryTransactionParams
 from financial_mcp.tools.capability_guard import (
     check_tool_capability,
+    dataset_error_json,
+    DatasetRequirementError,
     guard_response,
     require_dataset,
 )
+from financial_mcp.datasets.repository import CorruptDatasetRowError
 from financial_mcp.tools.money import (
     MonetaryCoercionError,
     coerce_count,
     coerce_monetary,
     half_even_div,
     monetary_error,
+)
+from financial_mcp.tools.query_helpers import (
+    date_range_clause,
+    exact_case_insensitive_term,
 )
 
 
@@ -81,10 +88,11 @@ def register_analytics_tools(mcp: FastMCP) -> None:
             (total, percentage, transaction count, average), and the
             type filter that was applied.
         """
-        required = require_dataset(params.dataset_id, "get_spending_by_category")
-        if required is not None:
-            return json.dumps(required, indent=2, ensure_ascii=False)
-        guard = check_tool_capability(params.dataset_id or "", "get_spending_by_category")
+        try:
+            require_dataset(params.dataset_id, "get_spending_by_category")
+            guard = check_tool_capability(params.dataset_id or "", "get_spending_by_category")
+        except (DatasetRequirementError, CorruptDatasetRowError) as exc:
+            return dataset_error_json(exc)
         if guard is not None and guard.get("status") == "unsupported":
             return guard_response(guard, params.dataset_id or "") or ""
         partial_guard = guard  # non-None and partial → merge into response
@@ -95,21 +103,20 @@ def register_analytics_tools(mcp: FastMCP) -> None:
         ]
 
         if params.start_date or params.end_date:
-            date_range: Dict[str, str] = {}
-            if params.start_date:
-                date_range["gte"] = params.start_date
-            if params.end_date:
-                date_range["lte"] = params.end_date
-            must_clauses.append(
-                {"range": {"transaction_date": date_range}}
-            )
+            date_clause = date_range_clause(params.start_date, params.end_date)
+            if date_clause is not None:
+                must_clauses.append(date_clause)
 
         if params.category:
-            must_clauses.append({"term": {"category": params.category}})
+            must_clauses.append(
+                exact_case_insensitive_term("category", params.category)
+            )
 
         if params.effective_source_account:
             must_clauses.append(
-                {"term": {"source_account": params.effective_source_account}}
+                exact_case_insensitive_term(
+                    "source_account", params.effective_source_account,
+                )
             )
 
         es_query: Dict[str, Any] = {
@@ -117,7 +124,14 @@ def register_analytics_tools(mcp: FastMCP) -> None:
             "query": {"bool": {"must": must_clauses}},
             "aggs": {
                 "by_category": {
-                    "terms": {"field": "category", "size": 20},
+                    "terms": {
+                        "field": "category",
+                        "size": 20,
+                        "order": [
+                            {"total": "desc"},
+                            {"_key": "asc"},
+                        ],
+                    },
                     "aggs": {
                         "total": {"sum": {"field": "amount"}},
                         "tx_count": {"value_count": {"field": "amount"}},
@@ -136,7 +150,12 @@ def register_analytics_tools(mcp: FastMCP) -> None:
             grand_total = coerce_monetary(
                 data["aggregations"]["grand_total"]["value"], "grand_total"
             )
-            buckets = data["aggregations"]["by_category"]["buckets"]
+            category_aggregation = data["aggregations"]["by_category"]
+            buckets = category_aggregation["buckets"]
+            omitted_category_documents = coerce_count(
+                category_aggregation.get("sum_other_doc_count", 0),
+                "omitted_category_documents",
+            )
 
             result: list[Dict[str, Any]] = []
             for b in buckets:
@@ -171,6 +190,8 @@ def register_analytics_tools(mcp: FastMCP) -> None:
                 "type": tx_type,
                 "grand_total": grand_total,
                 "categories": result,
+                "categories_truncated": omitted_category_documents > 0,
+                "omitted_category_documents": omitted_category_documents,
             }
             if partial_guard is not None:
                 resp["capability_warnings"] = {
@@ -226,10 +247,11 @@ def register_analytics_tools(mcp: FastMCP) -> None:
         # P-007 (extended in Phase 6.1.1): require an explicit, valid,
         # registry-verified dataset so the tool can never query the
         # global alias or another dataset.
-        required = require_dataset(dataset_id, "get_financial_summary")
-        if required is not None:
-            return json.dumps(required, indent=2, ensure_ascii=False)
-        guard = check_tool_capability(dataset_id, "get_financial_summary")
+        try:
+            require_dataset(dataset_id, "get_financial_summary")
+            guard = check_tool_capability(dataset_id, "get_financial_summary")
+        except (DatasetRequirementError, CorruptDatasetRowError) as exc:
+            return dataset_error_json(exc)
         if guard is not None and guard.get("status") == "unsupported":
             return guard_response(guard, dataset_id) or ""
         partial_guard = guard  # non-None and partial → merge into response

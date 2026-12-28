@@ -486,7 +486,12 @@ class TestAsyncEsClient:
             async with es_client.get_async_es_client():
                 pass
         options = mock_cls.call_args.kwargs
-        assert options == {"hosts": [es_client.ES_HOST]}
+        assert options == {
+            "hosts": [es_client.ES_HOST],
+            "request_timeout": 10,
+            "max_retries": 2,
+            "retry_on_timeout": True,
+        }
 
     async def test_get_async_es_client_passes_api_key_when_set(self):
         mock_cls = mock.MagicMock()
@@ -498,6 +503,9 @@ class TestAsyncEsClient:
         options = mock_cls.call_args.kwargs
         assert options["hosts"] == [es_client.ES_HOST]
         assert options["api_key"] == "test-key-123"
+        assert options["request_timeout"] == 10
+        assert options["max_retries"] == 2
+        assert options["retry_on_timeout"] is True
 
     async def test_get_async_es_client_no_api_key_when_unset(self):
         mock_cls = mock.MagicMock()
@@ -508,6 +516,9 @@ class TestAsyncEsClient:
                 pass
         options = mock_cls.call_args.kwargs
         assert "api_key" not in options
+        assert options["request_timeout"] == 10
+        assert options["max_retries"] == 2
+        assert options["retry_on_timeout"] is True
 
 
 # ---------------------------------------------------------------------------

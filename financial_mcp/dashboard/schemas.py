@@ -27,6 +27,8 @@ class HealthResponse(BaseModel):
     dashboard: ServiceHealth
     sqlite: ServiceHealth
     elasticsearch: ServiceHealth
+    metadata: ServiceHealth = Field(default_factory=lambda: ServiceHealth(status="ok"))
+    corrupt_dataset_count: int = 0
     upload_max_bytes: int
 
 

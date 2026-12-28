@@ -20,6 +20,7 @@ import sqlite3
 
 import pytest
 from mcp.server.fastmcp.exceptions import ToolError
+from mcp.shared.exceptions import McpError
 
 import financial_mcp.server as srv
 import financial_mcp.tools.capability_guard as cg
@@ -166,6 +167,43 @@ class TestMcpToolBoundary:
         assert bad_id in msg
         assert "validation failed" in msg
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("column", "value", "metadata_field"),
+        [
+            ("capability_profile", "{broken", "capability_profile"),
+            ("locale", "xx_XX", "locale"),
+        ],
+    )
+    async def test_financial_tool_serializes_corrupt_metadata_without_es(
+        self, tmp_path, monkeypatch, column, value, metadata_field,
+    ):
+        mgr = _manager_for(tmp_path, monkeypatch)
+        bad_id = _healthy_dataset(mgr, name="query-corrupt")
+        conn = sqlite3.connect(str(tmp_path / "phase626.sqlite3"))
+        try:
+            conn.execute(
+                f"UPDATE datasets SET {column} = ? WHERE dataset_id = ?",
+                (value, bad_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        import financial_mcp.tools.analytics as analytics
+
+        async def unexpected_es(*_args, **_kwargs):
+            raise AssertionError("corrupt metadata must stop before Elasticsearch")
+
+        monkeypatch.setattr(analytics, "query_elasticsearch", unexpected_es)
+        tool = srv.mcp._tool_manager._tools["get_financial_summary"].fn
+        payload = json.loads(await tool(bad_id))
+        assert payload["error"] == "dataset_metadata_corrupt"
+        assert payload["metadata_error"] is True
+        assert payload["metadata_field"] == metadata_field
+        assert payload["dataset_id"] == bad_id
+        assert "validation failed" not in json.dumps(payload)
+
 
 class TestMcpPromptBoundary:
     """AC06 through the registered FastMCP prompt interface."""
@@ -188,7 +226,7 @@ class TestMcpPromptBoundary:
         bad_id = _healthy_dataset(mgr, name="bad")
         _corrupt(tmp_path, bad_id, "{broken json")
 
-        with pytest.raises(ValueError) as exc_info:
+        with pytest.raises(McpError) as exc_info:
             await srv.mcp.get_prompt(
                 "monthly_report", {"month": "2025-01", "dataset_id": bad_id},
             )

@@ -854,6 +854,7 @@ class TestCapabilityRecomputationLifecycle:
 
         db, ds = _make_dataset(tmp_path, allow_subunit=True)
         mgr = DatasetManager(db_path=db)
+        monkeypatch.setattr(mod, "_dataset_manager", lambda: mgr)
         es = FakeESClient()
         monkeypatch.setattr(ec, "create_es_client", lambda: es)
         monkeypatch.setattr(mod, "create_es_client", lambda: es)
@@ -881,15 +882,20 @@ class TestCapabilityRecomputationLifecycle:
 
         result = mod.run_ingest(data_path, dataset_id=ds.dataset_id)
         assert result.success is False
-        assert result.metadata_persistence is None, (
-            "F-060.1: uncertain/failure paths must not attempt metadata "
-            "persistence"
-        )
+        # Phase 6.3 (C.3): an ambiguous alias-switch outcome is left for
+        # reconciliation — the dataset must not be marked active, and the
+        # result says so explicitly instead of claiming a successful write.
+        assert result.metadata_persistence is not None
+        assert "left for recovery" in result.metadata_persistence
+        assert "update_outcome_unknown" in result.metadata_persistence
         reloaded = mgr.get_dataset(ds.dataset_id)
         assert reloaded.active_index is None
         assert reloaded.active_alias is None
         assert reloaded.document_count == 0
-        assert reloaded.status == "created", (
+        # Phase 6.3 (C.3): ambiguous outcomes stay INGESTING with an open
+        # ingestion record for reconcile_stuck_ingestions to resolve —
+        # never marked active and never reset to CREATED.
+        assert reloaded.status == "ingesting", (
             "F-060.1: an unconfirmed switch must not leave the dataset "
             "marked active"
         )
@@ -1037,12 +1043,11 @@ class TestCapabilityRecomputationLifecycle:
         assert "preflight" in (result.error or "")
         assert result.capability_recomputation is None
 
-    # ---- F-061: Decimal monetary values survive the reference-script
-    # JSON round-trip as bare numbers (15907.28, not "15907.28").
+    # ---- Decimal monetary values survive the reference-script JSON
+    # round-trip as exact decimal strings rather than binary floats.
 
-    def test_reference_script_serializes_decimal_as_number(self, tmp_path):
-        """json.dump with the F-061 default renders Decimal sub-unit
-        amounts as JSON numbers; the reloaded value stays a float."""
+    def test_reference_script_serializes_decimal_as_exact_string(self, tmp_path):
+        """The reference serializer retains all Decimal digits."""
         import json
         from decimal import Decimal
         from scripts.ingest_reference_datasets import _decimal_default
@@ -1053,12 +1058,11 @@ class TestCapabilityRecomputationLifecycle:
         ]
         rendered = json.dumps(docs, default=_decimal_default)
         reloaded = json.loads(rendered)
-        assert reloaded[0]["amount"] == 15907.28
-        assert isinstance(reloaded[0]["amount"], float)
+        assert reloaded[0]["amount"] == "15907.28"
+        assert isinstance(reloaded[0]["amount"], str)
 
     def test_reference_script_decimal_round_trip_via_file(self, tmp_path):
-        """End-to-end: docs with Decimal amounts written through the
-        reference script's json.dump path reload as numeric floats."""
+        """Docs written through the reference script reload exactly."""
         import json
         import tempfile
         from decimal import Decimal
@@ -1073,8 +1077,8 @@ class TestCapabilityRecomputationLifecycle:
             tmp_path = tf.name
         with open(tmp_path, encoding="utf-8") as f:
             reloaded = json.load(f)
-        assert reloaded[0]["amount"] == 15907.28
-        assert reloaded[0]["signed_amount"] == -15907.28
+        assert reloaded[0]["amount"] == "15907.28"
+        assert reloaded[0]["signed_amount"] == "-15907.28"
 
     def test_manual_recompute_flow_idempotent(self, tmp_path):
         """The manual MCP recompute flow remains idempotent."""

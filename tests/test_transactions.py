@@ -44,7 +44,10 @@ class TestGetAllTransactions:
         tool = mcp._tool_manager._tools["get_all_transactions"].fn
         result = json.loads(await tool("ds_test"))
         assert result["data"][0]["transaction_date"] == "2026-01-01"
-        assert captured["query"]["sort"] == [{"transaction_date": {"order": "desc"}}]
+        assert captured["query"]["sort"] == [
+            {"transaction_date": {"order": "desc"}},
+            {"transaction_id": {"order": "asc"}},
+        ]
 
     @pytest.mark.asyncio
     async def test_returns_error_when_query_fails(self, mcp, monkeypatch):
@@ -102,7 +105,46 @@ class TestQueryTransactions:
         tool = mcp._tool_manager._tools["query_transactions"].fn
         json.loads(await tool(params))
         must = captured["query"]["query"]["bool"]["must"]
-        assert {"range": {"transaction_date": {"gte": "2026-01-01", "lte": "2026-01-31"}}} in must
+        assert {"range": {"transaction_date": {"gte": "2026-01-01", "lt": "2026-02-01"}}} in must
+
+    @pytest.mark.asyncio
+    async def test_category_filter_is_exact_and_case_insensitive(self, mcp, monkeypatch):
+        import financial_mcp.tools.transactions as mod
+        captured = {}
+
+        async def fake_query(q, **kw):
+            captured["query"] = q
+            return {"hits": {"total": {"value": 0}, "hits": []}}
+
+        monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
+        params = QueryTransactionParams(dataset_id="ds_test", category="fOoD")
+        tool = mcp._tool_manager._tools["query_transactions"].fn
+        await tool(params)
+        must = captured["query"]["query"]["bool"]["must"]
+        assert {
+            "term": {"category": {"value": "fOoD", "case_insensitive": True}}
+        } in must
+
+    @pytest.mark.asyncio
+    async def test_offset_and_stable_sort_are_used_for_pages(self, mcp, monkeypatch):
+        import financial_mcp.tools.transactions as mod
+        captured = {}
+
+        async def fake_query(q, **kw):
+            captured["query"] = q
+            return {"hits": {"total": {"value": 125}, "hits": [
+                {"_source": {"transaction_id": "t-51"}},
+            ]}}
+
+        monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
+        params = QueryTransactionParams(dataset_id="ds_test", limit=50, offset=50)
+        tool = mcp._tool_manager._tools["query_transactions"].fn
+        result = json.loads(await tool(params))
+        assert captured["query"]["from"] == 50
+        assert captured["query"]["sort"][1] == {"transaction_id": {"order": "asc"}}
+        assert result["offset"] == 50
+        assert result["next_offset"] == 51
+        assert result["has_more"] is True
 
     @pytest.mark.asyncio
     async def test_type_filter(self, mcp, monkeypatch):
@@ -134,7 +176,9 @@ class TestQueryTransactions:
         tool = mcp._tool_manager._tools["query_transactions"].fn
         json.loads(await tool(params))
         must = captured["query"]["query"]["bool"]["must"]
-        assert {"term": {"source_account": "BNI"}} in must
+        assert {"term": {"source_account": {
+            "value": "BNI", "case_insensitive": True,
+        }}} in must
 
     @pytest.mark.asyncio
     async def test_legacy_source_name_folds_into_source_account(self, mcp, monkeypatch):
@@ -152,7 +196,9 @@ class TestQueryTransactions:
         tool = mcp._tool_manager._tools["query_transactions"].fn
         json.loads(await tool(params))
         must = captured["query"]["query"]["bool"]["must"]
-        assert {"term": {"source_account": "BNI"}} in must
+        assert {"term": {"source_account": {
+            "value": "BNI", "case_insensitive": True,
+        }}} in must
 
     @pytest.mark.asyncio
     async def test_daily_aggregation_uses_transaction_date(self, mcp, monkeypatch):
@@ -632,6 +678,10 @@ class TestDateRangeValidation:
     def test_invalid_date_format_still_rejected(self):
         with pytest.raises(ValidationError, match="Invalid date format"):
             QueryTransactionParams(start_date="2026-13-01", end_date="2026-01-01")
+
+    def test_noncanonical_unpadded_date_is_rejected(self):
+        with pytest.raises(ValidationError, match="Invalid date format"):
+            QueryTransactionParams(start_date="2026-1-1")
 
     @pytest.mark.asyncio
     async def test_inverted_range_rejected_before_es_call(self, mcp):

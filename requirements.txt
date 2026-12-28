@@ -1,10 +1,9 @@
-# Core MCP server
+# Generated from [project].dependencies in pyproject.toml.
 elasticsearch[async]>=8.0.0,<9.0.0
 mcp[cli]>=1.26.0,<2.0.0
 pydantic>=2.12.5
-
-# Data conversion (CLI helper)
 pandas>=2.0.0
-
-# .env auto-load
 python-dotenv>=1.0.0
+fastapi>=0.162.5
+uvicorn>=0.42.0
+python-multipart>=0.0.37
