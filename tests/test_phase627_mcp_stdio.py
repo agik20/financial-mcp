@@ -4,12 +4,12 @@ Starts the real ``financial_mcp.server`` as a subprocess and talks to it
 through the official MCP Python SDK stdio client
 (``mcp.client.stdio.stdio_client`` + ``mcp.ClientSession``).
 
-Isolation: ``financial_mcp.datasets.repository._DEFAULT_DB_PATH`` is
-derived from the package location (``financial_mcp/../..``) and has no
-environment override, so each test copies the package into ``tmp_path``
-and runs ``python -m financial_mcp.server`` with ``cwd`` and ``PYTHONPATH``
-pointing at that copy.  The server therefore opens
-``tmp_path/srv/datasets.sqlite3`` and never touches the project database.
+Isolation: each test copies the package into ``tmp_path`` and runs
+``python -m financial_mcp.server`` with ``cwd``/``PYTHONPATH`` pointing at
+that copy and ``FINANCIAL_MCP_DB_PATH`` set to the test's own
+``tmp_path/srv/datasets.sqlite3`` (Phase 9.3 / F4: the registry default is
+now a per-user application data directory and is overridable via env, so
+the server never touches the project database).
 
 AC01 subprocess start + MCP initialize handshake
 AC02 tool discovery via the client
@@ -162,7 +162,11 @@ async def _stdio_server(tmp_path: Path, seed):
         command=sys.executable,
         args=["-c", _LAUNCHER, str(pidfile)],
         cwd=str(root),
-        env={**os.environ, "PYTHONPATH": str(root)},
+        env={
+            **os.environ,
+            "PYTHONPATH": str(root),
+            "FINANCIAL_MCP_DB_PATH": str(db_path),
+        },
     )
     errlog = open(errlog_path, "w", encoding="utf-8")
     try:

@@ -243,7 +243,10 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--db-path", default="",
-        help="SQLite metadata DB path (default: repo-level datasets.sqlite3)",
+        help=(
+            "SQLite metadata DB path (default: FINANCIAL_MCP_DB_PATH or the "
+            "per-user application data directory)"
+        ),
     )
     parser.add_argument(
         "--dry-run", action="store_true",

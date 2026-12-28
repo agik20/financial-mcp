@@ -26,7 +26,7 @@ from financial_mcp.datasets.models import (
     IngestionRecord,
     IngestionStartSnapshot,
 )
-from financial_mcp.datasets.repository import DatasetRepository, _DEFAULT_DB_PATH
+from financial_mcp.datasets.repository import DatasetRepository, default_db_path
 from financial_mcp.datasets.models import CapabilityProfile
 
 
@@ -56,10 +56,13 @@ class DatasetManager:
         self,
         repo: Optional[DatasetRepository] = None,
         db_path: str = "",
+        read_only: bool = False,
     ) -> None:
         if repo is None:
-            path = db_path or _DEFAULT_DB_PATH
-            repo = DatasetRepository(path)
+            # Phase 9.3 (F4): explicit db_path > FINANCIAL_MCP_DB_PATH >
+            # platform data dir (resolved at call time).
+            path = db_path or default_db_path()
+            repo = DatasetRepository(path, read_only=read_only)
         self.repo = repo
 
     # -- CRUD --------------------------------------------------------------

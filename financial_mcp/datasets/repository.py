@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from pydantic import ValidationError
 
+from financial_mcp.datasets.db_path import resolve_or_raise, sqlite_readonly_uri
 from financial_mcp.datasets.models import (
     CapabilityProfile,
     Dataset,
@@ -105,9 +106,13 @@ _SCHEMA_MIGRATIONS: Dict[int, List[str]] = {
     ],
 }
 
-_DEFAULT_DB_PATH = os.path.normpath(
-    os.path.join(os.path.dirname(__file__), "..", "..", "datasets.sqlite3")
-)
+#: Phase 9.3 (F4): the registry default is resolved at *call* time by
+#: :func:`financial_mcp.datasets.db_path.resolve_or_raise` — never a
+#: package-relative constant resolved at import time.  Kept as a
+#: function so import has no filesystem side effects (B1).
+def default_db_path() -> str:
+    """Return the resolved default registry database path (call-time)."""
+    return resolve_or_raise()
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS _meta (
@@ -258,16 +263,32 @@ class DatasetRepository:
     use ``check_same_thread=False`` and serialise access externally.
     """
 
-    def __init__(self, db_path: str = _DEFAULT_DB_PATH) -> None:
-        self.db_path = db_path
+    def __init__(self, db_path: str = "", read_only: bool = False) -> None:
+        # Phase 9.3 (F4): ``""`` means "resolve" (constructor arg >
+        # FINANCIAL_MCP_DB_PATH > platform data dir), at call time.
+        self.read_only = read_only
+        self.db_path = resolve_or_raise(db_path)
         self._conn: Optional[sqlite3.Connection] = None
+        if not read_only:
+            # Lazy creation: only a writable repository creates the
+            # parent data directory / database file.
+            parent = os.path.dirname(self.db_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
         self._connect()
-        self._ensure_schema()
+        if not read_only:
+            self._ensure_schema()
 
     # -- connection ---------------------------------------------------------
 
     def _connect(self) -> None:
-        self._conn = sqlite3.connect(self.db_path)
+        if self.read_only:
+            # B1.7: mode=ro (never immutable=1) — a live database may be
+            # shared with a concurrent writer process.
+            uri = sqlite_readonly_uri(self.db_path)
+            self._conn = sqlite3.connect(uri, uri=True)
+        else:
+            self._conn = sqlite3.connect(self.db_path)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys = ON")
 

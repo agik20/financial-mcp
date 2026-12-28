@@ -203,8 +203,12 @@ def _field_coverage(docs, field: str):
 
 
 def main():
+    from financial_mcp.datasets.db_path import resolve_db_path
+
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--db-path", default="datasets.sqlite3")
+    # Phase 9.3 (F4): the registry default is the platform data dir /
+    # FINANCIAL_MCP_DB_PATH, not the repository root.
+    ap.add_argument("--db-path", default=resolve_db_path())
     ap.add_argument("--dataset-id-prefix", default="ds_report")
     args = ap.parse_args()
 

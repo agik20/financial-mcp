@@ -20,7 +20,25 @@ uv sync --locked
 Copy-Item .env.example .env
 ```
 
-The SQLite registry defaults to `datasets.sqlite3` in the project root. It is created when the application first needs the registry. Keep it private and backed up with the care appropriate for financial metadata.
+The SQLite registry defaults to a per-user application data directory:
+`%LOCALAPPDATA%\FinancialMCP\datasets.sqlite3` on Windows,
+`~/Library/Application Support/financial-mcp/datasets.sqlite3` on macOS,
+and `$XDG_DATA_HOME/financial-mcp/datasets.sqlite3` (or
+`~/.local/share/financial-mcp/datasets.sqlite3`) on other POSIX systems.
+Set `FINANCIAL_MCP_DB_PATH` to override the default (relative paths resolve
+against the current working directory); an explicit `db_path` argument
+always wins over the environment. The database is created when the
+application first needs the registry. If a legacy repository-root
+`datasets.sqlite3` exists while the default database does not, startup
+refuses to create an empty registry and asks you to migrate it explicitly:
+
+```powershell
+python scripts/migrate_legacy_db.py --discover
+python scripts/migrate_legacy_db.py --migrate
+```
+
+Keep the registry private and backed up with the care appropriate for
+financial metadata.
 
 ## 2. Configure Elasticsearch
 
