@@ -35,7 +35,7 @@ from financial_mcp.es_client import (
 from financial_mcp.models import QueryTransactionParams
 from financial_mcp.tools.capability_guard import (
     check_tool_capability,
-    dataset_error_json,
+    dataset_error_result,
     DatasetRequirementError,
     guard_response,
     require_dataset,
@@ -72,7 +72,7 @@ def register_analytics_tools(mcp: FastMCP) -> None:
     """Register analytics-related tools on *mcp*."""
 
     @mcp.tool()
-    async def get_spending_by_category(params: QueryTransactionParams) -> str:
+    async def get_spending_by_category(params: QueryTransactionParams) -> Any:
         """Get total spending grouped by category for a dataset.
 
         The transaction type defaults to ``"Expense"`` when not supplied.
@@ -92,7 +92,7 @@ def register_analytics_tools(mcp: FastMCP) -> None:
             require_dataset(params.dataset_id, "get_spending_by_category")
             guard = check_tool_capability(params.dataset_id or "", "get_spending_by_category")
         except (DatasetRequirementError, CorruptDatasetRowError) as exc:
-            return dataset_error_json(exc)
+            return dataset_error_result(exc)
         if guard is not None and guard.get("status") == "unsupported":
             return guard_response(guard, params.dataset_id or "") or ""
         partial_guard = guard  # non-None and partial → merge into response
@@ -206,7 +206,7 @@ def register_analytics_tools(mcp: FastMCP) -> None:
             )
 
     @mcp.tool()
-    async def get_financial_summary(dataset_id: str = "") -> str:
+    async def get_financial_summary(dataset_id: str = "") -> Any:
         """Get an overall financial summary for a dataset.
 
         Consolidated cash-flow figures **exclude Transfer transactions
@@ -251,7 +251,7 @@ def register_analytics_tools(mcp: FastMCP) -> None:
             require_dataset(dataset_id, "get_financial_summary")
             guard = check_tool_capability(dataset_id, "get_financial_summary")
         except (DatasetRequirementError, CorruptDatasetRowError) as exc:
-            return dataset_error_json(exc)
+            return dataset_error_result(exc)
         if guard is not None and guard.get("status") == "unsupported":
             return guard_response(guard, dataset_id) or ""
         partial_guard = guard  # non-None and partial → merge into response

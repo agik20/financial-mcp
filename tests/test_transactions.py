@@ -4,6 +4,7 @@ import json
 import pytest
 
 from pydantic import ValidationError
+from mcp.types import CallToolResult
 
 from financial_mcp.models import QueryTransactionParams
 from financial_mcp.tools.transactions import register_transaction_tools
@@ -31,6 +32,18 @@ def _skip_require_dataset(monkeypatch):
 
 
 class TestGetAllTransactions:
+    @pytest.mark.asyncio
+    async def test_invalid_offset_is_structured_mcp_error(self, mcp):
+        tool = mcp._tool_manager._tools["get_all_transactions"].fn
+        result = await tool("ds_test", offset=-1)
+
+        assert isinstance(result, CallToolResult)
+        assert result.isError is True
+        assert result.structuredContent == {
+            "error": "invalid_offset",
+            "message": "offset must be between 0 and 9950 for 50-row pages.",
+        }
+
     @pytest.mark.asyncio
     async def test_sorts_by_transaction_date(self, mcp, monkeypatch):
         import financial_mcp.tools.transactions as mod
@@ -85,11 +98,15 @@ class TestQueryTransactions:
         json.loads(await tool(params))
         q = captured["query"]
         raw = json.dumps(q)
-        for legacy in ("creationDate", "day", "sourceName", "value", "payCycle"):
+        for legacy in (
+            "creationDate", "day", "sourceName", "source_name",
+            "payCycle", "pay_cycle",
+        ):
             assert f'"{legacy}"' not in raw, f"legacy field {legacy!r} present in query"
         assert "transaction_date" in raw
         assert "source_account" in raw
         assert "category" in raw
+        assert '"case_insensitive": true' in raw
 
     @pytest.mark.asyncio
     async def test_date_filter_uses_transaction_date(self, mcp, monkeypatch):
@@ -530,6 +547,32 @@ class TestBackwardCompatibility:
         assert isinstance(result["data"], list)
         assert "has_more" not in result
         assert "total_relation" not in result
+
+    @pytest.mark.asyncio
+    async def test_get_all_explicit_offset_opts_into_additive_pagination(
+        self, mcp, monkeypatch,
+    ):
+        import financial_mcp.tools.transactions as mod
+        captured = []
+
+        async def fake(q, **kw):
+            captured.append(q)
+            return _make_hits(200, "eq", 50)
+
+        monkeypatch.setattr(mod, "query_elasticsearch", fake)
+        tool = mcp._tool_manager._tools["get_all_transactions"].fn
+
+        first = json.loads(await tool("ds_test", offset=0))
+        assert captured[-1]["from"] == 0
+        assert first["offset"] == 0
+        assert first["has_more"] is True
+        assert first["next_offset"] == 50
+
+        second = json.loads(await tool("ds_test", offset=50))
+        assert captured[-1]["from"] == 50
+        assert second["offset"] == 50
+        assert second["has_more"] is True
+        assert second["next_offset"] == 100
 
     @pytest.mark.asyncio
     async def test_agg_response_unchanged(self, mcp, monkeypatch):

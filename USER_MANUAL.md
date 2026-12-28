@@ -283,7 +283,7 @@ Use `list_datasets` to find a dataset ID before calling financial tools. Every f
 
 | Tool | Purpose and main inputs |
 | --- | --- |
-| `get_all_transactions` | Returns a 50-row page for `dataset_id`; optional `offset` is limited to 0-9950. The response includes `has_more` and `next_offset`. |
+| `get_all_transactions` | Returns a 50-row page for `dataset_id`. Omitting `offset` preserves the legacy response shape; passing `offset` (including `0` for the first page) adds `offset`, `has_more`, and `next_offset`. Offset is limited to 0-9950. |
 | `query_transactions` | Raw records or date aggregation. Inputs include `dataset_id`, inclusive `start_date` / `end_date` (`YYYY-MM-DD`), `type` (`Expense`, `Income`, or `Transfer`), `category`, `source_account` (legacy `source_name` is also accepted), `aggregation` (`daily`, `weekly`, `monthly`), `limit` (1-10,000; default 50), and raw-record `offset` (bounded so offset plus limit is at most 10,000). |
 | `get_spending_by_category` | Expense totals for up to 20 categories, ordered by total descending and category ascending for ties. Accepts date, category, and source-account filters; `type` defaults to `Expense`. |
 | `get_financial_summary` | Income, expense, net cash flow, and expense-category totals for `dataset_id`. Transfers are excluded from consolidated cash-flow figures. |

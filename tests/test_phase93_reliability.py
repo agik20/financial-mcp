@@ -172,6 +172,33 @@ def test_es_sync_client_installs_exact_decimal_serializers():
         client.close()
 
 
+def test_expected_dataset_failure_returns_structured_mcp_error_result():
+    import json
+
+    from financial_mcp.tools.capability_guard import (
+        DatasetRequirementError,
+        dataset_error_result,
+    )
+    from mcp.types import CallToolResult
+
+    result = dataset_error_result(DatasetRequirementError(
+        "dataset_not_found",
+        "get_dataset_info",
+        "dataset 'ds_missing' not found",
+        dataset_id="ds_missing",
+    ))
+
+    assert isinstance(result, CallToolResult)
+    assert result.isError is True
+    assert result.structuredContent == {
+        "error": "dataset_not_found",
+        "tool": "get_dataset_info",
+        "message": "dataset 'ds_missing' not found",
+        "dataset_id": "ds_missing",
+    }
+    assert json.loads(result.content[0].text) == result.structuredContent
+
+
 def test_scaled_float_validation_rejects_unrepresentable_financial_values():
     from copy import deepcopy
     from decimal import Decimal

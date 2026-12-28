@@ -15,7 +15,10 @@ from financial_mcp.datasets.lifecycle import InvalidTransition
 from financial_mcp.datasets.repository import CorruptDatasetRowError
 from financial_mcp.datasets.models import Dataset, IngestionRecord
 from financial_mcp.es_client import dataset_alias, query_elasticsearch
-from financial_mcp.tools.capability_guard import metadata_corruption_payload
+from financial_mcp.tools.capability_guard import (
+    metadata_corruption_payload,
+    structured_error_result,
+)
 
 
 def _manager() -> DatasetManager:
@@ -164,7 +167,7 @@ def register_dataset_tools(mcp: FastMCP) -> None:
         return _to_json(payload)
 
     @mcp.tool()
-    async def get_dataset_info(dataset_id: str) -> str:
+    async def get_dataset_info(dataset_id: str) -> Any:
         """Get full metadata for a dataset by its permanent ID.
 
         Args:
@@ -178,14 +181,12 @@ def register_dataset_tools(mcp: FastMCP) -> None:
         try:
             ds = mgr.get_dataset(dataset_id)
         except DatasetNotFound:
-            return _to_json({
+            return structured_error_result({
                 "error": f"dataset {dataset_id!r} not found",
                 "hint": "Use list_datasets to see available dataset IDs.",
             })
         except CorruptDatasetRowError as exc:
-            return _to_json({
-                **metadata_corruption_payload(exc),
-            })
+            return structured_error_result(metadata_corruption_payload(exc))
         return _to_json({
             "dataset": {
                 "dataset_id": ds.dataset_id,
@@ -213,7 +214,7 @@ def register_dataset_tools(mcp: FastMCP) -> None:
         })
 
     @mcp.tool()
-    async def get_dataset_capabilities(dataset_id: str) -> str:
+    async def get_dataset_capabilities(dataset_id: str) -> Any:
         """Get the capability profile for a dataset: which tools and
         prompts are supported, partially supported, or unsupported,
         and why.
@@ -228,13 +229,13 @@ def register_dataset_tools(mcp: FastMCP) -> None:
         try:
             ds = mgr.get_dataset(dataset_id)
         except DatasetNotFound:
-            return _to_json({"error": f"dataset {dataset_id!r} not found"})
+            return structured_error_result({
+                "error": f"dataset {dataset_id!r} not found",
+            })
         except CorruptDatasetRowError as exc:
             # Phase 9.2: corruption is a metadata error, not a missing
             # profile — never downgraded.
-            return _to_json({
-                **metadata_corruption_payload(exc),
-            })
+            return structured_error_result(metadata_corruption_payload(exc))
 
         if ds.capability_profile is None:
             return _to_json({

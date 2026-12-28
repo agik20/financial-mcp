@@ -543,7 +543,9 @@ class TestSpendingByCategoryFilters:
         params = QueryTransactionParams(dataset_id='ds_test', source_name="BCA")
         json.loads(await tool(params))
         must = self._must(captured["query"])
-        assert {"term": {"source_account": "BCA"}} in must
+        assert {"term": {"source_account": {
+            "value": "BCA", "case_insensitive": True,
+        }}} in must
 
     @pytest.mark.asyncio
     async def test_no_optional_filters_means_no_extra_terms(self, mcp, monkeypatch):

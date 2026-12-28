@@ -9,6 +9,8 @@ safe to import from anywhere.
 import json
 from typing import Any, Dict, Optional
 
+from mcp.types import CallToolResult, TextContent
+
 from financial_mcp.datasets.manager import DatasetManager, DatasetNotFound
 from financial_mcp.datasets.models import Dataset, DatasetStatus
 from financial_mcp.datasets.repository import (
@@ -70,14 +72,28 @@ def metadata_corruption_payload(exc: CorruptDatasetRowError) -> Dict[str, Any]:
     }
 
 
-def dataset_error_json(exc: DatasetRequirementError | CorruptDatasetRowError) -> str:
-    """Serialize only expected dataset-gate failures for an MCP tool."""
+def structured_error_result(payload: Dict[str, Any]) -> CallToolResult:
+    """Build an MCP error result with readable and machine-readable JSON."""
+    return CallToolResult(
+        content=[TextContent(
+            type="text",
+            text=json.dumps(payload, indent=2, ensure_ascii=False),
+        )],
+        structuredContent=payload,
+        isError=True,
+    )
+
+
+def dataset_error_result(
+    exc: DatasetRequirementError | CorruptDatasetRowError,
+) -> CallToolResult:
+    """Return a structured MCP tool error without leaking corrupt values."""
     payload = (
         exc.as_payload()
         if isinstance(exc, DatasetRequirementError)
         else metadata_corruption_payload(exc)
     )
-    return json.dumps(payload, indent=2, ensure_ascii=False)
+    return structured_error_result(payload)
 
 
 def _manager() -> DatasetManager:

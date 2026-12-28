@@ -436,7 +436,11 @@ def test_dashboard_readiness_fails_when_elasticsearch_unavailable(tmp_path):
         manager_factory=lambda: DatasetManager(db_path=str(db_path)),
         es_client_factory=lambda: None,
     )
-    with TestClient(app, base_url="http://127.0.0.1") as client:
+    with TestClient(
+        app,
+        base_url="http://127.0.0.1",
+        client=("127.0.0.1", 50000),
+    ) as client:
         assert client.get("/api/ready").status_code == 503
 
 

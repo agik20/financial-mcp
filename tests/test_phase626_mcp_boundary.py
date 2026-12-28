@@ -19,7 +19,7 @@ import json
 import sqlite3
 
 import pytest
-from mcp.server.fastmcp.exceptions import ToolError
+from mcp.types import CallToolResult
 from mcp.shared.exceptions import McpError
 
 import financial_mcp.server as srv
@@ -70,6 +70,8 @@ def _corrupt(tmp_path, dataset_id: str, raw: str) -> None:
 
 def _tool_text(result) -> str:
     """Extract the text payload from an MCP call_tool result."""
+    if isinstance(result, CallToolResult):
+        return result.content[0].text if result.content else ""
     content = result[0] if isinstance(result, tuple) else result
     return content[0].text if content else ""
 
@@ -88,18 +90,21 @@ class TestMcpToolBoundary:
         assert payload["datasets"][0]["dataset_id"] == ds_id
 
     @pytest.mark.asyncio
-    async def test_list_datasets_corrupted_profile_errors(self, tmp_path, monkeypatch):
+    async def test_list_datasets_isolates_corrupt_profile_and_keeps_healthy_rows(
+        self, tmp_path, monkeypatch,
+    ):
         mgr = _manager_for(tmp_path, monkeypatch)
         good_id = _healthy_dataset(mgr, name="good")
         bad_id = _healthy_dataset(mgr, name="bad")
         _corrupt(tmp_path, bad_id, "{broken json")
 
-        with pytest.raises(ToolError) as exc_info:
-            await srv.mcp.call_tool("list_datasets", {})
-        msg = str(exc_info.value)
-        assert bad_id in msg
-        assert "capability profile" in msg
-        assert "not found" not in msg
+        result = await srv.mcp.call_tool("list_datasets", {})
+        assert not isinstance(result, CallToolResult) or not result.isError
+        payload = json.loads(_tool_text(result))
+        assert payload["count"] == 1
+        assert payload["datasets"][0]["dataset_id"] == good_id
+        assert payload["metadata_errors"][0]["dataset_id"] == bad_id
+        assert payload["metadata_errors"][0]["metadata_field"] == "capability_profile"
 
         # AC05: the same server instance still serves healthy calls.
         result = await srv.mcp.call_tool(
@@ -114,15 +119,21 @@ class TestMcpToolBoundary:
         bad_id = _healthy_dataset(mgr, name="bad")
         _corrupt(tmp_path, bad_id, "{broken json")
 
-        with pytest.raises(ToolError) as exc_info:
-            await srv.mcp.call_tool("get_dataset_info", {"dataset_id": bad_id})
-        assert bad_id in str(exc_info.value)
-        assert "capability profile" in str(exc_info.value)
+        corrupt = await srv.mcp.call_tool(
+            "get_dataset_info", {"dataset_id": bad_id},
+        )
+        assert isinstance(corrupt, CallToolResult)
+        assert corrupt.isError is True
+        assert corrupt.structuredContent["error"] == "dataset_metadata_corrupt"
+        assert corrupt.structuredContent["dataset_id"] == bad_id
+        assert corrupt.structuredContent["metadata_field"] == "capability_profile"
 
         result = await srv.mcp.call_tool(
             "get_dataset_info", {"dataset_id": "ds_missing"},
         )
-        payload = json.loads(_tool_text(result))
+        assert isinstance(result, CallToolResult)
+        assert result.isError is True
+        payload = result.structuredContent
         assert "not found" in payload["error"]
         assert "dataset" not in payload
 
@@ -134,17 +145,20 @@ class TestMcpToolBoundary:
         bad_id = _healthy_dataset(mgr, name="bad")
         _corrupt(tmp_path, bad_id, "{broken json")
 
-        with pytest.raises(ToolError) as exc_info:
-            await srv.mcp.call_tool(
-                "get_dataset_capabilities", {"dataset_id": bad_id},
-            )
-        assert bad_id in str(exc_info.value)
-        assert "capability profile" in str(exc_info.value)
+        corrupt = await srv.mcp.call_tool(
+            "get_dataset_capabilities", {"dataset_id": bad_id},
+        )
+        assert isinstance(corrupt, CallToolResult)
+        assert corrupt.isError is True
+        assert corrupt.structuredContent["dataset_id"] == bad_id
+        assert corrupt.structuredContent["metadata_field"] == "capability_profile"
 
         result = await srv.mcp.call_tool(
             "get_dataset_capabilities", {"dataset_id": "ds_missing"},
         )
-        payload = json.loads(_tool_text(result))
+        assert isinstance(result, CallToolResult)
+        assert result.isError is True
+        payload = result.structuredContent
         assert "not found" in payload["error"]
         assert "available_fields" not in payload
 
@@ -159,13 +173,14 @@ class TestMcpToolBoundary:
         }
         _corrupt(tmp_path, bad_id, json.dumps(invalid))
 
-        with pytest.raises(ToolError) as exc_info:
-            await srv.mcp.call_tool(
-                "get_dataset_capabilities", {"dataset_id": bad_id},
-            )
-        msg = str(exc_info.value)
-        assert bad_id in msg
-        assert "validation failed" in msg
+        result = await srv.mcp.call_tool(
+            "get_dataset_capabilities", {"dataset_id": bad_id},
+        )
+        assert isinstance(result, CallToolResult)
+        assert result.isError is True
+        assert result.structuredContent["dataset_id"] == bad_id
+        assert result.structuredContent["metadata_field"] == "capability_profile"
+        assert "validation failed" not in json.dumps(result.structuredContent)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -197,7 +212,10 @@ class TestMcpToolBoundary:
 
         monkeypatch.setattr(analytics, "query_elasticsearch", unexpected_es)
         tool = srv.mcp._tool_manager._tools["get_financial_summary"].fn
-        payload = json.loads(await tool(bad_id))
+        result = await tool(bad_id)
+        assert isinstance(result, CallToolResult)
+        assert result.isError is True
+        payload = result.structuredContent
         assert payload["error"] == "dataset_metadata_corrupt"
         assert payload["metadata_error"] is True
         assert payload["metadata_field"] == metadata_field
@@ -226,13 +244,18 @@ class TestMcpPromptBoundary:
         bad_id = _healthy_dataset(mgr, name="bad")
         _corrupt(tmp_path, bad_id, "{broken json")
 
-        with pytest.raises(McpError) as exc_info:
+        prompt = srv.mcp._prompt_manager.get_prompt("monthly_report")
+        with pytest.raises(McpError) as direct_error:
+            prompt.fn(month="2025-01", dataset_id=bad_id)
+        assert bad_id in str(direct_error.value)
+
+        with pytest.raises(ValueError, match="Error rendering prompt") as exc_info:
             await srv.mcp.get_prompt(
                 "monthly_report", {"month": "2025-01", "dataset_id": bad_id},
             )
         msg = str(exc_info.value)
         assert bad_id in msg
-        assert "capability profile" in msg
+        assert "metadata is corrupt" in msg
         assert "2025-01" not in msg
 
         # AC05: healthy prompt still renders on the same server instance.

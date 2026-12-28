@@ -267,15 +267,16 @@ class TestStdioTransport:
         async with _stdio_server(tmp_path, seed) as (session, ids, root, _, _init):
             good_id, bad_id = ids["good"], ids["bad"]
 
-            # AC04: list_datasets fails closed, no partial list.
+            # Corrupt rows are isolated; healthy rows and attributable
+            # metadata errors are returned together without failing the tool.
             r = await session.call_tool("list_datasets", {})
-            assert r.isError
-            msg = _tool_text(r)
-            assert bad_id in msg
-            assert "capability profile" in msg
-            assert "not found" not in msg
-            assert "good" not in msg
-            _assert_no_leak(msg, root)
+            assert not r.isError
+            listing = json.loads(_tool_text(r))
+            assert listing["count"] == 1
+            assert listing["datasets"][0]["dataset_id"] == good_id
+            assert listing["metadata_errors"][0]["dataset_id"] == bad_id
+            assert listing["metadata_errors"][0]["metadata_field"] == "capability_profile"
+            _assert_no_leak(_tool_text(r), root)
 
             r = await session.call_tool("get_dataset_info", {"dataset_id": bad_id})
             assert r.isError

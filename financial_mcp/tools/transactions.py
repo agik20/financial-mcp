@@ -14,10 +14,11 @@ from financial_mcp.es_client import (
 from financial_mcp.models import QueryTransactionParams
 from financial_mcp.tools.capability_guard import (
     check_tool_capability,
-    dataset_error_json,
+    dataset_error_result,
     DatasetRequirementError,
     guard_response,
     require_dataset,
+    structured_error_result,
 )
 from financial_mcp.datasets.repository import CorruptDatasetRowError
 from financial_mcp.tools.money import (
@@ -92,25 +93,34 @@ def register_transaction_tools(mcp: FastMCP) -> None:
     """
 
     @mcp.tool()
-    async def get_all_transactions(dataset_id: str = "", offset: int = 0) -> str:
+    async def get_all_transactions(
+        dataset_id: str = "", offset: Optional[int] = None,
+    ) -> Any:
         """Get the most recent 50 financial transactions from a dataset.
 
         Results are ordered by date descending then transaction ID ascending.
-        Pass ``offset`` to retrieve subsequent pages; the response reports
-        ``has_more`` and ``next_offset``.
+        Passing ``offset`` opts into paginated response metadata while omitting
+        it preserves the legacy response shape. Pass explicit ``offset=0`` for
+        the first page, then use ``next_offset`` while ``has_more`` is true.
 
         Args:
             dataset_id: The dataset to query.  An explicit, valid
                 dataset ID is required (Phase 6.1.1); empty or unknown
                 values are rejected and no global alias is used.  Use
                 list_datasets to discover available dataset IDs.
+            offset: Optional zero-based page offset. Omit it to preserve the
+                legacy response shape; pass ``0`` to opt into pagination
+                metadata for the first page.
 
         Returns:
             A JSON string containing the total record count, the number
-            of records returned, and the list of transaction objects.
+            of records returned, and the list of transaction objects. When
+            ``offset`` is provided it also contains pagination metadata.
         """
-        if offset < 0 or offset > 9950:
-            return json.dumps({
+        pagination_requested = offset is not None
+        effective_offset = offset if offset is not None else 0
+        if effective_offset < 0 or effective_offset > 9950:
+            return structured_error_result({
                 "error": "invalid_offset",
                 "message": "offset must be between 0 and 9950 for 50-row pages.",
             })
@@ -118,13 +128,13 @@ def register_transaction_tools(mcp: FastMCP) -> None:
             require_dataset(dataset_id, "get_all_transactions")
             guard = check_tool_capability(dataset_id, "get_all_transactions")
         except (DatasetRequirementError, CorruptDatasetRowError) as exc:
-            return dataset_error_json(exc)
+            return dataset_error_result(exc)
         if guard is not None and guard.get("status") == "unsupported":
             return guard_response(guard, dataset_id) or ""
         partial_guard = guard  # non-None and partial → merge into response
         alias = _resolve_alias(dataset_id)
         query: Dict[str, Any] = {
-            "from": offset,
+            "from": effective_offset,
             "size": 50,
             "sort": [
                 {"transaction_date": {"order": "desc"}},
@@ -141,16 +151,23 @@ def register_transaction_tools(mcp: FastMCP) -> None:
         hits = data["hits"]["hits"]
         records = [h["_source"] for h in hits]
         total_records, relation = _parse_es_total(data["hits"]["total"])
-        has_more = _compute_has_more(total_records, len(records), relation, offset)
+        has_more = _compute_has_more(
+            total_records, len(records), relation, effective_offset,
+        )
         resp: Dict[str, Any] = {
             "dataset_id": dataset_id or None,
             "total_records": total_records,
             "returned": len(records),
-            "offset": offset,
-            "has_more": has_more,
-            "next_offset": offset + len(records) if has_more else None,
             "data": records,
         }
+        if pagination_requested:
+            resp.update({
+                "offset": effective_offset,
+                "has_more": has_more,
+                "next_offset": (
+                    effective_offset + len(records) if has_more else None
+                ),
+            })
         if partial_guard is not None:
             resp["capability_warnings"] = {
                 "status": "partial",
@@ -160,7 +177,7 @@ def register_transaction_tools(mcp: FastMCP) -> None:
         return json.dumps(resp, indent=2, ensure_ascii=False)
 
     @mcp.tool()
-    async def query_transactions(params: QueryTransactionParams) -> str:
+    async def query_transactions(params: QueryTransactionParams) -> Any:
         """Query financial transactions with filters and optional aggregation.
 
         Filters use the canonical transaction schema:
@@ -220,7 +237,7 @@ def register_transaction_tools(mcp: FastMCP) -> None:
             require_dataset(params.dataset_id, "query_transactions")
             guard = check_tool_capability(params.dataset_id or "", "query_transactions")
         except (DatasetRequirementError, CorruptDatasetRowError) as exc:
-            return dataset_error_json(exc)
+            return dataset_error_result(exc)
         if guard is not None and guard.get("status") == "unsupported":
             return guard_response(guard, params.dataset_id or "") or ""
         partial_guard = guard  # non-None and partial → merge into response
