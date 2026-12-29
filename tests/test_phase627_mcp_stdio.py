@@ -46,9 +46,19 @@ from tests.profile_factory import make_profile
 
 _PKG_DIR = Path(__file__).resolve().parent.parent / "financial_mcp"
 
-#: Writes its PID to argv[1], then runs the real server module.
+#: Duplicates protocol stdout to argv[2] while launching the real server.
 _LAUNCHER = (
-    "import os, runpy, sys; "
+    "import io, os, runpy, sys\n"
+    "class Tee(io.RawIOBase):\n"
+    " def __init__(self, fd, path):\n"
+    "  self.fd = os.dup(fd); self.capture = open(path, 'ab', buffering=0)\n"
+    " def writable(self): return True\n"
+    " def fileno(self): return self.fd\n"
+    " def write(self, data):\n"
+    "  raw = bytes(data); self.capture.write(raw); os.write(self.fd, raw); return len(raw)\n"
+    " def flush(self): self.capture.flush()\n"
+    "sys.stdout = io.TextIOWrapper(Tee(sys.stdout.fileno(), sys.argv[2]), "
+    "encoding='utf-8', write_through=True); "
     "open(sys.argv[1], 'w').write(str(os.getpid())); "
     "runpy.run_module('financial_mcp.server', run_name='__main__')"
 )
@@ -91,6 +101,17 @@ def _corrupt(db_path: Path, dataset_id: str, raw: str) -> None:
 
 def _tool_text(result) -> str:
     return "".join(getattr(c, "text", "") for c in result.content)
+
+
+def _raw_metadata_error_frame(path: Path) -> dict:
+    """Read the server's captured JSON-RPC error line from stdio."""
+    for line in path.read_text(encoding="utf-8").splitlines():
+        frame = json.loads(line)
+        error = frame.get("error")
+        data = error.get("data") if isinstance(error, dict) else None
+        if isinstance(data, dict) and data.get("error") == "dataset_metadata_corrupt":
+            return frame
+    raise AssertionError("raw JSON-RPC metadata error response was not captured")
 
 
 def _assert_no_leak(message: str, root: Path) -> None:
@@ -157,10 +178,11 @@ async def _stdio_server(tmp_path: Path, seed):
         mgr.repo.close()
 
     pidfile = tmp_path / "server.pid"
+    protocol_capture = root / "protocol.jsonl"
     errlog_path = tmp_path / "server.stderr.log"
     params = StdioServerParameters(
         command=sys.executable,
-        args=["-c", _LAUNCHER, str(pidfile)],
+        args=["-c", _LAUNCHER, str(pidfile), str(protocol_capture)],
         cwd=str(root),
         env={
             **os.environ,
@@ -301,6 +323,13 @@ class TestStdioTransport:
             assert "capability profile" in pmsg
             assert "Buatkan laporan" not in pmsg  # no fabricated prompt
             _assert_no_leak(pmsg, root)
+            raw_error = _raw_metadata_error_frame(root / "protocol.jsonl")
+            assert raw_error["jsonrpc"] == "2.0"
+            assert raw_error["error"]["code"] == -32603
+            assert raw_error["error"]["data"]["dataset_id"] == bad_id
+            assert raw_error["error"]["data"]["metadata_field"] == "capability_profile"
+            assert "dataset_metadata_corrupt" in raw_error["error"]["message"]
+            _assert_no_leak(json.dumps(raw_error), root)
 
             # AC06: same session/process still serves healthy requests.
             r = await session.call_tool("get_dataset_info", {"dataset_id": good_id})
@@ -350,6 +379,8 @@ class TestStdioTransport:
                 )
             assert prompt_exc.value.error.code == -32603
             assert "dataset_metadata_corrupt" in prompt_exc.value.error.message
+            assert prompt_exc.value.error.data["error"] == "dataset_metadata_corrupt"
+            assert prompt_exc.value.error.data["metadata_field"] == "capability_profile"
 
             # Healthy dataset still works in the same session.
             r = await session.call_tool(

@@ -11,11 +11,11 @@ import calendar
 import re
 from contextlib import asynccontextmanager
 from datetime import datetime
-from typing import AsyncIterator, Optional
+from typing import Any, AsyncIterator, Optional
 
 from mcp.server.fastmcp import FastMCP
 from mcp.shared.exceptions import McpError
-from mcp.types import ErrorData
+from mcp.types import ErrorData, GetPromptResult
 
 from financial_mcp.datasets.repository import (
     CorruptDatasetRowError,
@@ -36,7 +36,59 @@ async def _mcp_lifespan(_server: FastMCP) -> AsyncIterator[dict[str, object]]:
         yield {}
 
 
-mcp = FastMCP("financial-transactions", lifespan=_mcp_lifespan)
+class FinancialFastMCP(FastMCP):
+    """Preserve typed metadata errors through FastMCP prompt wrappers.
+
+    FastMCP 1.26 wraps prompt exceptions in ValueError twice. Recover only
+    our structured metadata error from that exception context so the low-level
+    MCP server can serialize the original ErrorData to JSON-RPC.
+    """
+
+    async def get_prompt(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+    ) -> GetPromptResult:
+        try:
+            return await super().get_prompt(name, arguments)
+        except ValueError as exc:
+            metadata_error = _find_metadata_error(exc)
+            if metadata_error is not None:
+                raise metadata_error from None
+            raise
+
+
+def _find_metadata_error(exc: BaseException) -> McpError | None:
+    """Find our typed metadata failure in FastMCP's wrapper chain."""
+    cause: BaseException | None = exc
+    visited: set[int] = set()
+    while cause is not None and id(cause) not in visited:
+        visited.add(id(cause))
+        if isinstance(cause, McpError):
+            data = cause.error.data
+            if (
+                cause.error.code == -32603
+                and isinstance(data, dict)
+                and data.get("error") == "dataset_metadata_corrupt"
+                and data.get("metadata_error") is True
+                and isinstance(data.get("dataset_id"), str)
+                and data.get("metadata_field") in {"locale", "capability_profile"}
+                and isinstance(data.get("message"), str)
+                and set(data)
+                == {
+                    "error",
+                    "metadata_error",
+                    "dataset_id",
+                    "metadata_field",
+                    "message",
+                }
+            ):
+                return cause
+        cause = cause.__cause__ or cause.__context__
+    return None
+
+
+mcp = FinancialFastMCP("financial-transactions", lifespan=_mcp_lifespan)
 
 # Register tools
 register_transaction_tools(mcp)

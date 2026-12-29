@@ -19,7 +19,7 @@ import json
 import sqlite3
 
 import pytest
-from mcp.types import CallToolResult
+from mcp.types import CallToolResult, ErrorData
 from mcp.shared.exceptions import McpError
 
 import financial_mcp.server as srv
@@ -27,6 +27,7 @@ import financial_mcp.tools.capability_guard as cg
 import financial_mcp.tools.datasets as tds
 from financial_mcp.datasets.manager import DatasetManager
 from financial_mcp.datasets.models import CapabilityStatus
+from financial_mcp.datasets.repository import CorruptCapabilityProfileError
 from tests.profile_factory import make_profile
 
 
@@ -226,6 +227,48 @@ class TestMcpToolBoundary:
 class TestMcpPromptBoundary:
     """AC06 through the registered FastMCP prompt interface."""
 
+    def test_metadata_error_survives_fastmcp_exception_wrapping(self):
+        original = srv._prompt_metadata_error(
+            CorruptCapabilityProfileError(
+                "ds_private", "validation failed (private validator details)",
+            ),
+        )
+
+        def prompt_render():
+            try:
+                raise original
+            except Exception as exc:
+                raise ValueError(f"Error rendering prompt monthly_report: {exc}")
+
+        try:
+            try:
+                prompt_render()
+            except Exception as exc:
+                raise ValueError(str(exc))
+        except ValueError as wrapped:
+            recovered = srv._find_metadata_error(wrapped)
+
+        assert recovered is original
+        assert original.error.code == -32603
+        assert original.error.data["error"] == "dataset_metadata_corrupt"
+        assert original.error.data["dataset_id"] == "ds_private"
+        assert "private validator details" not in original.error.message
+
+        unrelated = McpError(ErrorData(
+            code=-32603,
+            message="unrelated error",
+            data={
+                "error": "dataset_metadata_corrupt",
+                "metadata_error": True,
+                "dataset_id": "ds_other",
+                "metadata_field": "capability_profile",
+                "message": "safe message",
+                "private_detail": "must not be forwarded",
+            },
+        ))
+        assert srv._find_metadata_error(unrelated) is None
+        assert srv._find_metadata_error(ValueError("unrelated prompt failure")) is None
+
     @pytest.mark.asyncio
     async def test_monthly_report_healthy_prompt(self, tmp_path, monkeypatch):
         mgr = _manager_for(tmp_path, monkeypatch)
@@ -249,13 +292,17 @@ class TestMcpPromptBoundary:
             prompt.fn(month="2025-01", dataset_id=bad_id)
         assert bad_id in str(direct_error.value)
 
-        with pytest.raises(ValueError, match="Error rendering prompt") as exc_info:
+        with pytest.raises(McpError) as exc_info:
             await srv.mcp.get_prompt(
                 "monthly_report", {"month": "2025-01", "dataset_id": bad_id},
             )
-        msg = str(exc_info.value)
+        error = exc_info.value.error
+        msg = error.message
+        assert error.code == -32603
+        assert error.data["error"] == "dataset_metadata_corrupt"
+        assert error.data["metadata_field"] == "capability_profile"
         assert bad_id in msg
-        assert "metadata is corrupt" in msg
+        assert "dataset_metadata_corrupt" in msg
         assert "2025-01" not in msg
 
         # AC05: healthy prompt still renders on the same server instance.
