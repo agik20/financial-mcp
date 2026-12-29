@@ -1662,6 +1662,24 @@ def _payload_docs(docs):
     ]
 
 
+def _serialize_payload_docs(docs: List[Dict[str, Any]]) -> str:
+    """Encode the temporary ingestion payload without converting Decimal to float."""
+    def decimal_as_text(value: Any) -> str:
+        from decimal import Decimal
+
+        if isinstance(value, Decimal):
+            if not value.is_finite():
+                raise ValueError("non-finite monetary value cannot be serialized")
+            return str(value)
+        raise TypeError(
+            f"Object of type {type(value).__name__} is not JSON serializable"
+        )
+
+    return json.dumps(
+        _payload_docs(docs), ensure_ascii=False, default=decimal_as_text,
+    )
+
+
 def _load_dataset_documents_from_payload(
     payload: str,
     dataset_id: str,
@@ -1691,6 +1709,28 @@ def _load_dataset_documents_from_payload(
                 f"Invalid transaction at row {row_number}: expected object"
             )
         doc_clean = {k: v for k, v in doc.items() if not k.startswith("_")}
+        if allow_subunit:
+            # Decimal values cross this temporary JSON boundary as strings;
+            # restore them exactly before validation and Elasticsearch bulk
+            # serialization instead of passing through binary float.
+            from decimal import Decimal, InvalidOperation
+
+            for field in ("amount", "signed_amount"):
+                value = doc_clean.get(field)
+                if isinstance(value, str):
+                    try:
+                        parsed = Decimal(value)
+                    except InvalidOperation:
+                        raise ValueError(
+                            f"Validation failed at row {row_number}: "
+                            f"invalid monetary value in {field}"
+                        ) from None
+                    if not parsed.is_finite():
+                        raise ValueError(
+                            f"Validation failed at row {row_number}: "
+                            f"non-finite monetary value in {field}"
+                        )
+                    doc_clean[field] = parsed
         try:
             validate_flexible_doc(
                 doc_clean,
@@ -1705,7 +1745,7 @@ def _load_dataset_documents_from_payload(
         if tid in seen:
             raise ValueError(f"Duplicate transaction_id: {tid}")
         seen.add(tid)
-        out.append(doc)
+        out.append(doc_clean)
     return out
 
 
@@ -1981,17 +2021,7 @@ def ingest_dataset_csv(
         _signed_coverage = compute_post_conversion_coverage(docs)
         _tx_month_coverage = compute_transaction_month_coverage(docs)
 
-        import json as _json
-        from decimal import Decimal as _Decimal
-
-        def _decimal_to_float(o: _Decimal) -> float:
-            return float(o)
-
-        payload = _json.dumps(
-            _payload_docs(docs),
-            ensure_ascii=False,
-            default=_decimal_to_float,
-        )
+        payload = _serialize_payload_docs(docs)
         _load_dataset_documents_from_payload(
             payload, dataset_id, currency=currency,
             allow_subunit=allow_subunit,

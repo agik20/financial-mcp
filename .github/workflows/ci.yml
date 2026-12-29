@@ -28,5 +28,21 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - uses: astral-sh/setup-uv@v5
       - run: uv sync --locked --group dev
+      - run: uv run python scripts/check_dependency_drift.py
       - run: uv run python -m pytest tests/ -q
       - run: uv run python -m mypy financial_mcp/
+
+  clean-install:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - run: python -m pip install --upgrade build
+      - run: python scripts/check_dependency_drift.py
+      - run: python -m build --wheel
+      - run: python -m venv .clean-install-venv
+      - run: .clean-install-venv/bin/python -m pip install dist/financial_mcp-*.whl
+      - name: Import runtime dependencies and smoke-test installed wheel
+        run: cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/.clean-install-venv/bin/python" "$GITHUB_WORKSPACE/scripts/clean_install_smoke.py"

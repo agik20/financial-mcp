@@ -1,6 +1,6 @@
 """Pydantic models used by the MCP tool signatures."""
 
-from datetime import datetime
+from datetime import date
 from typing import Optional
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -32,6 +32,7 @@ class QueryTransactionParams(BaseModel):
             minimum 1, maximum 10000).  Out-of-range values and ``None``
             are rejected by validation; they never silently fall back to
             the default.
+        offset: Zero-based pagination offset for raw transaction results.
     """
 
     # Dataset scoping
@@ -48,6 +49,7 @@ class QueryTransactionParams(BaseModel):
     source_name: Optional[str] = None
     aggregation: Optional[str] = None
     limit: int = Field(default=50, ge=1, le=10000)
+    offset: int = Field(default=0, ge=0, le=9999)
 
     @model_validator(mode="after")
     def _fold_and_validate(self) -> "QueryTransactionParams":
@@ -69,6 +71,8 @@ class QueryTransactionParams(BaseModel):
                 "start_date must not be after end_date "
                 f"(got start_date={self.start_date!r}, end_date={self.end_date!r})"
             )
+        if not self.aggregation and self.offset + self.limit > 10000:
+            raise ValueError("offset + limit must not exceed Elasticsearch's 10000-result window")
         return self
 
     @property
@@ -83,10 +87,12 @@ class QueryTransactionParams(BaseModel):
         if v is None:
             return v
         try:
-            datetime.strptime(v, "%Y-%m-%d")
-            return v
+            parsed = date.fromisoformat(v)
+            if parsed.isoformat() == v:
+                return v
         except ValueError:
             raise ValueError("Invalid date format. Use YYYY-MM-DD")
+        raise ValueError("Invalid date format. Use YYYY-MM-DD")
 
     @field_validator("type")
     @classmethod

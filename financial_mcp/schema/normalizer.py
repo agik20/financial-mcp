@@ -12,7 +12,7 @@ Normalization rules are applied in order and each step is pure (no I/O):
 import hashlib
 import re
 from datetime import datetime
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 from typing import Any, Dict, Optional, Tuple
 
 # ---------------------------------------------------------------------------
@@ -62,6 +62,23 @@ _LOCALE_SEPARATORS: Dict[str, Dict[str, str]] = {
     "id_ID": {"thousands": ".", "decimal": ","},
     "en_US": {"thousands": ",", "decimal": "."},
 }
+
+
+def _quantize_integer(value: Decimal, original: Any) -> Decimal:
+    """Round to whole units without the default Decimal precision ceiling."""
+    if not value.is_finite():
+        raise ValueError(f"unparseable amount: {original!r} (non-finite value)")
+    parts = value.as_tuple()
+    exponent = parts.exponent
+    if not isinstance(exponent, int):
+        raise ValueError(f"unparseable amount: {original!r} (non-finite value)")
+    precision = max(28, len(parts.digits) + abs(exponent) + 2)
+    try:
+        with localcontext() as context:
+            context.prec = precision
+            return value.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    except InvalidOperation:
+        raise ValueError(f"unparseable amount: {original!r}") from None
 
 
 def normalize_amount(
@@ -145,12 +162,15 @@ def normalize_amount(
         except InvalidOperation:
             raise ValueError(f"unparseable amount: {value!r}") from None
 
+        if not d.is_finite():
+            raise ValueError(f"unparseable amount: {value!r} (non-finite value)")
+
         if neg:
             d = -d
 
         if not allow_subunit:
-            d = d.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
-        return abs(d)
+            d = _quantize_integer(d, value)
+        return d.copy_abs()
 
     if locale not in _LOCALE_SEPARATORS:
         raise ValueError(
@@ -163,8 +183,8 @@ def normalize_amount(
     if neg:
         d = -d
     if not allow_subunit:
-        d = d.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
-    return abs(d)
+        d = _quantize_integer(d, value)
+    return d.copy_abs()
 
 
 def normalize_signed_amount(
@@ -218,8 +238,12 @@ def normalize_signed_amount(
             d = Decimal(s)
         except InvalidOperation:
             raise ValueError(f"unparseable signed amount: {value!r}")
+        if not d.is_finite():
+            raise ValueError(
+                f"unparseable signed amount: {value!r} (non-finite value)"
+            )
         if not allow_subunit:
-            d = d.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+            d = _quantize_integer(d, value)
         return -d if neg and d > 0 else d
 
     if locale not in _LOCALE_SEPARATORS:
@@ -233,7 +257,7 @@ def normalize_signed_amount(
     if neg:
         d = -d
     if not allow_subunit:
-        d = d.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        d = _quantize_integer(d, value)
     return d
 
 

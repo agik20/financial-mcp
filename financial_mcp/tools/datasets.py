@@ -11,13 +11,24 @@ from typing import Any, Dict, Optional
 from mcp.server.fastmcp import FastMCP
 
 from financial_mcp.datasets.manager import DatasetManager, DatasetNotFound
-from financial_mcp.datasets.repository import CorruptLocaleError
+from financial_mcp.datasets.lifecycle import InvalidTransition
+from financial_mcp.datasets.repository import CorruptDatasetRowError
 from financial_mcp.datasets.models import Dataset, IngestionRecord
 from financial_mcp.es_client import dataset_alias, query_elasticsearch
+from financial_mcp.tools.capability_guard import (
+    metadata_corruption_payload,
+    structured_error_result,
+)
 
 
 def _manager() -> DatasetManager:
-    return DatasetManager()
+    # Share one repository connection per process, matching the other MCP
+    # dataset tools. Tests can inject an isolated manager through ``_inst``.
+    inst = getattr(_manager, "_inst", None)
+    if inst is not None:
+        return inst
+    _manager._inst = DatasetManager()  # type: ignore[attr-defined]
+    return _manager._inst  # type: ignore[attr-defined]
 
 
 def _to_json(obj) -> str:
@@ -107,7 +118,7 @@ def register_dataset_tools(mcp: FastMCP) -> None:
             JSON array of dataset summaries.
         """
         mgr = _manager()
-        datasets, locale_errors = mgr.list_datasets_with_errors(
+        datasets, metadata_errors = mgr.list_datasets_with_errors(
             include_deleted=include_deleted
         )
         payload: Dict[str, Any] = {
@@ -127,7 +138,7 @@ def register_dataset_tools(mcp: FastMCP) -> None:
                 for d in datasets
             ],
         }
-        if locale_errors:
+        if metadata_errors:
             # Phase 9.2: classify corrupt rows from the raw identity
             # projection (never reconstructed into a Dataset) so the
             # persisted columns travel with the error.
@@ -148,14 +159,15 @@ def register_dataset_tools(mcp: FastMCP) -> None:
                     ),
                     "status": identities.get(exc.dataset_id, {}).get("status"),
                     "locale": identities.get(exc.dataset_id, {}).get("locale"),
-                    "error": str(exc),
+                    "metadata_field": metadata_corruption_payload(exc)["metadata_field"],
+                    "error": metadata_corruption_payload(exc)["message"],
                 }
-                for exc in locale_errors
+                for exc in metadata_errors
             ]
         return _to_json(payload)
 
     @mcp.tool()
-    async def get_dataset_info(dataset_id: str) -> str:
+    async def get_dataset_info(dataset_id: str) -> Any:
         """Get full metadata for a dataset by its permanent ID.
 
         Args:
@@ -169,16 +181,12 @@ def register_dataset_tools(mcp: FastMCP) -> None:
         try:
             ds = mgr.get_dataset(dataset_id)
         except DatasetNotFound:
-            return _to_json({
+            return structured_error_result({
                 "error": f"dataset {dataset_id!r} not found",
                 "hint": "Use list_datasets to see available dataset IDs.",
             })
-        except CorruptLocaleError as exc:
-            return _to_json({
-                "error": str(exc),
-                "metadata_error": True,
-                "dataset_id": exc.dataset_id,
-            })
+        except CorruptDatasetRowError as exc:
+            return structured_error_result(metadata_corruption_payload(exc))
         return _to_json({
             "dataset": {
                 "dataset_id": ds.dataset_id,
@@ -206,7 +214,7 @@ def register_dataset_tools(mcp: FastMCP) -> None:
         })
 
     @mcp.tool()
-    async def get_dataset_capabilities(dataset_id: str) -> str:
+    async def get_dataset_capabilities(dataset_id: str) -> Any:
         """Get the capability profile for a dataset: which tools and
         prompts are supported, partially supported, or unsupported,
         and why.
@@ -221,15 +229,13 @@ def register_dataset_tools(mcp: FastMCP) -> None:
         try:
             ds = mgr.get_dataset(dataset_id)
         except DatasetNotFound:
-            return _to_json({"error": f"dataset {dataset_id!r} not found"})
-        except CorruptLocaleError as exc:
+            return structured_error_result({
+                "error": f"dataset {dataset_id!r} not found",
+            })
+        except CorruptDatasetRowError as exc:
             # Phase 9.2: corruption is a metadata error, not a missing
             # profile — never downgraded.
-            return _to_json({
-                "error": str(exc),
-                "metadata_error": True,
-                "dataset_id": exc.dataset_id,
-            })
+            return structured_error_result(metadata_corruption_payload(exc))
 
         if ds.capability_profile is None:
             return _to_json({
@@ -266,13 +272,11 @@ def register_dataset_tools(mcp: FastMCP) -> None:
             ds = mgr.get_dataset(dataset_id)
         except DatasetNotFound:
             return _to_json({"error": f"dataset {dataset_id!r} not found"})
-        except CorruptLocaleError as exc:
+        except CorruptDatasetRowError as exc:
             # Phase 9.2: metadata corruption must not mask the durable
             # history record — it is independent and still inspectable.
             return _to_json({
-                "error": str(exc),
-                "metadata_error": True,
-                "dataset_id": exc.dataset_id,
+                **metadata_corruption_payload(exc),
                 "records": [
                     {
                         "ingestion_id": r.ingestion_id,
@@ -355,16 +359,14 @@ def register_dataset_tools(mcp: FastMCP) -> None:
             changes["locale"] = locale
         try:
             ds = mgr.update_dataset(dataset_id, **changes)
-        except LookupError:
+        except DatasetNotFound:
             return _to_json({"error": f"dataset {dataset_id!r} not found"})
-        except CorruptLocaleError as exc:
+        except CorruptDatasetRowError as exc:
             # Phase 9.2: CorruptLocaleError is a ValueError but a corrupted
             # dataset must report a metadata error, never a validation
             # error that reads like an invalid argument.
             return _to_json({
-                "error": str(exc),
-                "metadata_error": True,
-                "dataset_id": exc.dataset_id,
+                **metadata_corruption_payload(exc),
             })
         except ValueError as exc:
             return _to_json({"error": str(exc)})
@@ -406,14 +408,12 @@ def register_dataset_tools(mcp: FastMCP) -> None:
             ds = mgr.get_dataset(dataset_id)
         except DatasetNotFound:
             return _to_json({"error": f"dataset {dataset_id!r} not found"})
-        except CorruptLocaleError as exc:
+        except CorruptDatasetRowError as exc:
             # Phase 9.2.1: corrupt persisted metadata is a metadata error,
             # never a missing profile.  Returned before any Elasticsearch
             # coverage query is issued — corrupt rows never reach ES.
             return _to_json({
-                "error": str(exc),
-                "metadata_error": True,
-                "dataset_id": exc.dataset_id,
+                **metadata_corruption_payload(exc),
             })
 
         if not ds.active_alias:
@@ -468,11 +468,9 @@ def register_dataset_tools(mcp: FastMCP) -> None:
         #    passing the live-ES signed_amount coverage measured above.
         try:
             cap = mgr.recompute_capabilities(ds.dataset_id, signed_coverage=signed_coverage)
-        except CorruptLocaleError as exc:
+        except CorruptDatasetRowError as exc:
             return _to_json({
-                "error": str(exc),
-                "metadata_error": True,
-                "dataset_id": exc.dataset_id,
+                **metadata_corruption_payload(exc),
             })
         except ValueError as e:
             return _to_json({"error": "no stored column_mapping", "message": str(e)})
@@ -501,19 +499,16 @@ def register_dataset_tools(mcp: FastMCP) -> None:
             ds = mgr.get_dataset(dataset_id)
         except DatasetNotFound:
             return _to_json({"error": f"dataset {dataset_id!r} not found"})
-        except CorruptLocaleError as exc:
+        except CorruptDatasetRowError as exc:
             # Phase 9.2: refuse to delete on corrupted metadata; the
             # durable ingestion history is preserved.
             return _to_json({
-                "error": str(exc),
-                "metadata_error": True,
-                "dataset_id": exc.dataset_id,
-                "hint": "Repair the stored locale (update_dataset "
-                        "locale=<supported tag>) before deleting.",
+                **metadata_corruption_payload(exc),
+                "hint": "Repair the corrupt dataset metadata before deleting.",
             })
         try:
             deleted = mgr.delete_dataset(dataset_id)
-        except Exception as exc:
+        except (ValueError, InvalidTransition) as exc:
             return _to_json({
                 "error": str(exc),
                 "hint": "Wait for the ingestion to finish or fail before deleting.",

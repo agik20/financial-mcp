@@ -25,15 +25,12 @@ REFERENCE_DATASETS = [
 ]
 
 
-def _decimal_default(obj) -> float:
-    """JSON serializer for Decimal monetary values (F-061).
-
-    A float is the correct wire form: it matches what json.load() returns
-    for the sub-unit values in the source CSVs, and the ES sub-unit
-    mapping (scaled_float) accepts it with full precision.
-    """
+def _decimal_default(obj) -> str:
+    """Preserve Decimal values exactly across JSON serialization."""
     if isinstance(obj, Decimal):
-        return float(obj)
+        if not obj.is_finite():
+            raise ValueError("non-finite monetary values cannot be serialized")
+        return str(obj)
     raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
 
 

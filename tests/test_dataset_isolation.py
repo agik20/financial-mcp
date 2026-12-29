@@ -9,9 +9,18 @@ from tests.dataset_fixture import persist_dataset_fixture
 import json
 
 import pytest
+from mcp.types import CallToolResult
 
 from financial_mcp.datasets.manager import DatasetManager
 from financial_mcp.datasets.models import DatasetStatus
+
+
+def _decode_tool_result(result):
+    if isinstance(result, CallToolResult):
+        assert result.isError is True
+        assert result.structuredContent is not None
+        return result.structuredContent
+    return json.loads(result)
 
 
 def _make_registry(tmp_path: str) -> DatasetManager:
@@ -65,7 +74,7 @@ class TestRequireDatasetEnforcement:
         cg._manager = lambda: _make_registry(str(tmp_path))
         try:
             fn = self._tool(tools, "get_all_transactions")
-            result = json.loads(await fn(""))
+            result = _decode_tool_result(await fn(""))
             assert result["error"] == "dataset_id_required"
             assert es_spied["count"] == 0
         finally:
@@ -82,7 +91,7 @@ class TestRequireDatasetEnforcement:
         cg._manager = lambda: _make_registry(str(tmp_path))
         try:
             fn = self._tool(tools, "query_transactions")
-            result = json.loads(await fn(QueryTransactionParams()))
+            result = _decode_tool_result(await fn(QueryTransactionParams()))
             assert result["error"] == "dataset_id_required"
             assert es_spied["count"] == 0
         finally:
@@ -99,7 +108,7 @@ class TestRequireDatasetEnforcement:
         cg._manager = lambda: _make_registry(str(tmp_path))
         try:
             fn = self._tool(tools, "get_spending_by_category")
-            result = json.loads(await fn(QueryTransactionParams()))
+            result = _decode_tool_result(await fn(QueryTransactionParams()))
             assert result["error"] == "dataset_id_required"
             assert es_spied["count"] == 0
         finally:
@@ -115,7 +124,7 @@ class TestRequireDatasetEnforcement:
         cg._manager = lambda: _make_registry(str(tmp_path))
         try:
             fn = self._tool(tools, "get_financial_summary")
-            result = json.loads(await fn(""))
+            result = _decode_tool_result(await fn(""))
             assert result["error"] == "dataset_id_required"
             assert es_spied["count"] == 0
         finally:
@@ -131,7 +140,7 @@ class TestRequireDatasetEnforcement:
         cg._manager = lambda: _make_registry(str(tmp_path))
         try:
             fn = self._tool(tools, "get_all_transactions")
-            result = json.loads(await fn("   "))
+            result = _decode_tool_result(await fn("   "))
             assert result["error"] == "dataset_id_required"
             assert es_spied["count"] == 0
         finally:
@@ -149,7 +158,7 @@ class TestRequireDatasetEnforcement:
         cg._manager = lambda: _make_registry(str(tmp_path))
         try:
             fn = self._tool(tools, "get_all_transactions")
-            result = json.loads(await fn("UPPERCASE_NOT_VALID"))
+            result = _decode_tool_result(await fn("UPPERCASE_NOT_VALID"))
             assert result["error"] == "invalid_dataset_id"
             assert es_spied["count"] == 0
         finally:
@@ -165,7 +174,7 @@ class TestRequireDatasetEnforcement:
         cg._manager = lambda: _make_registry(str(tmp_path))
         try:
             fn = self._tool(tools, "get_all_transactions")
-            result = json.loads(await fn("ds_nonexistent"))
+            result = _decode_tool_result(await fn("ds_nonexistent"))
             assert result["error"] == "dataset_not_found"
             assert es_spied["count"] == 0
         finally:
@@ -190,7 +199,7 @@ class TestRequireDatasetEnforcement:
         cg._manager = lambda: _make_registry(str(tmp_path))
         try:
             fn = self._tool(tools, "get_all_transactions")
-            result = json.loads(await fn(ds_id))
+            result = _decode_tool_result(await fn(ds_id))
             assert result["error"] == "dataset_not_found"
             assert es_spied["count"] == 0
         finally:
@@ -225,7 +234,7 @@ class TestRequireDatasetEnforcement:
         txn_mod.check_tool_capability = lambda did, tool: None
         try:
             fn = self._tool(tools, "get_all_transactions")
-            result = json.loads(await fn(ds.dataset_id))
+            result = _decode_tool_result(await fn(ds.dataset_id))
             assert "data" in result
             assert captured["alias"] == dataset_alias(ds.dataset_id)
         finally:
@@ -247,7 +256,7 @@ class TestRequireDatasetEnforcement:
         cg._manager = lambda: _make_registry(str(tmp_path))
         try:
             fn = self._tool(tools, "get_all_transactions")
-            result = json.loads(await fn(ds.dataset_id))
+            result = _decode_tool_result(await fn(ds.dataset_id))
             assert result["error"] == "dataset_not_active"
             assert result["status"] == "profiling"
             assert es_spied["count"] == 0
@@ -268,7 +277,7 @@ class TestRequireDatasetEnforcement:
         try:
             for tool_name in ("get_all_transactions", "get_financial_summary"):
                 fn = self._tool(tools, tool_name)
-                result = json.loads(await fn(""))
+                result = _decode_tool_result(await fn(""))
                 assert result["error"] == "dataset_id_required", (tool_name, result)
             assert es_spied["count"] == 0
         finally:

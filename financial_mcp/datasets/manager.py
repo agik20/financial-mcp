@@ -621,6 +621,9 @@ class DatasetManager:
     def reconcile_stuck_ingestions(
         self,
         resolve_alias_target: "Callable[[str], Optional[str]]",
+        *,
+        apply: bool = True,
+        dataset_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Detect and reconcile datasets stuck in INGESTING status.
 
@@ -669,11 +672,11 @@ class DatasetManager:
             one of ``"recovered"`` or ``"ambiguous"``.
 
             Phase 9.2: the registry listing isolates corrupt rows —
-            a dataset whose persisted locale fails validation is never
-            reconstructed (and therefore never mutates state).  It is
-            reported as an entry with ``action="skipped_corrupt"`` whose
-            ``detail`` states that the stored locale is corrupt and that
-            ingestion history was not inspected, so the open-record
+            a dataset whose persisted locale or capability profile fails
+            validation is never reconstructed (and therefore never mutates
+            state). It is reported as an entry with
+            ``action="skipped_corrupt"`` whose detail states metadata is
+            corrupt and ingestion history was not inspected, so the open-record
             state is unknown.  An I/O failure while reading a dataset's
             ingestion history (``sqlite3.Error`` or ``OSError``) produces
             the same read-only diagnostic with the note that history
@@ -681,25 +684,54 @@ class DatasetManager:
             datasets keep their prior behavior; corrupt rows are never
             written to.
         """
+        if not apply:
+            # Run the exact apply decision tree against an in-memory SQLite
+            # snapshot. This preserves meaningful predictions while making
+            # it impossible for this call to write to the source registry.
+            snapshot = sqlite3.connect(":memory:")
+            self.repo.conn.backup(snapshot)
+            snapshot.row_factory = sqlite3.Row
+            snapshot.execute("PRAGMA foreign_keys = ON")
+            shadow_repo = DatasetRepository.__new__(DatasetRepository)
+            shadow_repo.db_path = ":memory:"
+            shadow_repo.read_only = False
+            shadow_repo._conn = snapshot
+            shadow = DatasetManager(repo=shadow_repo)
+            try:
+                predicted = shadow.reconcile_stuck_ingestions(
+                    resolve_alias_target,
+                    apply=True,
+                    dataset_id=dataset_id,
+                )
+            finally:
+                shadow_repo.close()
+            return [
+                {**entry, "predicted": True, "predicted_action": entry["action"]}
+                for entry in predicted
+            ]
+
         from financial_mcp.datasets.models import DatasetStatus
         from financial_mcp.es_client import dataset_alias
 
         results: List[Dict[str, Any]] = []
         datasets, corrupt = self.repo._load_dataset_rows()
         for exc in corrupt:
+            if dataset_id is not None and exc.dataset_id != dataset_id:
+                continue
             results.append({
                 "dataset_id": exc.dataset_id,
                 "action": "skipped_corrupt",
                 "detail": (
-                    f"persisted locale for dataset {exc.dataset_id!r} is "
-                    f"invalid ({exc.reason}); dataset metadata was not "
+                    f"persisted metadata for dataset {exc.dataset_id!r} is "
+                    f"corrupt ({type(exc).__name__}); metadata was not "
                     "inspected and its ingestion history was not read; "
                     "the open-record state is unknown. Repair the stored "
-                    "locale (update_dataset locale=<supported tag>), "
-                    "then reconcile again."
+                    "metadata using its relevant repair path, then reconcile again."
                 ),
             })
         for ds in datasets:
+            if dataset_id is not None and ds.dataset_id != dataset_id:
+                continue
             # Phase 9.2.1: per-dataset ingestion-history read with a
             # narrow fault boundary.  Only I/O-level failures
             # (``sqlite3.Error``, ``OSError``) are isolated into the
@@ -1239,18 +1271,13 @@ class DatasetManager:
                 f"dataset {dataset_id!r} is {ds.status!r}, not INGESTING; "
                 "nothing to force-fail"
             )
-        ok = self.repo.conditional_fail(
-            dataset_id, from_status=DatasetStatus.INGESTING, reason=reason,
-        )
+        # Dataset transition and closing the latest in-progress attempt are
+        # one SQLite transaction, so a crash cannot leave half-applied state.
+        ok = self.repo.force_fail_ingestion(dataset_id, reason)
         if not ok:
             return False, (
                 f"dataset {dataset_id!r} changed state concurrently; "
                 "no write performed"
-            )
-        history = self.repo.ingestion_history(dataset_id)
-        if history and history[0].status == "in_progress":
-            self.repo.complete_ingestion(
-                history[0].ingestion_id, "failed", reason,
             )
         return True, f"dataset {dataset_id!r} force-failed from INGESTING"
 

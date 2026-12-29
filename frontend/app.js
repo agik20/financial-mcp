@@ -66,6 +66,7 @@
     invalid_content_length: "Panjang request unggahan tidak valid.",
     ingestion_failed: "Ingestion gagal. Periksa riwayat tersimpan.",
     sqlite_unavailable: "Registry SQLite tidak tersedia.",
+    dataset_metadata_corrupt: "Metadata satu atau lebih dataset mengalami korupsi.",
   };
   const messageLabels = {
     "Elasticsearch cluster reports red health.": "Klaster Elasticsearch melaporkan status merah.",
@@ -186,7 +187,7 @@
     $("#top-health").innerHTML = `<span class="dot ${health.status === "ok" ? "ok" : "warn"}"></span><span>${health.status === "ok" ? "Layanan normal" : "Perlu perhatian"}</span>`;
     $("#health-summary").className = statusClass(health.status);
     $("#health-summary").textContent = statusText(health.status);
-    const content = healthLine("Dashboard API", health.dashboard) + healthLine("Registry SQLite", health.sqlite) + healthLine("Elasticsearch", health.elasticsearch);
+    const content = healthLine("Dashboard API", health.dashboard) + healthLine("Registry SQLite", health.sqlite) + healthLine("Elasticsearch", health.elasticsearch) + healthLine(`Metadata dataset (${health.corrupt_dataset_count || 0} korup)`, health.metadata || { status: "ok" });
     $("#health-list").innerHTML = content;
     $("#system-health-list").innerHTML = content;
     $("#upload-limit").textContent = `Ukuran file maksimum: ${formatBytes(health.upload_max_bytes)}. File sementara dihapus setelah diproses.`;
