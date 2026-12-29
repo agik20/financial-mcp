@@ -22,7 +22,10 @@ from financial_mcp.datasets.repository import (
 )
 from financial_mcp.runtime import RuntimeHeartbeat
 from financial_mcp.tools.analytics import register_analytics_tools
-from financial_mcp.tools.capability_guard import check_prompt_capability
+from financial_mcp.tools.capability_guard import (
+    check_prompt_capability,
+    metadata_corruption_payload,
+)
 from financial_mcp.tools.datasets import register_dataset_tools
 from financial_mcp.tools.transactions import register_transaction_tools
 
@@ -54,13 +57,33 @@ def _prompt_capability_guard(
     try:
         return check_prompt_capability(dataset_id, prompt_name, month=month)
     except CorruptDatasetRowError as exc:
-        raise McpError(ErrorData(
-            code=-32603,
-            message=(
-                f"dataset metadata is corrupt for {exc.dataset_id!r}; "
-                "prompt generation was refused"
-            ),
-        )) from None
+        raise _prompt_metadata_error(exc) from None
+
+
+def _prompt_metadata_error(exc: CorruptDatasetRowError) -> McpError:
+    """Build a sanitized, machine-identifiable prompt metadata error.
+
+    FastMCP's prompt wrapper catches ``McpError`` and re-raises ``ValueError``
+    using only its text. Include the stable error code and safe field/cause
+    category in that text so the MCP client's protocol error remains
+    identifiable after that wrapper; keep the structured data for runtimes
+    that preserve it.
+    """
+    payload = metadata_corruption_payload(exc)
+    field = str(payload["metadata_field"])
+    safe_field = field.replace("_", " ")
+    if exc.reason.startswith("validation failed"):
+        safe_cause = "validation failed"
+    elif exc.reason.startswith("malformed JSON"):
+        safe_cause = "malformed JSON"
+    else:
+        safe_cause = "invalid stored value"
+    message = (
+        f"dataset_metadata_corrupt: {safe_field} for dataset "
+        f"{exc.dataset_id!r} is corrupt ({safe_cause}); "
+        "prompt generation was refused"
+    )
+    return McpError(ErrorData(code=-32603, message=message, data=payload))
 
 
 def _coverage_months(dataset_id: str) -> Optional[set]:
@@ -152,13 +175,7 @@ def monthly_report(month: str = "", *, dataset_id: str) -> str:
         try:
             _coverage = _coverage_months(dataset_id)
         except CorruptDatasetRowError as exc:
-            raise McpError(ErrorData(
-                code=-32603,
-                message=(
-                    f"dataset metadata is corrupt for {exc.dataset_id!r}; "
-                    "prompt generation was refused"
-                ),
-            )) from None
+            raise _prompt_metadata_error(exc) from None
         if _coverage is not None and month not in _coverage:
             if _coverage:
                 _coverage_detail = (

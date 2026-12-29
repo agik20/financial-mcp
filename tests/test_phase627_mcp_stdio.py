@@ -294,7 +294,9 @@ class TestStdioTransport:
                 await session.get_prompt(
                     "monthly_report", {"month": "2025-01", "dataset_id": bad_id},
                 )
-            pmsg = str(exc_info.value)
+            assert exc_info.value.error.code == -32603
+            pmsg = exc_info.value.error.message
+            assert "dataset_metadata_corrupt" in pmsg
             assert bad_id in pmsg
             assert "capability profile" in pmsg
             assert "Buatkan laporan" not in pmsg  # no fabricated prompt
@@ -334,16 +336,20 @@ class TestStdioTransport:
             assert r.isError
             msg = _tool_text(r)
             assert bad_id in msg
-            assert "validation failed" in msg
-            assert "capability profile" in msg
-            assert '"available_fields"' not in msg  # no fabricated profile JSON
-            assert "status" not in msg  # no per-tool capability payload
+            payload = r.structuredContent
+            assert payload is not None
+            assert payload["error"] == "dataset_metadata_corrupt"
+            assert payload["metadata_field"] == "capability_profile"
+            assert '"available_fields"' not in msg  # no persisted profile dump
+            assert "status" not in payload  # no per-tool capability payload
             _assert_no_leak(msg, root)
 
-            with pytest.raises(McpError):
+            with pytest.raises(McpError) as prompt_exc:
                 await session.get_prompt(
                     "monthly_report", {"month": "2025-01", "dataset_id": bad_id},
                 )
+            assert prompt_exc.value.error.code == -32603
+            assert "dataset_metadata_corrupt" in prompt_exc.value.error.message
 
             # Healthy dataset still works in the same session.
             r = await session.call_tool(
