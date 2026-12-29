@@ -5,9 +5,15 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   secret-scan:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -21,6 +27,10 @@ jobs:
     strategy:
       matrix:
         python-version: ["3.14"]
+    env:
+      FINANCIAL_MCP_ES_INTEGRATION: "0"
+      ES_HOST: "http://127.0.0.1:1"
+      ES_API_KEY: ""
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -29,8 +39,97 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - run: uv sync --locked --group dev
       - run: uv run python scripts/check_dependency_drift.py
-      - run: uv run python -m pytest tests/ -q
+      - name: Run unit tests
+        env:
+          FINANCIAL_MCP_DB_PATH: ${{ runner.temp }}/financial-mcp-unit-${{ github.run_id }}-${{ github.run_attempt }}/datasets.sqlite3
+        run: uv run python -m pytest tests/ -m "not integration" -q --junitxml=${RUNNER_TEMP}/unit-results.xml
       - run: uv run python -m mypy financial_mcp/
+      - name: Upload unit test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-results-python-${{ matrix.python-version }}
+          path: ${{ runner.temp }}/unit-results.xml
+          if-no-files-found: warn
+
+  elasticsearch-integration:
+    runs-on: ubuntu-latest
+    env:
+      FINANCIAL_MCP_ES_INTEGRATION: "1"
+      ES_HOST: "http://127.0.0.1:9200"
+      ES_API_KEY: ""
+      FINANCIAL_MCP_ES_CLUSTER_NAME: financial-mcp-ci-${{ github.run_id }}-${{ github.run_attempt }}
+    services:
+      elasticsearch:
+        image: docker.elastic.co/elasticsearch/elasticsearch:8.17.0
+        ports:
+          - 9200:9200
+        env:
+          discovery.type: single-node
+          xpack.security.enabled: "false"
+          ES_JAVA_OPTS: "-Xms512m -Xmx512m"
+          cluster.name: financial-mcp-ci-${{ github.run_id }}-${{ github.run_attempt }}
+        options: >-
+          --health-cmd="curl --fail --silent --show-error http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow&timeout=1s"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=18
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --locked --group dev
+      - name: Verify disposable cluster identity and exact server version
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --retry 18 --retry-delay 10 --retry-connrefused \
+            --silent --show-error \
+            http://127.0.0.1:9200/ > "${RUNNER_TEMP}/es-root.json"
+          python - <<'PY'
+          import json
+          import os
+
+          with open(os.environ["RUNNER_TEMP"] + "/es-root.json", "r", encoding="utf-8") as stream:
+              info = json.load(stream)
+
+          expected_name = os.environ["FINANCIAL_MCP_ES_CLUSTER_NAME"]
+          expected_version = "8.17.0"
+          assert info["cluster_name"] == expected_name, (
+              f"cluster name mismatch: expected {expected_name!r}, "
+              f"got {info.get('cluster_name')!r}"
+          )
+          assert info["version"]["number"] == expected_version, (
+              f"server version mismatch: expected {expected_version!r}, "
+              f"got {info['version'].get('number')!r}"
+          )
+          assert info.get("cluster_uuid"), "cluster UUID is missing"
+          print(
+              "Elasticsearch CI identity:",
+              f"cluster_name={info['cluster_name']}",
+              f"cluster_uuid={info['cluster_uuid']}",
+              f"server_version={info['version']['number']}",
+          )
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as stream:
+              stream.write(
+                  "FINANCIAL_MCP_ES_CLUSTER_UUID="
+                  + info["cluster_uuid"]
+                  + "\n"
+              )
+          PY
+      - name: Run real Elasticsearch integration tests
+        env:
+          FINANCIAL_MCP_DB_PATH: ${{ runner.temp }}/financial-mcp-es-${{ github.run_id }}-${{ github.run_attempt }}/datasets.sqlite3
+        run: uv run python -m pytest tests/test_dashboard_es_e2e.py -m integration -q --junitxml=${RUNNER_TEMP}/elasticsearch-integration-results.xml
+      - name: Upload Elasticsearch integration test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: elasticsearch-integration-results-8.17.0
+          path: ${{ runner.temp }}/elasticsearch-integration-results.xml
+          if-no-files-found: warn
 
   clean-install:
     runs-on: ubuntu-latest

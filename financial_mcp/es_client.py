@@ -1,6 +1,7 @@
 
 import json
 import logging
+import os
 import uuid
 from contextlib import asynccontextmanager
 from datetime import date
@@ -14,6 +15,11 @@ import re as _re
 import time as _time
 
 from financial_mcp.config import ES_API_KEY, ES_HOST, ES_INDEX
+from financial_mcp.es_integration import (
+    ElasticsearchIntegrationConfigError,
+    integration_identity_for_client,
+    verify_cluster_identity,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -839,6 +845,14 @@ def create_es_client() -> Optional[Elasticsearch]:
     operations can have ambiguous outcomes; ingestion owns their recovery
     decisions. Read-only async query calls use bounded retries below.
     """
+    integration_identity = integration_identity_for_client(
+        endpoint=ES_HOST,
+        api_key=ES_API_KEY,
+        integration_requested=(
+            os.getenv("FINANCIAL_MCP_ES_INTEGRATION") == "1"
+        ),
+    )
+
     client = None
 
     try:
@@ -859,13 +873,37 @@ def create_es_client() -> Optional[Elasticsearch]:
             )
 
         _install_exact_decimal_serializers(client)
-        if not client.ping():
+        if integration_identity is not None:
+            expected_cluster_name, expected_cluster_uuid, expected_version = (
+                integration_identity
+            )
+            verify_cluster_identity(
+                client.info(),
+                expected_cluster_name=expected_cluster_name,
+                expected_cluster_uuid=expected_cluster_uuid,
+                expected_version=expected_version,
+            )
+        elif not client.ping():
             raise ConnectionError("Could not connect to Elasticsearch")
 
         logger.info("Elasticsearch connection successful")
         return client
 
+    except ElasticsearchIntegrationConfigError:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                logger.warning("Failed to close Elasticsearch client")
+        raise
     except Exception as exc:
+        if integration_identity is not None:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    logger.warning("Failed to close Elasticsearch client")
+            raise
         logger.error(
             "Elasticsearch connection failed (%s)",
             type(exc).__name__,
@@ -885,7 +923,18 @@ def create_es_client() -> Optional[Elasticsearch]:
 # ---------------------------------------------------------------------------
 
 @asynccontextmanager
-async def get_async_es_client() -> AsyncGenerator[AsyncElasticsearch, None]:
+async def get_async_es_client(
+    *,
+    require_integration: bool = False,
+) -> AsyncGenerator[AsyncElasticsearch, None]:
+    integration_identity = integration_identity_for_client(
+        endpoint=ES_HOST,
+        api_key=ES_API_KEY,
+        integration_requested=(
+            require_integration
+            or os.getenv("FINANCIAL_MCP_ES_INTEGRATION") == "1"
+        ),
+    )
     options: Dict[str, Any] = {
         "hosts": [ES_HOST],
         "request_timeout": 10,
@@ -897,8 +946,27 @@ async def get_async_es_client() -> AsyncGenerator[AsyncElasticsearch, None]:
     client = AsyncElasticsearch(**options)
 
     try:
+        if integration_identity is not None:
+            expected_cluster_name, expected_cluster_uuid, expected_version = (
+                integration_identity
+            )
+            verify_cluster_identity(
+                await client.info(),
+                expected_cluster_name=expected_cluster_name,
+                expected_cluster_uuid=expected_cluster_uuid,
+                expected_version=expected_version,
+            )
         yield client
-    finally:
+    except BaseException as operation_error:
+        try:
+            await client.close()
+        except BaseException as close_error:
+            logger.exception(
+                "Failed to close Elasticsearch client after operation failed",
+            )
+            raise operation_error from close_error
+        raise
+    else:
         await client.close()
 
 

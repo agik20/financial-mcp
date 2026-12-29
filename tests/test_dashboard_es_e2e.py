@@ -1,21 +1,26 @@
-"""Real Elasticsearch end-to-end acceptance test for the dashboard.
+"""Real Elasticsearch end-to-end acceptance tests for the dashboard.
 
-Skipped automatically when no Elasticsearch node is reachable at ES_HOST
-(default http://localhost:9200). Cleanup deletes only the physical indices
-this test explicitly recorded as owned; pre-existing indices and indices
-created concurrently by other processes are left untouched.
+These tests are opt-in and run only in the dedicated disposable CI job.
+Cleanup deletes only exact physical indices this test explicitly recorded
+as owned; concurrent or pre-existing indices are left untouched.
 """
 
+import logging
 import time
-import urllib.request
 from pathlib import Path
 
 import pytest
+from elasticsearch import Elasticsearch
 from fastapi.testclient import TestClient
 
-from financial_mcp.config import ES_HOST, dataset_alias_name
+from financial_mcp.config import dataset_alias_name
 from financial_mcp.dashboard.app import create_app
 from financial_mcp.datasets.manager import DatasetManager
+from financial_mcp.es_integration import (
+    ElasticsearchIntegrationConfigError,
+    require_integration_environment,
+    verify_cluster_identity,
+)
 from financial_mcp.es_client import create_es_client
 
 CSV_CONTENT = (
@@ -29,15 +34,7 @@ AMBIGUOUS_CSV = (
     "2026-02-03,Coffee,5000,Food\n"
 )
 
-
-def _es_or_skip() -> None:
-    try:
-        with urllib.request.urlopen(
-            f"{ES_HOST.rstrip('/')}/_cluster/health", timeout=3,
-        ):
-            return
-    except Exception as exc:  # noqa: BLE001
-        pytest.skip(f"Elasticsearch not reachable at {ES_HOST}: {exc}")
+logger = logging.getLogger(__name__)
 
 
 def _poll_operation(client: TestClient, operation_id: str) -> dict:
@@ -54,18 +51,79 @@ def _poll_operation(client: TestClient, operation_id: str) -> dict:
 def _delete_owned_indices(client, owned: set[str]) -> None:
     """Delete only indices this test recorded as its own."""
     for name in sorted(owned):
+        if not name or name.startswith("_") or any(c in name for c in "*?[]"):
+            raise ElasticsearchIntegrationConfigError(
+                f"refusing to delete invalid physical index name {name!r}",
+            )
+        if not name.startswith("financial-"):
+            raise ElasticsearchIntegrationConfigError(
+                f"refusing to delete unowned index name {name!r}",
+            )
         try:
-            client.indices.delete(index=name, ignore_unavailable=True)
-        except Exception:  # noqa: BLE001
-            pass
+            exists = bool(client.indices.exists(index=name))
+        except Exception as exc:
+            raise RuntimeError(
+                f"failed to verify ownership before deleting {name}",
+            ) from exc
+        if not exists:
+            continue
+        try:
+            client.indices.delete(index=name, ignore_unavailable=False)
+        except Exception as exc:
+            raise RuntimeError(f"failed to delete owned index {name}") from exc
+
+
+def _cleanup_and_close_es_client(client) -> None:
+    cleanup_error = None
+    try:
+        _delete_owned_indices(client, getattr(client, "owned_indices", set()))
+    except BaseException as exc:
+        cleanup_error = exc
+        raise
+    finally:
+        try:
+            client.close()
+        except Exception:
+            if cleanup_error is None:
+                raise
+            logger.exception(
+                "Failed to close Elasticsearch client after index cleanup failed",
+            )
 
 
 @pytest.fixture
 def es_client():
-    _es_or_skip()
-    client = create_es_client()
-    if client is None:
-        pytest.skip(f"Elasticsearch client unavailable for {ES_HOST}")
+    endpoint, cluster_name, cluster_uuid, server_version = (
+        require_integration_environment()
+    )
+    client = Elasticsearch(
+        hosts=[endpoint],
+        request_timeout=10,
+        max_retries=0,
+        retry_on_timeout=False,
+    )
+    try:
+        info = verify_cluster_identity(
+            client.info(),
+            expected_cluster_name=cluster_name,
+            expected_cluster_uuid=cluster_uuid,
+            expected_version=server_version,
+        )
+    except BaseException as verification_error:
+        try:
+            client.close()
+        except BaseException as close_error:
+            logger.exception(
+                "Failed to close Elasticsearch client after identity verification failed",
+            )
+            raise verification_error from close_error
+        raise
+    print(
+        "Elasticsearch integration identity:",
+        f"cluster_name={info['cluster_name']}",
+        f"cluster_uuid={info['cluster_uuid']}",
+        f"server_version={info['server_version']}",
+    )
     # Ownership is tracked explicitly per test via ``es_client.owned_indices``.
     # We never derive "what to delete" from a before/after cluster snapshot:
     # another process may create financial-* indices concurrently, and a
@@ -74,8 +132,7 @@ def es_client():
     try:
         yield client
     finally:
-        _delete_owned_indices(client, getattr(client, "owned_indices", set()))
-        client.close()
+        _cleanup_and_close_es_client(client)
 
 
 def _dashboard_client(tmp_path: Path, monkeypatch):
@@ -120,6 +177,7 @@ def _record_owned_index(es, dataset_id: str, target: str) -> None:
     es.owned_indices.add(target)
 
 
+@pytest.mark.integration
 def test_dashboard_ingests_csv_into_real_elasticsearch(tmp_path, monkeypatch, es_client):
     es = es_client
     client, dataset_id, db_path = _dashboard_client(tmp_path, monkeypatch)
@@ -161,6 +219,16 @@ def test_dashboard_ingests_csv_into_real_elasticsearch(tmp_path, monkeypatch, es
         assert len(docs) == 2
         assert {doc["description"] for doc in docs} == {"Coffee", "Salary"}
         assert {doc["amount"] for doc in docs} == {5000, 20000000}
+        aggregated = es.search(
+            index=target,
+            body={
+                "size": 0,
+                "aggs": {
+                    "amount_total": {"sum": {"field": "amount"}},
+                },
+            },
+        )
+        assert aggregated["aggregations"]["amount_total"]["value"] == 20000000 + 5000
 
         catalog = client.get("/api/elasticsearch/indices")
         assert catalog.status_code == 200, catalog.text
@@ -181,6 +249,7 @@ def test_dashboard_ingests_csv_into_real_elasticsearch(tmp_path, monkeypatch, es
         manager.repo.close()
 
 
+@pytest.mark.integration
 def test_dashboard_reports_mapping_required_for_ambiguous_csv(tmp_path, monkeypatch, es_client):
     es = es_client
     client, dataset_id, _db_path = _dashboard_client(tmp_path, monkeypatch)
@@ -210,6 +279,9 @@ class _FakeIndices:
         self.deleted.append(index)
         self.existing.discard(index)
 
+    def exists(self, index):
+        return index in self.existing
+
 
 class _FakeES:
     def __init__(self):
@@ -235,3 +307,129 @@ def test_cleanup_deletes_only_owned_indices_not_concurrent_ones():
 
     assert es.indices.deleted == ["financial-ds_owned-20260101-000000"]
     assert "financial-ds_concurrent-20260101-000000" in es.indices.existing
+
+
+@pytest.mark.parametrize(
+    "owned",
+    [
+        {"financial-*"},
+        {"unowned-index"},
+    ],
+)
+def test_cleanup_rejects_wildcards_and_unowned_names(owned):
+    es = _FakeES()
+    with pytest.raises(ElasticsearchIntegrationConfigError):
+        _delete_owned_indices(es, owned)
+
+
+def test_cleanup_surfaces_delete_errors():
+    class DeleteFailureIndices(_FakeIndices):
+        def delete(self, index, ignore_unavailable=False):
+            raise RuntimeError("delete failed")
+
+    es = _FakeES()
+    es.indices = DeleteFailureIndices()
+    es.indices.existing = {"financial-ds_owned-20260101-000000"}
+
+    with pytest.raises(RuntimeError, match="failed to delete owned index"):
+        _delete_owned_indices(
+            es,
+            {"financial-ds_owned-20260101-000000"},
+        )
+
+
+def test_cleanup_surfaces_ownership_verification_errors():
+    class ExistsFailureIndices(_FakeIndices):
+        def exists(self, index):
+            raise RuntimeError("exists failed")
+
+    es = _FakeES()
+    es.indices = ExistsFailureIndices()
+    with pytest.raises(RuntimeError, match="failed to verify ownership"):
+        _delete_owned_indices(
+            es,
+            {"financial-ds_owned-20260101-000000"},
+        )
+    assert es.indices.deleted == []
+
+
+def test_cleanup_failure_still_closes_client(monkeypatch):
+    es = _FakeES()
+
+    def fail_cleanup(_client, _owned):
+        raise RuntimeError("cleanup failed")
+
+    monkeypatch.setitem(
+        _cleanup_and_close_es_client.__globals__,
+        "_delete_owned_indices",
+        fail_cleanup,
+    )
+
+    with pytest.raises(RuntimeError, match="cleanup failed"):
+        _cleanup_and_close_es_client(es)
+    assert es.closed
+
+
+def test_cleanup_failure_remains_primary_if_client_close_also_fails(
+    monkeypatch,
+    caplog,
+):
+    es = _FakeES()
+    close_attempted = []
+
+    def fail_cleanup(_client, _owned):
+        raise RuntimeError("cleanup failed")
+
+    def fail_close():
+        close_attempted.append(True)
+        raise OSError("close failed")
+
+    monkeypatch.setitem(
+        _cleanup_and_close_es_client.__globals__,
+        "_delete_owned_indices",
+        fail_cleanup,
+    )
+    monkeypatch.setattr(es, "close", fail_close)
+
+    with pytest.raises(RuntimeError, match="cleanup failed"):
+        _cleanup_and_close_es_client(es)
+    assert close_attempted
+    assert "Failed to close Elasticsearch client after index cleanup failed" in caplog.text
+    assert "close failed" in caplog.text
+
+
+def test_fixture_preserves_identity_failure_if_client_close_fails(monkeypatch):
+    class CloseFailure(RuntimeError):
+        pass
+
+    class FakeClient:
+        closed = False
+
+        def info(self):
+            return {
+                "cluster_name": "wrong-cluster",
+                "cluster_uuid": "uuid-1",
+                "version": {"number": "8.17.0"},
+            }
+
+        def close(self):
+            self.closed = True
+            raise CloseFailure("close failed")
+
+    client = FakeClient()
+    fixture_globals = es_client.__wrapped__.__globals__
+    monkeypatch.setitem(
+        fixture_globals,
+        "require_integration_environment",
+        lambda: ("http://127.0.0.1:9200", "ci-cluster", "uuid-1", "8.17.0"),
+    )
+    monkeypatch.setitem(fixture_globals, "Elasticsearch", lambda **_kwargs: client)
+
+    with pytest.raises(
+        ElasticsearchIntegrationConfigError,
+        match="cluster name mismatch",
+    ) as raised:
+        next(es_client.__wrapped__())
+
+    assert client.closed
+    assert isinstance(raised.value.__cause__, CloseFailure)

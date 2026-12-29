@@ -160,7 +160,7 @@ def test_es_sync_client_installs_exact_decimal_serializers():
         _install_exact_decimal_serializers,
     )
 
-    client = Elasticsearch("http://localhost:9200")
+    client = Elasticsearch("http://127.0.0.1:1")
     try:
         _install_exact_decimal_serializers(client)
         serializers = client.transport.serializers.serializers

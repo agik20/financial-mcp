@@ -466,7 +466,7 @@ class TestAsyncEsClient:
 
     async def test_async_elasticsearch_constructs(self):
         """Proves aiohttp is available: construction raises ValueError if not."""
-        client = AsyncElasticsearch(hosts=["http://localhost:9200"])
+        client = AsyncElasticsearch(hosts=["http://127.0.0.1:1"])
         assert isinstance(client, AsyncElasticsearch)
         await client.close()
 
