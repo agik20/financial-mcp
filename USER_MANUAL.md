@@ -21,24 +21,59 @@ Copy-Item .env.example .env
 ```
 
 The SQLite registry defaults to a per-user application data directory:
-`%LOCALAPPDATA%\FinancialMCP\datasets.sqlite3` on Windows,
+`%LOCALAPPDATA%\FinancialMCP\datasets.sqlite3` on Windows (or
+`~\AppData\Local\FinancialMCP\datasets.sqlite3` if `LOCALAPPDATA` is unset),
 `~/Library/Application Support/financial-mcp/datasets.sqlite3` on macOS,
 and `$XDG_DATA_HOME/financial-mcp/datasets.sqlite3` (or
 `~/.local/share/financial-mcp/datasets.sqlite3`) on other POSIX systems.
-Set `FINANCIAL_MCP_DB_PATH` to override the default (relative paths resolve
-against the current working directory); an explicit `db_path` argument
-always wins over the environment. The database is created when the
-application first needs the registry. If a legacy repository-root
-`datasets.sqlite3` exists while the default database does not, startup
-refuses to create an empty registry and asks you to migrate it explicitly:
+The path precedence is: an explicit `db_path` constructor argument, then
+`FINANCIAL_MCP_DB_PATH`, then the platform default. Relative
+`FINANCIAL_MCP_DB_PATH` values resolve against the current working directory.
+For example, in PowerShell:
 
 ```powershell
-python scripts/migrate_legacy_db.py --discover
-python scripts/migrate_legacy_db.py --migrate
+$env:FINANCIAL_MCP_DB_PATH = "D:\FinancialData\datasets.sqlite3"
 ```
 
-Keep the registry private and backed up with the care appropriate for
-financial metadata.
+The database and missing parent directories are created when the application
+first initializes the registry for writing; path resolution alone does not
+create them.
+
+When using the platform default, if a repository-root legacy
+`datasets.sqlite3` exists but the per-user default does not, startup refuses
+to silently create a new empty registry. Use the migration utility or
+explicitly point `FINANCIAL_MCP_DB_PATH` at the legacy database. If both the
+legacy file and the platform-default database exist, the platform-default
+database is used; the files are not merged and the legacy file is not
+overwritten. An explicitly configured path is used as selected and is not
+automatically merged with another registry.
+
+Before migration, stop application processes that may write to the registry
+and make an independent, verified backup using a SQLite backup method
+appropriate to the source schema. The included `copy_registry_snapshot.py`
+utility in section 2.1 accepts only the current schema version; it is not a
+backup procedure for older schemas. First inspect the discovered source and
+target:
+
+```powershell
+uv run python scripts/migrate_legacy_db.py --discover
+```
+
+If the paths are correct and the target does not already exist, copy and
+verify the legacy registry:
+
+```powershell
+uv run python scripts/migrate_legacy_db.py --migrate
+```
+
+The utility copies with SQLite's backup API to a temporary file, verifies
+integrity, schema version, and registry table contents, then publishes the
+copy at the target. It leaves the source untouched. If the target already
+exists, migration refuses to overwrite it; it does not merge registries.
+On a reported migration failure, retain both source and backup, inspect the
+reported paths and error, and do not point the application at an unverified
+partial copy. Keep the registry private and backed up with the care
+appropriate for financial metadata.
 
 ## 2. Configure Elasticsearch
 
@@ -87,12 +122,41 @@ and do not form one atomic cross-system backup.
 
 ## 2.2 Stuck ingestion recovery
 
-Inspection is read-only and does not chain into apply:
+Inspection is read-only, opens the existing registry in SQLite read-only mode,
+and does not chain into apply. It will not create a missing registry, migrate
+the schema, or fall back to a writable connection. The registry must have the
+schema version supported by this application. Inspection also refuses a
+database whose SQLite header indicates WAL journal mode, before opening it
+through SQLite: opening a WAL database may create or alter `-wal`/`-shm`
+sidecars, which inspection must avoid.
+
+Inspection requires a quiescent rollback-journal registry. Stop the MCP
+server, dashboard, and any other process that may write to the registry. If
+the registry requires maintenance, first create and verify a separate backup
+with a SQLite backup method suitable for its schema; do not delete, checkpoint,
+or manually change journal sidecars as an inspection workaround. The included
+`copy_registry_snapshot.py` backup command in section 2.1 requires the current
+schema version. Point inspection at an existing, verified rollback-journal
+copy when appropriate:
 
 ```powershell
 uv run python scripts/reconcile_ingestions.py
 uv run python scripts/reconcile_ingestions.py --dataset-id ds_a1b2c3d4
 ```
+
+For example, set the path for the current PowerShell session before running
+inspection:
+
+```powershell
+$env:FINANCIAL_MCP_DB_PATH = "D:\FinancialData\verified-registry.sqlite3"
+uv run python scripts/reconcile_ingestions.py
+```
+
+Header validation and the later SQLite read-only open are separate operations.
+They do not coordinate with external processes; a concurrent writer or
+filesystem change between those operations is a TOCTOU limitation. Stop
+writers and avoid concurrent external changes. Read-only mode is not a
+guarantee against arbitrary concurrent filesystem activity.
 
 Apply the automated decision tree only after reviewing inspection output:
 
@@ -109,11 +173,16 @@ uv run python scripts/reconcile_ingestions.py --force-fail `
   --reason "verified first-ingestion failure" --acknowledge-absent
 ```
 
-The command refuses uncertain or errored alias inspection, aliases pointing to
-staging or unrelated indexes, and datasets outside `INGESTING`. It never deletes
-Elasticsearch indexes. SQLite and Elasticsearch do not provide a distributed
-transaction; alias state can still change outside this process after its final
-check, so stop competing writers before supervised recovery.
+Apply and force-fail are explicit mutation modes. Apply takes the
+host-local alias transition lock, requires a resolved alias, and rechecks its
+state before applying the automated recovery decision. Force-fail additionally
+requires exact dataset ID confirmation and a non-empty reason; absent alias
+state requires `--acknowledge-absent`. Both modes refuse uncertain/error alias
+state, staging or unrelated alias targets, invalid dataset state, and
+corrupted dataset metadata. These safeguards do not coordinate other hosts or
+external alias writers. Neither mode deletes Elasticsearch indexes.
+SQLite and Elasticsearch do not provide a distributed transaction; stop
+competing writers before supervised recovery.
 
 ## 3. Configure Claude Desktop on Windows
 
@@ -191,16 +260,26 @@ The tool returns a generated ID such as `ds_a1b2c3d4e5f67890`. Use that exact ID
 
 `locale` (optional) selects the monetary separator convention for ingestion: `"id_ID"` (dot thousands, comma decimal) or `"en_US"` (comma thousands, dot decimal). Omitted/`null` preserves legacy parsing. The persisted value is authoritative for every future ingestion run and is never inferred from currency. An unsupported value is rejected. The dashboard API accepts and returns `locale`, but the dashboard frontend does not yet expose locale configuration; locale can be set through the MCP tools or the API. A dataset row whose persisted `locale` is corrupt is reported as a metadata error (isolated from healthy datasets in listings) and is never silently coerced to legacy parsing.
 
+Malformed or unsupported persisted dataset metadata, including `locale`,
+`column_mapping`, `value_type_hints`, and `capability_profile`, is reported as
+field-specific corruption. A corrupt row is isolated from healthy dataset
+listing results; its stored values are not substituted with defaults or
+returned as a healthy dataset. API/MCP diagnostics identify the dataset and
+field without returning the corrupt stored value.
+
 Changing a dataset locale applies to future ingestion only; it does not rewrite
 already indexed Elasticsearch documents. Historical separator ambiguity under
 legacy parsing cannot be inferred retroactively from stored normalized values.
 If source amounts may have been parsed with the wrong convention, preserve the
 source CSV, choose the correct locale, and plan a controlled re-ingestion into
 the dataset's staging workflow. Whole-unit amounts use Decimal `HALF_UP`
-rounding; `allow_subunit` preserves up to two decimal places, matching the
-Elasticsearch `scaled_float` factor of 100. More precise values are rejected
-before indexing instead of silently rounded by the mapping. Decimal values are
-serialized as exact numeric JSON tokens on the Elasticsearch bulk path.
+rounding. Monetary values are parsed and converted as `Decimal`; for
+`allow_subunit` datasets the Elasticsearch mapping uses `scaled_float` with a
+scaling factor of 100. Persisted monetary values support at most two
+fractional digits. Values with more than two fractional digits are rejected
+before indexing rather than silently rounded by the mapping. Decimal values
+are serialized as exact numeric JSON tokens on the Elasticsearch bulk path;
+this is not arbitrary-precision support end-to-end.
 
 Use `list_datasets` to find IDs. Use `get_dataset_info` to inspect a dataset's status, active index/alias, mapping, and stored capability profile.
 
@@ -367,6 +446,14 @@ An unambiguous failure before an alias switch is recorded as failed; an existing
 
 ## 13. Tests and project files
 
+The project declares Python support as `>=3.11`. GitHub Actions is configured
+to run non-integration tests and clean-install/package smoke checks on Python
+3.11, 3.12, 3.13, and 3.14. Mypy and dependency-drift checks run on Python
+3.14; the disposable Elasticsearch integration job also runs only on Python
+3.14. This declared range and CI configuration are not, by themselves,
+evidence that a hosted run has passed. Current local test evidence is Python
+3.12.3 and 3.14; Python 3.11 and 3.13 still require hosted CI evidence.
+
 From the project root, run:
 
 ```powershell
@@ -375,6 +462,6 @@ uv run python -m pytest tests/ -q
 uv run python -m mypy financial_mcp/
 ```
 
-CI runs the tests and mypy on Python 3.14 and performs a Gitleaks scan. No separate lint tool is configured in the project.
+No separate lint tool is configured in the project. CI also performs a Gitleaks scan.
 
 See the [README](README.md) for the product overview, [CHANGELOG](CHANGELOG.md) for public milestones, and [LICENSE](LICENSE) for licensing terms.

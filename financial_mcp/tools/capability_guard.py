@@ -13,10 +13,7 @@ from mcp.types import CallToolResult, TextContent
 
 from financial_mcp.datasets.manager import DatasetManager, DatasetNotFound
 from financial_mcp.datasets.models import Dataset, DatasetStatus
-from financial_mcp.datasets.repository import (
-    CorruptDatasetRowError,
-    CorruptLocaleError,
-)
+from financial_mcp.datasets.repository import CorruptDatasetRowError
 from financial_mcp.es_client import DATASET_ID_RE
 
 __all__ = [
@@ -66,8 +63,7 @@ def metadata_corruption_payload(exc: CorruptDatasetRowError) -> Dict[str, Any]:
         "error": "dataset_metadata_corrupt",
         "metadata_error": True,
         "dataset_id": exc.dataset_id,
-        "metadata_field": "locale" if isinstance(exc, CorruptLocaleError)
-        else "capability_profile",
+        "metadata_field": exc.metadata_field,
         "message": f"Dataset {exc.dataset_id!r} has corrupt metadata and cannot be queried.",
     }
 

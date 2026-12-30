@@ -145,7 +145,7 @@ uv run python -m pytest tests/ -q
 uv run python -m mypy financial_mcp/
 ```
 
-GitHub Actions runs tests and mypy on Python 3.14 and includes a Gitleaks secret scan. The repository does not currently configure a separate lint job.
+The candidate GitHub Actions workflow is configured to run non-integration tests and clean-install/package smoke checks on Python 3.11, 3.12, 3.13, and 3.14. Mypy and dependency-drift checks run on Python 3.14. Elasticsearch integration tests run in a separate job on Python 3.14, and Gitleaks secret scanning runs in its own job. This describes the configured matrix, not completed hosted CI evidence for every version in this candidate. The repository does not currently configure a separate lint job.
 
 ## Known limitations
 

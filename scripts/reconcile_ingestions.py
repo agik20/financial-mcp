@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 from dataclasses import asdict, dataclass
 from enum import Enum
@@ -22,11 +23,133 @@ if str(_REPO_ROOT) not in sys.path:
 
 from elasticsearch.exceptions import NotFoundError  # noqa: E402
 
+from financial_mcp.datasets.db_path import (  # noqa: E402
+    LegacyDatabaseFoundError,
+    resolve_or_raise,
+)
 from financial_mcp.datasets.manager import DatasetManager, DatasetNotFound  # noqa: E402
 from financial_mcp.datasets.models import DatasetStatus  # noqa: E402
 from financial_mcp.es_client import DATASET_ID_RE, create_es_client, dataset_alias  # noqa: E402
 from financial_mcp.ingest import _alias_transition_lock  # noqa: E402
-from financial_mcp.datasets.repository import CorruptDatasetRowError  # noqa: E402
+from financial_mcp.datasets.repository import (  # noqa: E402
+    SCHEMA_VERSION,
+    CorruptDatasetRowError,
+)
+
+
+class RegistryInspectionError(RuntimeError):
+    """Raised when a registry cannot be inspected without writing to it."""
+
+
+def _require_rollback_journal_header(registry_path: Path) -> None:
+    try:
+        with registry_path.open("rb") as registry_file:
+            header = registry_file.read(100)
+    except OSError as exc:
+        raise RegistryInspectionError(
+            f"could not read SQLite header at {registry_path}: {exc}. "
+            "Check the registry file read permissions."
+        ) from exc
+
+    if len(header) < 100 or header[:16] != b"SQLite format 3\x00":
+        raise RegistryInspectionError(
+            f"registry is not a valid SQLite database file: {registry_path}. "
+            "Inspection did not open or modify it."
+        )
+
+    page_size = int.from_bytes(header[16:18], "big")
+    if page_size == 1:
+        page_size = 65536
+    if (
+        page_size < 512
+        or page_size > 65536
+        or page_size & (page_size - 1)
+    ):
+        raise RegistryInspectionError(
+            f"registry has an unsupported SQLite page size at {registry_path}. "
+            "Inspection did not open or modify it."
+        )
+
+    journal_versions = header[18:20]
+    if journal_versions == b"\x02\x02":
+        raise RegistryInspectionError(
+            f"registry uses SQLite WAL journal mode: {registry_path}. "
+            "Inspection refuses to open it because SQLite may create or "
+            "change -wal/-shm sidecars. Stop writers and use an approved "
+            "maintenance procedure before retrying."
+        )
+    if journal_versions != b"\x01\x01":
+        raise RegistryInspectionError(
+            f"registry has unsupported SQLite read/write format versions "
+            f"{journal_versions[0]}/{journal_versions[1]} at {registry_path}. "
+            "Inspection did not open or modify it."
+        )
+
+
+def _open_inspection_manager() -> DatasetManager:
+    try:
+        db_path = resolve_or_raise()
+    except LegacyDatabaseFoundError as exc:
+        raise RegistryInspectionError(str(exc)) from exc
+
+    registry_path = Path(db_path)
+    if not registry_path.is_file():
+        raise RegistryInspectionError(
+            f"registry database does not exist: {registry_path}. "
+            "Inspection is read-only and will not create it. Initialize the "
+            "registry with the application or set FINANCIAL_MCP_DB_PATH to "
+            "an existing database."
+        )
+
+    _require_rollback_journal_header(registry_path)
+
+    try:
+        manager = DatasetManager(db_path=db_path, read_only=True)
+    except (OSError, sqlite3.Error) as exc:
+        raise RegistryInspectionError(
+            f"could not open registry read-only at {registry_path}: {exc}. "
+            "Check the database and parent-directory read permissions; no "
+            "writable fallback was attempted."
+        ) from exc
+
+    try:
+        row = manager.repo.conn.execute(
+            "SELECT value FROM _meta WHERE key='schema_version'"
+        ).fetchone()
+        if row is None:
+            raise RegistryInspectionError(
+                f"registry schema metadata is missing at {registry_path}; "
+                "inspection cannot safely continue. Back up the database and "
+                "use a supported migration before retrying."
+            )
+        try:
+            schema_version = int(row[0])
+        except (TypeError, ValueError) as exc:
+            raise RegistryInspectionError(
+                f"registry schema version is invalid at {registry_path}; "
+                "inspection cannot safely continue. Back up the database and "
+                "use a supported migration before retrying."
+            ) from exc
+
+        if schema_version < SCHEMA_VERSION:
+            raise RegistryInspectionError(
+                f"registry schema version {schema_version} requires migration "
+                f"to version {SCHEMA_VERSION}. Inspection is read-only and did "
+                "not migrate it; back up the registry, then open it through "
+                "the application's supported writable schema-upgrade path "
+                "before retrying."
+            )
+        if schema_version > SCHEMA_VERSION:
+            raise RegistryInspectionError(
+                f"registry schema version {schema_version} is newer than this "
+                f"application supports (version {SCHEMA_VERSION}); use a "
+                "compatible application version. No changes were made."
+            )
+    except Exception:
+        manager.repo.close()
+        raise
+
+    return manager
 
 
 class AliasState(str, Enum):
@@ -210,9 +333,16 @@ def main(argv: Optional[list[str]] = None) -> int:
             "--dataset-id must match ds_<3-40 lowercase alphanumerics/underscores>"
         )
 
-    manager = DatasetManager()
-    client = create_es_client()
+    mutation_requested = args.apply or args.force_fail
+    manager = None
+    client = None
     try:
+        manager = (
+            DatasetManager()
+            if mutation_requested
+            else _open_inspection_manager()
+        )
+        client = create_es_client()
         if args.force_fail:
             return _force_fail(
                 manager, client, args.dataset_id, args.reason,
@@ -221,8 +351,17 @@ def main(argv: Optional[list[str]] = None) -> int:
         if args.apply:
             return _apply(manager, client, args.dataset_id)
         return _inspect(manager, client, args.dataset_id)
+    except RegistryInspectionError as exc:
+        print(f"Registry inspection failed: {exc}", file=sys.stderr)
+        return 1
+    except (OSError, sqlite3.Error) as exc:
+        if mutation_requested:
+            raise
+        print(f"Read-only registry inspection failed: {exc}", file=sys.stderr)
+        return 1
     finally:
-        manager.repo.close()
+        if manager is not None:
+            manager.repo.close()
         _close_client(client)
 
 

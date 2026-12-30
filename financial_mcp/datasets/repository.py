@@ -29,9 +29,16 @@ from financial_mcp.datasets.models import (
 class CorruptDatasetRowError(Exception):
     """Base class for persisted dataset-row metadata corruption."""
 
-    def __init__(self, dataset_id: str, reason: str, message: str) -> None:
+    def __init__(
+        self,
+        dataset_id: str,
+        reason: str,
+        message: str,
+        metadata_field: str = "dataset",
+    ) -> None:
         self.dataset_id = dataset_id
         self.reason = reason
+        self.metadata_field = metadata_field
         super().__init__(message)
 
 
@@ -50,6 +57,7 @@ class CorruptCapabilityProfileError(CorruptDatasetRowError, RuntimeError):
             reason,
             f"persisted capability profile for dataset {dataset_id!r} is "
             f"invalid: {reason}",
+            metadata_field="capability_profile",
         )
 
 
@@ -68,6 +76,20 @@ class CorruptLocaleError(CorruptDatasetRowError, ValueError):
             dataset_id,
             reason,
             f"persisted locale for dataset {dataset_id!r} is invalid: {reason}",
+            metadata_field="locale",
+        )
+
+
+class CorruptDatasetFieldError(CorruptDatasetRowError, ValueError):
+    """A persisted dataset field cannot be decoded or validated."""
+
+    def __init__(self, dataset_id: str, metadata_field: str, reason: str) -> None:
+        super().__init__(
+            dataset_id,
+            reason,
+            f"persisted {metadata_field} for dataset {dataset_id!r} is "
+            f"invalid: {reason}",
+            metadata_field=metadata_field,
         )
 
 
@@ -173,6 +195,57 @@ def _utcnow() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _decode_json_object(
+    row: sqlite3.Row,
+    field: str,
+    dataset_id: str,
+    *,
+    missing_is_empty: bool = False,
+) -> Dict[str, Any]:
+    if field not in row.keys():
+        if missing_is_empty:
+            return {}
+        raise CorruptDatasetFieldError(dataset_id, field, "field is missing")
+
+    # Older registry rows use NULL, empty text, or JSON null for no metadata.
+    raw = row[field]
+    if raw is None or raw == "":
+        return {}
+    try:
+        value = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError, TypeError) as exc:
+        raise CorruptDatasetFieldError(
+            dataset_id, field, f"malformed JSON ({exc})",
+        ) from exc
+
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        cause = ValueError("expected a JSON object")
+        raise CorruptDatasetFieldError(
+            dataset_id, field, str(cause),
+        ) from cause
+    return value
+
+
+def _decode_allow_subunit(raw: Any, dataset_id: str) -> bool:
+    try:
+        value = int(raw or 0)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise CorruptDatasetFieldError(
+            dataset_id, "allow_subunit", "expected an integer 0 or 1",
+        ) from exc
+    if isinstance(raw, float) and raw != value:
+        raise CorruptDatasetFieldError(
+            dataset_id, "allow_subunit", "expected an integer 0 or 1",
+        )
+    if value not in (0, 1):
+        raise CorruptDatasetFieldError(
+            dataset_id, "allow_subunit", "expected an integer 0 or 1",
+        )
+    return bool(value)
+
+
 def _row_to_dataset(row: sqlite3.Row) -> Dataset:
     dataset_id = row["dataset_id"]
     profile_raw = row["capability_profile"]
@@ -180,7 +253,7 @@ def _row_to_dataset(row: sqlite3.Row) -> Dataset:
     if profile_raw not in (None, "null", ""):
         try:
             profile = json.loads(profile_raw)
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, UnicodeDecodeError, TypeError) as exc:
             raise CorruptCapabilityProfileError(
                 dataset_id, f"malformed JSON ({exc})"
             ) from exc
@@ -193,6 +266,12 @@ def _row_to_dataset(row: sqlite3.Row) -> Dataset:
                 ) from exc
     allow_subunit_raw = row["allow_subunit"] if "allow_subunit" in row.keys() else 0
     locale_raw = row["locale"] if "locale" in row.keys() else None
+    column_mapping = _decode_json_object(
+        row, "column_mapping", dataset_id,
+    )
+    value_type_hints = _decode_json_object(
+        row, "value_type_hints", dataset_id, missing_is_empty=True,
+    )
     try:
         return Dataset(
             dataset_id=dataset_id,
@@ -202,12 +281,10 @@ def _row_to_dataset(row: sqlite3.Row) -> Dataset:
             source_filename=row["source_filename"],
             file_path=row["file_path"],
             currency=row["currency"],
-            allow_subunit=bool(int(allow_subunit_raw or 0)),
+            allow_subunit=_decode_allow_subunit(allow_subunit_raw, dataset_id),
             locale=locale_raw,
-            column_mapping=json.loads(row["column_mapping"]) or {},
-            value_type_hints=json.loads(
-                row["value_type_hints"] if "value_type_hints" in row.keys() else "{}"
-            ) or {},
+            column_mapping=column_mapping,
+            value_type_hints=value_type_hints,
             capability_profile=profile,
             active_index=row["active_index"],
             active_alias=row["active_alias"],
@@ -217,11 +294,14 @@ def _row_to_dataset(row: sqlite3.Row) -> Dataset:
             last_ingested_at=row["last_ingested_at"],
         )
     except ValidationError as exc:
-        # Translate only locale-field errors; any other validation failure
-        # is a different corruption and must propagate untouched.
-        if all(error.get("loc") == ("locale",) for error in exc.errors()):
+        errors = exc.errors()
+        if errors and all(error.get("loc", ())[0:1] == ("locale",) for error in errors):
             raise CorruptLocaleError(dataset_id, f"validation failed ({exc})") from exc
-        raise
+        location = errors[0].get("loc", ()) if errors else ()
+        field = str(location[0]) if location else "dataset"
+        raise CorruptDatasetFieldError(
+            dataset_id, field, f"validation failed ({exc})",
+        ) from exc
 
 
 def _row_to_ingestion(row: sqlite3.Row) -> IngestionRecord:

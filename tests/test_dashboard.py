@@ -394,8 +394,17 @@ def test_dashboard_health_and_runtime_endpoints_are_local_observations(
         assert client.get("/static/app.css").status_code == 200
 
 
+@pytest.mark.parametrize(
+    ("column", "raw"),
+    [
+        ("capability_profile", "{broken"),
+        ("locale", "xx_XX"),
+        ("column_mapping", "{broken"),
+        ("value_type_hints", "{broken"),
+    ],
+)
 def test_dashboard_metadata_degradation_does_not_fail_readiness(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, column, raw,
 ):
     import sqlite3
 
@@ -405,8 +414,8 @@ def test_dashboard_metadata_degradation_does_not_fail_readiness(
     conn = sqlite3.connect(str(db_path))
     try:
         conn.execute(
-            "UPDATE datasets SET capability_profile = ? WHERE dataset_id = ?",
-            ("{broken", dataset_id),
+            f"UPDATE datasets SET {column} = ? WHERE dataset_id = ?",
+            (raw, dataset_id),
         )
         conn.commit()
     finally:
@@ -425,7 +434,7 @@ def test_dashboard_metadata_degradation_does_not_fail_readiness(
         listed = client.get("/api/datasets").json()
         assert listed["count"] == 0
         assert listed["metadata_errors"][0]["dataset_id"] == dataset_id
-        assert listed["metadata_errors"][0]["metadata_field"] == "capability_profile"
+        assert listed["metadata_errors"][0]["metadata_field"] == column
 
 
 def test_dashboard_readiness_fails_when_elasticsearch_unavailable(tmp_path):

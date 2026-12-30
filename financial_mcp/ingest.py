@@ -2163,39 +2163,64 @@ def main() -> None:
     # wins; explicit overrides that disagree are rejected.  Without a
     # dataset_id, an omitted flag falls back to the legacy default (False).
 
-    # Phase 4 global-alias write guard: if a dataset registry already
-    # exists (i.e. at least one dataset has been created) and the caller
-    # omitted --dataset-id, reject the run before touching ES.  The
-    # dataset-less global-alias write is intentional legacy
-    # compatibility for single-dataset deployments that have NOT yet
-    # registered data; once a dataset record exists the supported path
-    # is to always pass --dataset-id.  An explicit --force-global-alias
-    # opt-out preserves the legacy write for operators who still need
-    # it; programmatic callers (run_ingest directly) are unaffected —
-    # this guard is CLI-only.
-    if not args.dataset_id and not args.force_global_alias:
+    # The explicit legacy override bypasses only the non-empty-registry
+    # refusal, never an unavailable or corrupt registry.
+    if not args.dataset_id:
+        import sqlite3
+        import sys
+
         from financial_mcp.datasets.manager import DatasetManager
+        from financial_mcp.datasets.repository import CorruptDatasetRowError
+
+        manager = None
         try:
-            mgr = DatasetManager()
-            existing = [d for d in mgr.list_datasets() if d.status != "deleted"]
-            if existing:
-                ids = ", ".join(d.dataset_id for d in existing[:3])
-                more = "..." if len(existing) > 3 else ""
-                print(
-                    f"FAIL dataset-less ingestion into the global alias "
-                    f"'financial-transactions-active' is blocked: "
-                    f"dataset registry already contains "
-                    f"{len(existing)} dataset(s) ({ids}{more}). "
-                    f"Pass --dataset-id to target a specific dataset, "
-                    f"or --force-global-alias to use the legacy global "
-                    f"write intentionally.",
-                )
-                raise SystemExit(1)
-        except Exception:
-            # Registry unavailable (no DB file yet, connection error,
-            # etc.) — fall through to the legacy dataset-less path rather
-            # than blocking ingestion for a non-existent registry.
-            pass
+            manager = DatasetManager()
+            existing = [
+                dataset
+                for dataset in manager.list_datasets(include_deleted=True)
+                if dataset.status != "deleted"
+            ]
+        except CorruptDatasetRowError as exc:
+            print(
+                "FAIL dataset-less ingestion is blocked: registry metadata "
+                f"is corrupt for dataset {exc.dataset_id!r} "
+                f"(field {exc.metadata_field}). Repair or restore the "
+                "registry before retrying. No Elasticsearch operation was "
+                "attempted.",
+                file=sys.stderr,
+            )
+            raise SystemExit(1) from exc
+        except (
+            OSError,
+            sqlite3.Error,
+            RuntimeError,
+            ValueError,
+        ) as exc:
+            print(
+                "FAIL dataset-less ingestion is blocked: registry could not "
+                f"be verified ({type(exc).__name__}). Check the registry "
+                "path, permissions, and schema. No Elasticsearch operation "
+                "was attempted.",
+                file=sys.stderr,
+            )
+            raise SystemExit(1) from exc
+        finally:
+            if manager is not None:
+                manager.repo.close()
+
+        if existing and not args.force_global_alias:
+            ids = ", ".join(d.dataset_id for d in existing[:3])
+            more = "..." if len(existing) > 3 else ""
+            print(
+                f"FAIL dataset-less ingestion into the global alias "
+                f"'{LEGACY_ES_INDEX}' is blocked: "
+                f"dataset registry already contains "
+                f"{len(existing)} dataset(s) ({ids}{more}). "
+                f"Pass --dataset-id to target a specific dataset, "
+                f"or --force-global-alias to use the legacy global "
+                f"write intentionally.",
+            )
+            raise SystemExit(1)
 
     if args.csv:
         from financial_mcp.ingest import ingest_dataset_csv as _csv_pipeline

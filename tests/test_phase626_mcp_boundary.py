@@ -57,11 +57,22 @@ def _healthy_dataset(mgr: DatasetManager, name="healthy") -> str:
     return ds.dataset_id
 
 
-def _corrupt(tmp_path, dataset_id: str, raw: str) -> None:
+def _corrupt(
+    tmp_path, dataset_id: str, raw: str,
+    column: str = "capability_profile",
+) -> None:
+    allowed = {
+        "capability_profile",
+        "locale",
+        "column_mapping",
+        "value_type_hints",
+    }
+    if column not in allowed:
+        raise ValueError(f"unsupported test column: {column}")
     conn = sqlite3.connect(str(tmp_path / "phase626.sqlite3"))
     try:
         conn.execute(
-            "UPDATE datasets SET capability_profile = ? WHERE dataset_id = ?",
+            f"UPDATE datasets SET {column} = ? WHERE dataset_id = ?",
             (raw, dataset_id),
         )
         conn.commit()
@@ -91,13 +102,22 @@ class TestMcpToolBoundary:
         assert payload["datasets"][0]["dataset_id"] == ds_id
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("column", "raw"),
+        [
+            ("capability_profile", "{broken json"),
+            ("locale", "xx_XX"),
+            ("column_mapping", "{broken json"),
+            ("value_type_hints", "{broken json"),
+        ],
+    )
     async def test_list_datasets_isolates_corrupt_profile_and_keeps_healthy_rows(
-        self, tmp_path, monkeypatch,
+        self, tmp_path, monkeypatch, column, raw,
     ):
         mgr = _manager_for(tmp_path, monkeypatch)
         good_id = _healthy_dataset(mgr, name="good")
         bad_id = _healthy_dataset(mgr, name="bad")
-        _corrupt(tmp_path, bad_id, "{broken json")
+        _corrupt(tmp_path, bad_id, raw, column)
 
         result = await srv.mcp.call_tool("list_datasets", {})
         assert not isinstance(result, CallToolResult) or not result.isError
@@ -105,7 +125,7 @@ class TestMcpToolBoundary:
         assert payload["count"] == 1
         assert payload["datasets"][0]["dataset_id"] == good_id
         assert payload["metadata_errors"][0]["dataset_id"] == bad_id
-        assert payload["metadata_errors"][0]["metadata_field"] == "capability_profile"
+        assert payload["metadata_errors"][0]["metadata_field"] == column
 
         # AC05: the same server instance still serves healthy calls.
         result = await srv.mcp.call_tool(
@@ -189,6 +209,8 @@ class TestMcpToolBoundary:
         [
             ("capability_profile", "{broken", "capability_profile"),
             ("locale", "xx_XX", "locale"),
+            ("column_mapping", "{broken", "column_mapping"),
+            ("value_type_hints", "{broken", "value_type_hints"),
         ],
     )
     async def test_financial_tool_serializes_corrupt_metadata_without_es(
@@ -196,15 +218,7 @@ class TestMcpToolBoundary:
     ):
         mgr = _manager_for(tmp_path, monkeypatch)
         bad_id = _healthy_dataset(mgr, name="query-corrupt")
-        conn = sqlite3.connect(str(tmp_path / "phase626.sqlite3"))
-        try:
-            conn.execute(
-                f"UPDATE datasets SET {column} = ? WHERE dataset_id = ?",
-                (value, bad_id),
-            )
-            conn.commit()
-        finally:
-            conn.close()
+        _corrupt(tmp_path, bad_id, value, column)
 
         import financial_mcp.tools.analytics as analytics
 
@@ -282,10 +296,20 @@ class TestMcpPromptBoundary:
         assert "PERINGATAN" not in text
 
     @pytest.mark.asyncio
-    async def test_monthly_report_corrupted_profile_errors(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize(
+        ("column", "raw"),
+        [
+            ("capability_profile", "{broken json"),
+            ("column_mapping", "{broken json"),
+            ("value_type_hints", "{broken json"),
+        ],
+    )
+    async def test_monthly_report_corrupted_metadata_errors(
+        self, tmp_path, monkeypatch, column, raw,
+    ):
         mgr = _manager_for(tmp_path, monkeypatch)
         bad_id = _healthy_dataset(mgr, name="bad")
-        _corrupt(tmp_path, bad_id, "{broken json")
+        _corrupt(tmp_path, bad_id, raw, column)
 
         prompt = srv.mcp._prompt_manager.get_prompt("monthly_report")
         with pytest.raises(McpError) as direct_error:
@@ -300,7 +324,7 @@ class TestMcpPromptBoundary:
         msg = error.message
         assert error.code == -32603
         assert error.data["error"] == "dataset_metadata_corrupt"
-        assert error.data["metadata_field"] == "capability_profile"
+        assert error.data["metadata_field"] == column
         assert bad_id in msg
         assert "dataset_metadata_corrupt" in msg
         assert "2025-01" not in msg

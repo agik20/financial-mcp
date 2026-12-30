@@ -20,6 +20,7 @@ from mcp.types import ErrorData, GetPromptResult
 from financial_mcp.datasets.repository import (
     CorruptDatasetRowError,
 )
+from financial_mcp.datasets.models import Dataset
 from financial_mcp.runtime import RuntimeHeartbeat
 from financial_mcp.tools.analytics import register_analytics_tools
 from financial_mcp.tools.capability_guard import (
@@ -72,7 +73,7 @@ def _find_metadata_error(exc: BaseException) -> McpError | None:
                 and data.get("error") == "dataset_metadata_corrupt"
                 and data.get("metadata_error") is True
                 and isinstance(data.get("dataset_id"), str)
-                and data.get("metadata_field") in {"locale", "capability_profile"}
+                and data.get("metadata_field") in Dataset.model_fields
                 and isinstance(data.get("message"), str)
                 and set(data)
                 == {

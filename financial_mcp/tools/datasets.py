@@ -362,9 +362,7 @@ def register_dataset_tools(mcp: FastMCP) -> None:
         except DatasetNotFound:
             return _to_json({"error": f"dataset {dataset_id!r} not found"})
         except CorruptDatasetRowError as exc:
-            # Phase 9.2: CorruptLocaleError is a ValueError but a corrupted
-            # dataset must report a metadata error, never a validation
-            # error that reads like an invalid argument.
+            # Persisted corruption must remain distinct from invalid input.
             return _to_json({
                 **metadata_corruption_payload(exc),
             })

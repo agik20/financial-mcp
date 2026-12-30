@@ -46,7 +46,6 @@ from financial_mcp.dashboard.schemas import (
 from financial_mcp.datasets.manager import DatasetManager, DatasetNotFound
 from financial_mcp.datasets.repository import (
     CorruptDatasetRowError,
-    CorruptLocaleError,
 )
 from financial_mcp.datasets.models import Dataset, IngestionRecord
 from financial_mcp.es_client import create_es_client, dataset_alias
@@ -1435,10 +1434,7 @@ def create_app(
                     "source_filename": row.get("source_filename"),
                     "status": row.get("status"),
                     "locale": row.get("locale"),
-                    "metadata_field": (
-                        "locale" if isinstance(exc, CorruptLocaleError)
-                        else "capability_profile"
-                    ),
+                    "metadata_field": exc.metadata_field,
                     "error": (
                         f"Dataset {exc.dataset_id!r} has corrupt metadata."
                     ),
