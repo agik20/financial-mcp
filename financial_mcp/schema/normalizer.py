@@ -15,6 +15,13 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 from typing import Any, Dict, Optional, Tuple
 
+from financial_mcp.money_limits import (
+    MAX_AMOUNT_NEGATIVE_EXPONENT,
+    MAX_AMOUNT_POSITIVE_EXPONENT,
+    MAX_AMOUNT_SIGNIFICANT_DIGITS,
+    MAX_AMOUNT_TOKEN_CHARS,
+)
+
 # ---------------------------------------------------------------------------
 # Dates
 # ---------------------------------------------------------------------------
@@ -72,6 +79,19 @@ def _quantize_integer(value: Decimal, original: Any) -> Decimal:
     exponent = parts.exponent
     if not isinstance(exponent, int):
         raise ValueError(f"unparseable amount: {original!r} (non-finite value)")
+    if (
+        exponent > MAX_AMOUNT_POSITIVE_EXPONENT
+        or exponent < -MAX_AMOUNT_NEGATIVE_EXPONENT
+    ):
+        raise ValueError(
+            f"unparseable amount: {original!r} "
+            "(exponent is outside the supported monetary range)"
+        )
+    if len(parts.digits) > MAX_AMOUNT_SIGNIFICANT_DIGITS:
+        raise ValueError(
+            f"unparseable amount: {original!r} "
+            f"(more than {MAX_AMOUNT_SIGNIFICANT_DIGITS} significant digits)"
+        )
     precision = max(28, len(parts.digits) + abs(exponent) + 2)
     try:
         with localcontext() as context:
@@ -120,6 +140,7 @@ def normalize_amount(
     s = str(value).strip()
     if not s or s.lower() in ("nan", "none", "null") or s.startswith("#"):
         return None
+    _validate_amount_token(s, value, "amount")
 
     if locale is None:
         # Legacy parser (byte-identical to pre-Phase 8.1 behavior):
@@ -164,6 +185,7 @@ def normalize_amount(
 
         if not d.is_finite():
             raise ValueError(f"unparseable amount: {value!r} (non-finite value)")
+        _validate_decimal_complexity(d, "amount")
 
         if neg:
             d = -d
@@ -180,6 +202,7 @@ def normalize_amount(
     body = _strip_currency_prefix(s, value)
     neg, digits = _extract_sign(body)
     d = _parse_locale_amount(digits, locale, value)
+    _validate_decimal_complexity(d, "amount")
     if neg:
         d = -d
     if not allow_subunit:
@@ -208,6 +231,7 @@ def normalize_signed_amount(
     s = str(value).strip()
     if not s or s.lower() in ("nan", "none", "null"):
         return None
+    _validate_amount_token(s, value, "signed amount")
 
     if locale is None:
         neg = s.startswith("-")
@@ -242,6 +266,7 @@ def normalize_signed_amount(
             raise ValueError(
                 f"unparseable signed amount: {value!r} (non-finite value)"
             )
+        _validate_decimal_complexity(d, "signed amount")
         if not allow_subunit:
             d = _quantize_integer(d, value)
         return -d if neg and d > 0 else d
@@ -254,6 +279,7 @@ def normalize_signed_amount(
     body = _strip_currency_prefix(s, value)
     neg, digits = _extract_sign(body)
     d = _parse_locale_amount(digits, locale, value)
+    _validate_decimal_complexity(d, "signed amount")
     if neg:
         d = -d
     if not allow_subunit:
@@ -264,6 +290,33 @@ def normalize_signed_amount(
 # ---------------------------------------------------------------------------
 # Locale-aware parsing helpers (Phase 8.1)
 # ---------------------------------------------------------------------------
+
+def _validate_amount_token(s: str, original: Any, label: str) -> None:
+    if len(s) > MAX_AMOUNT_TOKEN_CHARS:
+        raise ValueError(
+            f"unparseable {label}: input exceeds the "
+            f"{MAX_AMOUNT_TOKEN_CHARS}-character limit"
+        )
+
+
+def _validate_decimal_complexity(value: Decimal, label: str) -> None:
+    parts = value.as_tuple()
+    exponent = parts.exponent
+    if (
+        not isinstance(exponent, int)
+        or exponent > MAX_AMOUNT_POSITIVE_EXPONENT
+        or exponent < -MAX_AMOUNT_NEGATIVE_EXPONENT
+    ):
+        raise ValueError(
+            f"unparseable {label}: exponent is outside the supported "
+            "monetary range"
+        )
+    if len(parts.digits) > MAX_AMOUNT_SIGNIFICANT_DIGITS:
+        raise ValueError(
+            f"unparseable {label}: input exceeds the "
+            f"{MAX_AMOUNT_SIGNIFICANT_DIGITS}-digit precision limit"
+        )
+
 
 def _extract_sign(s: str) -> Tuple[bool, str]:
     """Split an optional leading ``-`` off *s*; the remainder never starts

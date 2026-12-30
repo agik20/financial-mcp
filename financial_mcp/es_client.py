@@ -5,7 +5,7 @@ import os
 import uuid
 from contextlib import asynccontextmanager
 from datetime import date
-from decimal import Decimal, InvalidOperation, localcontext
+from decimal import Decimal, InvalidOperation
 from typing import Any, AsyncGenerator, Dict, Iterator, List, Optional, cast
 
 from elasticsearch import AsyncElasticsearch, Elasticsearch
@@ -19,6 +19,15 @@ from financial_mcp.es_integration import (
     ElasticsearchIntegrationConfigError,
     integration_identity_for_client,
     verify_cluster_identity,
+)
+from financial_mcp.money_limits import (
+    ELASTICSEARCH_LONG_MAX,
+    ELASTICSEARCH_LONG_MIN,
+    MAX_AMOUNT_NEGATIVE_EXPONENT,
+    MAX_AMOUNT_POSITIVE_EXPONENT,
+    MAX_AMOUNT_SIGNIFICANT_DIGITS,
+    SUBUNIT_DECIMAL_PLACES,
+    SUBUNIT_SCALING_FACTOR,
 )
 
 logger = logging.getLogger(__name__)
@@ -66,7 +75,7 @@ def _install_exact_decimal_serializers(client: Elasticsearch) -> None:
 
 
 def _validate_scaled_amount(value: Any, field: str, transaction_id: str) -> None:
-    """Reject values that scaled_float(100) cannot represent exactly."""
+    """Reject scaled values that cannot fit Elasticsearch's signed long."""
     try:
         amount = value if isinstance(value, Decimal) else Decimal(str(value))
     except InvalidOperation:
@@ -77,17 +86,56 @@ def _validate_scaled_amount(value: Any, field: str, transaction_id: str) -> None
     exponent = parts.exponent
     if not isinstance(exponent, int):
         raise ValueError(f"{transaction_id}{field} must be a finite amount")
-    try:
-        with localcontext() as context:
-            context.prec = max(28, len(parts.digits) + abs(exponent) + 4)
-            scaled = amount * Decimal(100)
-            if scaled != scaled.to_integral_value():
-                raise ValueError(
-                    f"{transaction_id}{field} has more than two decimal places; "
-                    "the dataset mapping supports at most two"
-                )
-    except InvalidOperation:
-        raise ValueError(f"{transaction_id}{field} is outside supported precision") from None
+    if (
+        exponent > MAX_AMOUNT_POSITIVE_EXPONENT
+        or exponent < -MAX_AMOUNT_NEGATIVE_EXPONENT
+    ):
+        raise ValueError(
+            f"{transaction_id}{field} exponent is outside the supported monetary range"
+        )
+    if len(parts.digits) > MAX_AMOUNT_SIGNIFICANT_DIGITS:
+        raise ValueError(
+            f"{transaction_id}{field} exceeds the supported Decimal precision"
+        )
+    if not any(parts.digits):
+        return
+    if len(parts.digits) + exponent - 1 > 18:
+        raise ValueError(
+            f"{transaction_id}{field} exceeds Elasticsearch's signed 64-bit range"
+        )
+
+    scaled_exponent = exponent + SUBUNIT_DECIMAL_PLACES
+    digits = parts.digits
+    if scaled_exponent < 0:
+        discarded = -scaled_exponent
+        if discarded >= len(digits) or any(digits[-discarded:]):
+            raise ValueError(
+                f"{transaction_id}{field} has more than two decimal places; "
+                "the dataset mapping supports at most two"
+            )
+        digits = digits[:-discarded]
+        scaled_exponent = 0
+
+    scaled_digit_count = len(digits) + scaled_exponent
+    if scaled_digit_count > 19:
+        raise ValueError(
+            f"{transaction_id}{field} exceeds Elasticsearch's signed 64-bit range"
+        )
+    scaled_magnitude = int("".join(str(digit) for digit in digits))
+    scaled = scaled_magnitude * (10 ** scaled_exponent)
+    if parts.sign:
+        scaled = -scaled
+    if not ELASTICSEARCH_LONG_MIN <= scaled <= ELASTICSEARCH_LONG_MAX:
+        raise ValueError(
+            f"{transaction_id}{field} exceeds Elasticsearch's signed 64-bit range"
+        )
+
+
+def _validate_long_amount(value: Any, field: str, transaction_id: str) -> None:
+    if value < ELASTICSEARCH_LONG_MIN or value > ELASTICSEARCH_LONG_MAX:
+        raise ValueError(
+            f"{transaction_id}{field} exceeds Elasticsearch's signed 64-bit range"
+        )
 
 #: Valid dataset_id: lowercase alphanumerics and underscores, 3-40 chars.
 DATASET_ID_RE = _re.compile(r"^ds_[a-z0-9_]{3,40}$")
@@ -318,8 +366,14 @@ INDEX_MAPPING_SUBUNIT: Dict[str, Any] = {
             "parent_category": {"type": "keyword"},
             "source_account": {"type": "keyword"},
             "destination_account": {"type": "keyword"},
-            "amount": {"type": "scaled_float", "scaling_factor": 100},
-            "signed_amount": {"type": "scaled_float", "scaling_factor": 100},
+            "amount": {
+                "type": "scaled_float",
+                "scaling_factor": SUBUNIT_SCALING_FACTOR,
+            },
+            "signed_amount": {
+                "type": "scaled_float",
+                "scaling_factor": SUBUNIT_SCALING_FACTOR,
+            },
             "currency": {"type": "keyword"},
             "description": {"type": "text"},
             "pay_cycle": {"type": "date"},
@@ -485,6 +539,9 @@ def validate_dataset_doc(
         doc["signed_amount"], "signed_amount",
         allow_null=(transaction_type == "Transfer"),
     )
+    _validate_long_amount(amount, "amount", tid)
+    if signed_amount is not None:
+        _validate_long_amount(signed_amount, "signed_amount", tid)
     if amount < 0:
         raise ValueError(f"{tid}amount must be non-negative")
     if signed_amount is not None and abs(signed_amount) != amount:
@@ -617,6 +674,7 @@ def validate_flexible_doc(
     else:
         if isinstance(amount, bool) or not isinstance(amount, int):
             raise ValueError(f"{tid}amount must be a non-negative integer")
+        _validate_long_amount(amount, "amount", tid)
         if amount < 0:
             raise ValueError(f"{tid}amount must be non-negative")
 
@@ -631,6 +689,7 @@ def validate_flexible_doc(
             from decimal import Decimal as _Dint
             if isinstance(signed, bool) or not isinstance(signed, (int, _Dint)):
                 raise ValueError(f"{tid}signed_amount must be an integer")
+            _validate_long_amount(signed, "signed_amount", tid)
         if abs(signed) != amount:
             raise ValueError(f"{tid}signed_amount magnitude must equal amount")
         if tx_type == "Income" and signed < 0:
@@ -771,12 +830,14 @@ def validate_transaction(doc: Dict[str, Any]) -> None:
     if isinstance(amount, bool) or not isinstance(amount, int):
         raise ValueError(f"{tid}amount must be an integer")
 
+    _validate_long_amount(amount, "amount", tid)
     if amount < 0:
         raise ValueError(f"{tid}amount must be non-negative")
 
     if isinstance(signed_amount, bool) or not isinstance(signed_amount, int):
         raise ValueError(f"{tid}signed_amount must be an integer")
 
+    _validate_long_amount(signed_amount, "signed_amount", tid)
     if abs(signed_amount) != amount:
         raise ValueError(
             f"{tid}signed_amount magnitude must equal amount"

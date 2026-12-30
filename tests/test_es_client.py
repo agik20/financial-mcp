@@ -238,6 +238,41 @@ class TestValidateTransaction:
         with pytest.raises(ValueError, match="amount must be non-negative"):
             validate_transaction(_valid_doc({"amount": -100}))
 
+    def test_signed_long_boundary_values_are_valid(self):
+        long_max = 9223372036854775807
+        validate_transaction(_valid_doc({
+            "amount": long_max,
+            "signed_amount": -long_max,
+        }))
+        validate_transaction(_valid_doc({
+            "type": "Income",
+            "category": "Salary",
+            "parent_category": "Financial",
+            "amount": long_max,
+            "signed_amount": long_max,
+        }))
+
+    @pytest.mark.parametrize(
+        ("amount", "signed_amount", "field"),
+        [
+            (9223372036854775808, -9223372036854775808, "amount"),
+            (-9223372036854775809, 0, "amount"),
+            (1, 9223372036854775808, "signed_amount"),
+            (1, -9223372036854775809, "signed_amount"),
+        ],
+    )
+    def test_signed_long_out_of_range_values_are_rejected(
+        self, amount, signed_amount, field,
+    ):
+        with pytest.raises(
+            ValueError,
+            match=f"{field} exceeds Elasticsearch's signed 64-bit range",
+        ):
+            validate_transaction(_valid_doc({
+                "amount": amount,
+                "signed_amount": signed_amount,
+            }))
+
     def test_float_amount(self):
         with pytest.raises(ValueError, match="amount must be an integer"):
             validate_transaction(_valid_doc({"amount": 150000.0}))
@@ -433,6 +468,25 @@ class TestGenerateActions:
         p = _write_json(tmp_path, docs)
         with pytest.raises(ValueError):
             list(generate_actions(str(p), "test-index"))
+
+    def test_out_of_range_batch_fails_before_actions_are_yielded(self, tmp_path):
+        long_max = 9223372036854775807
+        docs = [
+            _valid_doc(),
+            _valid_doc({
+                "transaction_id": "TX-OVERFLOW",
+                "amount": long_max + 1,
+                "signed_amount": -(long_max + 1),
+            }),
+        ]
+        p = _write_json(tmp_path, docs)
+        yielded = []
+
+        with pytest.raises(ValueError, match="amount exceeds Elasticsearch's signed 64-bit range"):
+            for action in generate_actions(str(p), "test-index"):
+                yielded.append(action)
+
+        assert yielded == []
 
     def test_file_not_found(self):
         with pytest.raises(FileNotFoundError):

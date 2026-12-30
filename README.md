@@ -137,13 +137,63 @@ It binds to `127.0.0.1:8765` by default and refuses non-loopback bind addresses.
 
 ## Testing and CI
 
-Run the test suite and type checker from the repository root:
+Run the local non-integration suite and static checks from the repository root:
 
 ```powershell
 uv sync --locked --group dev
-uv run python -m pytest tests/ -q
+uv run python -m pytest tests/ -m "not integration" -q
 uv run python -m mypy financial_mcp/
+uv run python scripts/check_dependency_drift.py
 ```
+
+The real Elasticsearch tests are marked `integration`. They fail closed unless
+explicitly enabled and given a verified disposable cluster; they do not
+silently skip or connect when configuration is absent. Use only a temporary,
+unauthenticated Elasticsearch 8.17.0 service with no persistent volume, bound
+to loopback. Do not point these tests at an existing or production cluster.
+Choose one unique cluster name and use the exact same value in both PowerShell
+windows. The following starts an isolated container in the first window:
+
+```powershell
+$clusterName = "financial-mcp-local-replace-with-unique-suffix"
+Write-Output $clusterName
+docker run --rm --name financial-mcp-es-it `
+  --publish 127.0.0.1:9200:9200 `
+  --env "discovery.type=single-node" `
+  --env "xpack.security.enabled=false" `
+  --env "cluster.name=$clusterName" `
+  --env "ES_JAVA_OPTS=-Xms512m -Xmx512m" `
+  docker.elastic.co/elasticsearch/elasticsearch:8.17.0
+```
+
+In another window, set `$clusterName` to that same value. Set integration
+opt-in only after the container is ready. Verify that the live cluster name,
+UUID, and exact version match before running the tests:
+
+```powershell
+$clusterName = "financial-mcp-local-replace-with-unique-suffix"
+$info = Invoke-RestMethod http://127.0.0.1:9200/
+if ($info.cluster_name -ne $clusterName -or
+    $info.version.number -ne "8.17.0" -or
+    -not $info.cluster_uuid) {
+  throw "Elasticsearch identity or version does not match the disposable service."
+}
+$env:FINANCIAL_MCP_ES_INTEGRATION = "1"
+$env:ES_HOST = "http://127.0.0.1:9200"
+$env:ES_API_KEY = ""
+$env:FINANCIAL_MCP_ES_CLUSTER_NAME = $clusterName
+$env:FINANCIAL_MCP_ES_CLUSTER_UUID = $info.cluster_uuid
+uv run python -m pytest tests/test_dashboard_es_e2e.py -m integration -q
+```
+
+The test fixture verifies that identity again before index operations, uses
+per-test `tmp_path` SQLite databases, and deletes only exact physical indices
+recorded as owned by that test. Stopping the container removes the disposable
+cluster. The CI integration job additionally uses a run-and-attempt-specific
+cluster name and database path and publishes its results separately. The
+complete Python matrix, clean-install checks, secret scan, integration test,
+mypy, and dependency-drift validation run in GitHub Actions; a local unit run
+does not claim those hosted checks.
 
 The GitHub Actions workflow is configured to run non-integration tests and clean-install/package smoke checks on Python 3.11, 3.12, 3.13, and 3.14. Hosted run [#52670889956](https://github.com/agik20/financial-mcp/actions/runs/52670889956) passed both matrices, mypy, dependency-drift checks, Elasticsearch integration against disposable Elasticsearch 8.17.0, and Gitleaks on candidate commit `b14a06a729ddd51d5cb38b04f1d3682b71dd905b`. These results validate that commit in CI; they do not establish production deployment or production-data safety, and the candidate has not been merged into `main`. The repository does not currently configure a separate lint job.
 

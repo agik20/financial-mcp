@@ -175,10 +175,13 @@ uv run python scripts/reconcile_ingestions.py --force-fail `
 
 Apply and force-fail are explicit mutation modes. Apply takes the
 host-local alias transition lock, requires a resolved alias, and rechecks its
-state before applying the automated recovery decision. Force-fail additionally
-requires exact dataset ID confirmation and a non-empty reason; absent alias
-state requires `--acknowledge-absent`. Both modes refuse uncertain/error alias
-state, staging or unrelated alias targets, invalid dataset state, and
+state before applying the automated recovery decision. It can recover when
+the resolved alias points to the latest recorded staging index and the
+registry state meets the reconciliation rules; ambiguous or unrelated targets
+are reported without destructive recovery. Force-fail refuses a staging or
+unrelated alias target and additionally requires exact dataset ID confirmation
+and a non-empty reason; absent alias state requires `--acknowledge-absent`.
+Both modes refuse uncertain/error alias state, invalid dataset state, and
 corrupted dataset metadata. These safeguards do not coordinate other hosts or
 external alias writers. Neither mode deletes Elasticsearch indexes.
 SQLite and Elasticsearch do not provide a distributed transaction; stop
@@ -462,10 +465,31 @@ From the project root, run:
 
 ```powershell
 uv sync --locked --group dev
-uv run python -m pytest tests/ -q
+uv run python -m pytest tests/ -m "not integration" -q
 uv run python -m mypy financial_mcp/
+uv run python scripts/check_dependency_drift.py
 ```
 
-No separate lint tool is configured in the project. CI also performs a Gitleaks scan.
+The command above runs the non-integration suite. Real Elasticsearch tests are
+not part of that default command and fail closed without explicit opt-in and a
+verified disposable cluster. To run them, use only a temporary Elasticsearch
+8.17.0 service bound to loopback, with no persistent volume, no API key, and a
+unique cluster name. Set `FINANCIAL_MCP_ES_INTEGRATION=1`,
+`ES_HOST=http://127.0.0.1:9200`, an empty `ES_API_KEY`, and the matching
+`FINANCIAL_MCP_ES_CLUSTER_NAME` and `FINANCIAL_MCP_ES_CLUSTER_UUID`. Verify
+the live cluster name, UUID, and exact server version before running:
+
+```powershell
+uv run python -m pytest tests/test_dashboard_es_e2e.py -m integration -q
+```
+
+The fixture checks identity before index changes, uses per-test `tmp_path`
+SQLite databases, and deletes only exact physical indices it recorded as
+owned. Do not use a production or existing user Elasticsearch service. See
+the [README testing instructions](README.md#testing-and-ci) for disposable
+container startup and identity-verification commands. CI additionally runs
+Python 3.11–3.14 unit and clean-install matrices, the separate integration
+job, mypy, dependency-drift checks, and Gitleaks. No separate lint tool is
+configured in the project.
 
 See the [README](README.md) for the product overview, [CHANGELOG](CHANGELOG.md) for public milestones, and [LICENSE](LICENSE) for licensing terms.

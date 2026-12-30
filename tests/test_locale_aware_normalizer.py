@@ -152,6 +152,35 @@ class TestSubunitQuantization:
             "123456789012345678901234567891"
         )
 
+    def test_scientific_notation_is_supported_with_bounded_exponents(self):
+        assert normalize_amount("1.25e2") == Decimal("125")
+        assert normalize_signed_amount("-1.25e2") == Decimal("-125")
+        assert normalize_amount("1e18") == Decimal("1e18")
+        assert normalize_signed_amount("-1e18") == Decimal("-1e18")
+        assert normalize_amount("1e-64") == Decimal("0")
+        assert normalize_amount("9.223372036854775807e18") == Decimal(
+            "9223372036854775807"
+        )
+
+        for normalizer in (normalize_amount, normalize_signed_amount):
+            for value in (
+                "1e19", "-1e19", "1e-65", "-1e-65",
+                "1e1000000000", "-1e1000000000",
+                "1e-1000000000", "-1e-1000000000",
+            ):
+                with pytest.raises(ValueError, match="exponent"):
+                    normalizer(value)
+
+    def test_amount_token_length_is_bounded_before_decimal_parsing(self):
+        with pytest.raises(ValueError, match="64-character"):
+            normalize_amount("1" * 65)
+        with pytest.raises(ValueError, match="64-character"):
+            normalize_signed_amount("1" * 65)
+
+    def test_locale_parser_does_not_accept_scientific_notation(self):
+        with pytest.raises(ValueError, match="unparseable amount"):
+            normalize_amount("1,25e2", locale="id_ID", allow_subunit=True)
+
     @pytest.mark.parametrize("normalizer", [normalize_amount, normalize_signed_amount])
     @pytest.mark.parametrize("value", [float("inf"), float("-inf"), "Infinity"])
     def test_non_finite_values_are_rejected(self, normalizer, value):

@@ -245,6 +245,109 @@ def test_scaled_float_validation_rejects_unrepresentable_financial_values():
         validate_flexible_doc(non_finite, currency="USD", allow_subunit=True)
 
 
+def test_scaled_float_validation_enforces_signed_long_boundaries():
+    from copy import deepcopy
+    from decimal import Decimal
+
+    import pytest
+
+    from financial_mcp.es_client import (
+        INDEX_MAPPING_SUBUNIT,
+        _validate_scaled_amount,
+        validate_flexible_doc,
+    )
+
+    assert (
+        INDEX_MAPPING_SUBUNIT["mappings"]["properties"]["amount"]["scaling_factor"]
+        == 100
+    )
+    _validate_scaled_amount(
+        Decimal("92233720368547758.07"), "amount", "max-positive: ",
+    )
+    _validate_scaled_amount(
+        Decimal("-92233720368547758.08"), "signed_amount", "min-negative: ",
+    )
+    _validate_scaled_amount(Decimal("-0.00"), "amount", "negative-zero: ")
+
+    for field, value in (
+        ("amount", Decimal("92233720368547758.08")),
+        ("signed_amount", Decimal("-92233720368547758.09")),
+    ):
+        with pytest.raises(ValueError, match="signed 64-bit"):
+            _validate_scaled_amount(value, field, "out-of-range: ")
+
+    document = {
+        "transaction_id": "max-positive",
+        "transaction_date": "2026-01-01",
+        "category": "Food",
+        "type": "Expense",
+        "parent_category": "Living",
+        "source_account": "Bank",
+        "destination_account": None,
+        "amount": Decimal("92233720368547758.07"),
+        "signed_amount": Decimal("-92233720368547758.07"),
+        "currency": "USD",
+        "description": "boundary amount",
+        "pay_cycle": None,
+    }
+    validate_flexible_doc(document, currency="USD", allow_subunit=True)
+
+    invalid_document = deepcopy(document)
+    invalid_document["amount"] = Decimal("92233720368547758.08")
+    invalid_document["signed_amount"] = Decimal("-92233720368547758.08")
+    with pytest.raises(ValueError, match="signed 64-bit"):
+        validate_flexible_doc(
+            invalid_document, currency="USD", allow_subunit=True,
+        )
+
+    from financial_mcp.ingest import _load_dataset_documents_from_payload
+
+    payload_document = deepcopy(invalid_document)
+    payload_document["transaction_id"] = "payload-out-of-range"
+    payload_document["amount"] = str(payload_document["amount"])
+    payload_document["signed_amount"] = str(payload_document["signed_amount"])
+    with pytest.raises(ValueError, match="signed 64-bit"):
+        _load_dataset_documents_from_payload(
+            json.dumps([payload_document]),
+            "ds_boundary",
+            currency="USD",
+            allow_subunit=True,
+        )
+
+    too_precise = deepcopy(document)
+    too_precise["amount"] = Decimal("1.001")
+    too_precise["signed_amount"] = Decimal("-1.001")
+    with pytest.raises(ValueError, match="more than two decimal places"):
+        validate_flexible_doc(too_precise, currency="USD", allow_subunit=True)
+
+
+def test_integer_monetary_validation_rejects_values_outside_es_long():
+    import pytest
+
+    from financial_mcp.es_client import validate_flexible_doc
+
+    document = {
+        "transaction_id": "long-boundary",
+        "transaction_date": "2026-01-01",
+        "category": "Income",
+        "type": "Income",
+        "parent_category": None,
+        "source_account": None,
+        "destination_account": None,
+        "amount": 9223372036854775807,
+        "signed_amount": 9223372036854775807,
+        "currency": "IDR",
+        "description": "boundary amount",
+        "pay_cycle": None,
+    }
+    validate_flexible_doc(document, currency="IDR")
+
+    document["amount"] += 1
+    document["signed_amount"] += 1
+    with pytest.raises(ValueError, match="signed 64-bit"):
+        validate_flexible_doc(document, currency="IDR")
+
+
 def test_query_helpers_encode_inclusive_calendar_dates_and_case_exact_filters():
     from financial_mcp.tools.query_helpers import (
         date_range_clause,
