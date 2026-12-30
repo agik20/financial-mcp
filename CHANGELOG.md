@@ -21,7 +21,8 @@ Product-facing milestones, organized by project phase rather than release date.
 
 - Added a verified, copy-based legacy SQLite registry migration utility. It refuses to overwrite an existing target and leaves the source registry untouched.
 - Added read-only recovery inspection, WAL-mode refusal, and explicit apply/force-fail gates with alias-state safeguards; inspection does not automatically proceed to mutation.
-- Configured CI unit tests and clean-install smoke checks for Python 3.11, 3.12, 3.13, and 3.14. Hosted CI evidence for this local candidate is still pending.
+- Configured CI unit tests and clean-install smoke checks for Python 3.11, 3.12, 3.13, and 3.14.
+- Recorded hosted validation for candidate commit `b14a06a729ddd51d5cb38b04f1d3682b71dd905b`: [Actions run #52670889956](https://github.com/agik20/financial-mcp/actions/runs/52670889956) passed both Python matrices, mypy, dependency-drift checks, disposable Elasticsearch 8.17.0 integration tests, and Gitleaks. This is CI evidence only, not a production deployment or production-data safety assessment; the candidate remains unreleased and unmerged.
 
 ## Phase 7 - Local operations dashboard
 

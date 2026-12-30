@@ -446,13 +446,17 @@ An unambiguous failure before an alias switch is recorded as failed; an existing
 
 ## 13. Tests and project files
 
-The project declares Python support as `>=3.11`. GitHub Actions is configured
-to run non-integration tests and clean-install/package smoke checks on Python
-3.11, 3.12, 3.13, and 3.14. Mypy and dependency-drift checks run on Python
-3.14; the disposable Elasticsearch integration job also runs only on Python
-3.14. This declared range and CI configuration are not, by themselves,
-evidence that a hosted run has passed. Current local test evidence is Python
-3.12.3 and 3.14; Python 3.11 and 3.13 still require hosted CI evidence.
+The project declares Python support as `>=3.11`; this declaration is distinct
+from the specific versions validated by CI. The workflow is configured for
+Python 3.11, 3.12, 3.13, and 3.14. Hosted [Actions run #52670889956](https://github.com/agik20/financial-mcp/actions/runs/52670889956)
+passed non-integration tests and clean-install/package smoke checks on all four
+versions, plus mypy and dependency-drift checks on Python 3.14. Its separate
+Elasticsearch integration job passed against the disposable Elasticsearch
+8.17.0 service, and Gitleaks passed. This evidence applies to candidate commit
+`b14a06a729ddd51d5cb38b04f1d3682b71dd905b`; it is hosted CI validation, not
+proof of production deployment or production-data safety, and the candidate
+has not been merged into `main`. Previously recorded local test evidence is
+Python 3.12.3 and 3.14.
 
 From the project root, run:
 
