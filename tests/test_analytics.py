@@ -84,6 +84,41 @@ def _disable_capability_guard(monkeypatch):
 
 class TestGetSpendingByCategory:
     @pytest.mark.asyncio
+    async def test_top_twenty_order_and_case_insensitive_filters(
+        self, mcp, monkeypatch,
+    ):
+        import financial_mcp.tools.analytics as mod
+        captured = {}
+
+        async def fake_query(query, **_kwargs):
+            captured["query"] = query
+            return {"aggregations": {
+                "grand_total": {"value": 0},
+                "by_category": {"buckets": [], "sum_other_doc_count": 7},
+            }}
+
+        monkeypatch.setattr(mod, "query_elasticsearch", fake_query)
+        params = QueryTransactionParams(
+            dataset_id="ds_test", category="fOoD", source_account="bank",
+            start_date="2026-01-01", end_date="2026-01-31",
+        )
+        tool = mcp._tool_manager._tools["get_spending_by_category"].fn
+        result = json.loads(await tool(params))
+        query = captured["query"]
+        terms = query["aggs"]["by_category"]["terms"]
+        assert terms["size"] == 20
+        assert terms["order"] == [{"total": "desc"}, {"_key": "asc"}]
+        filters = query["query"]["bool"]["must"]
+        assert {"range": {"transaction_date": {
+            "gte": "2026-01-01", "lt": "2026-02-01",
+        }}} in filters
+        assert {"term": {"category": {
+            "value": "fOoD", "case_insensitive": True,
+        }}} in filters
+        assert result["categories_truncated"] is True
+        assert result["omitted_category_documents"] == 7
+
+    @pytest.mark.asyncio
     async def test_expense_default_uses_amount(self, mcp, monkeypatch):
         import financial_mcp.tools.analytics as mod
         captured = {}
@@ -173,7 +208,9 @@ class TestGetSpendingByCategory:
         tool = mcp._tool_manager._tools["get_spending_by_category"].fn
         json.loads(await tool(params))
         must = captured["query"]["query"]["bool"]["must"]
-        assert {"range": {"transaction_date": {"gte": "2026-01-01", "lte": "2026-01-31"}}} in must
+        assert {"range": {"transaction_date": {
+            "gte": "2026-01-01", "lt": "2026-02-01",
+        }}} in must
         raw = json.dumps(captured["query"])
         assert '"day"' not in raw
 
@@ -441,7 +478,9 @@ class TestSpendingByCategoryFilters:
         tool = mcp._tool_manager._tools["get_spending_by_category"].fn
         json.loads(await tool(QueryTransactionParams(dataset_id='ds_test', category="Food & Drink")))
         must = self._must(captured["query"])
-        assert {"term": {"category": "Food & Drink"}} in must
+        assert {"term": {"category": {
+            "value": "Food & Drink", "case_insensitive": True,
+        }}} in must
         # No source_account clause
         assert not any("source_account" in c for c in must)
 
@@ -458,7 +497,9 @@ class TestSpendingByCategoryFilters:
         tool = mcp._tool_manager._tools["get_spending_by_category"].fn
         json.loads(await tool(QueryTransactionParams(dataset_id='ds_test', source_account="BNI")))
         must = self._must(captured["query"])
-        assert {"term": {"source_account": "BNI"}} in must
+        assert {"term": {"source_account": {
+            "value": "BNI", "case_insensitive": True,
+        }}} in must
         # No category clause
         assert not any("category" in c for c in must)
 
@@ -480,8 +521,12 @@ class TestSpendingByCategoryFilters:
             )
         )
         must = self._must(captured["query"])
-        assert {"term": {"category": "Food & Drink"}} in must
-        assert {"term": {"source_account": "BNI"}} in must
+        assert {"term": {"category": {
+            "value": "Food & Drink", "case_insensitive": True,
+        }}} in must
+        assert {"term": {"source_account": {
+            "value": "BNI", "case_insensitive": True,
+        }}} in must
 
     @pytest.mark.asyncio
     async def test_legacy_source_name_folds_to_source_account(self, mcp, monkeypatch):
@@ -498,7 +543,9 @@ class TestSpendingByCategoryFilters:
         params = QueryTransactionParams(dataset_id='ds_test', source_name="BCA")
         json.loads(await tool(params))
         must = self._must(captured["query"])
-        assert {"term": {"source_account": "BCA"}} in must
+        assert {"term": {"source_account": {
+            "value": "BCA", "case_insensitive": True,
+        }}} in must
 
     @pytest.mark.asyncio
     async def test_no_optional_filters_means_no_extra_terms(self, mcp, monkeypatch):

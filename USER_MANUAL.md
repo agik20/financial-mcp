@@ -20,7 +20,60 @@ uv sync --locked
 Copy-Item .env.example .env
 ```
 
-The SQLite registry defaults to `datasets.sqlite3` in the project root. It is created when the application first needs the registry. Keep it private and backed up with the care appropriate for financial metadata.
+The SQLite registry defaults to a per-user application data directory:
+`%LOCALAPPDATA%\FinancialMCP\datasets.sqlite3` on Windows (or
+`~\AppData\Local\FinancialMCP\datasets.sqlite3` if `LOCALAPPDATA` is unset),
+`~/Library/Application Support/financial-mcp/datasets.sqlite3` on macOS,
+and `$XDG_DATA_HOME/financial-mcp/datasets.sqlite3` (or
+`~/.local/share/financial-mcp/datasets.sqlite3`) on other POSIX systems.
+The path precedence is: an explicit `db_path` constructor argument, then
+`FINANCIAL_MCP_DB_PATH`, then the platform default. Relative
+`FINANCIAL_MCP_DB_PATH` values resolve against the current working directory.
+For example, in PowerShell:
+
+```powershell
+$env:FINANCIAL_MCP_DB_PATH = "D:\FinancialData\datasets.sqlite3"
+```
+
+The database and missing parent directories are created when the application
+first initializes the registry for writing; path resolution alone does not
+create them.
+
+When using the platform default, if a repository-root legacy
+`datasets.sqlite3` exists but the per-user default does not, startup refuses
+to silently create a new empty registry. Use the migration utility or
+explicitly point `FINANCIAL_MCP_DB_PATH` at the legacy database. If both the
+legacy file and the platform-default database exist, the platform-default
+database is used; the files are not merged and the legacy file is not
+overwritten. An explicitly configured path is used as selected and is not
+automatically merged with another registry.
+
+Before migration, stop application processes that may write to the registry
+and make an independent, verified backup using a SQLite backup method
+appropriate to the source schema. The included `copy_registry_snapshot.py`
+utility in section 2.1 accepts only the current schema version; it is not a
+backup procedure for older schemas. First inspect the discovered source and
+target:
+
+```powershell
+uv run python scripts/migrate_legacy_db.py --discover
+```
+
+If the paths are correct and the target does not already exist, copy and
+verify the legacy registry:
+
+```powershell
+uv run python scripts/migrate_legacy_db.py --migrate
+```
+
+The utility copies with SQLite's backup API to a temporary file, verifies
+integrity, schema version, and registry table contents, then publishes the
+copy at the target. It leaves the source untouched. If the target already
+exists, migration refuses to overwrite it; it does not merge registries.
+On a reported migration failure, retain both source and backup, inspect the
+reported paths and error, and do not point the application at an unverified
+partial copy. Keep the registry private and backed up with the care
+appropriate for financial metadata.
 
 ## 2. Configure Elasticsearch
 
@@ -41,6 +94,98 @@ ES_API_KEY=
 ```
 
 `ES_API_KEY` is optional for an unauthenticated local instance. For a secured Elasticsearch deployment, set its URL and API key as appropriate. Shell environment variables override values in `.env`. Do not commit credentials.
+
+## 2.1 Backup and restore
+
+Create a consistent SQLite snapshot with SQLite's online backup API. The
+destination must not already exist; the script verifies integrity and schema
+version before publishing the copy:
+
+```powershell
+uv run python scripts/copy_registry_snapshot.py `
+  "$env:LOCALAPPDATA\FinancialMCP\datasets.sqlite3" `
+  "D:\financial-mcp-backups\datasets-2026-12-28.sqlite3"
+```
+
+Restore by copying a verified snapshot to a new path, then configure
+`FINANCIAL_MCP_DB_PATH` to that restored file before starting the application.
+The script never replaces an existing database. Keep the original snapshot
+and current registry until the restored service has been checked.
+
+Elasticsearch transaction data requires an Elasticsearch snapshot repository
+configured for the deployment. Use that cluster's snapshot and restore APIs or
+Snapshot Lifecycle Management, and verify repository access and snapshot
+completion before relying on it. The included unauthenticated Docker Compose
+cluster is for local development; its named volume is persistence, not a
+verified backup. SQLite and Elasticsearch snapshots are separate operations
+and do not form one atomic cross-system backup.
+
+## 2.2 Stuck ingestion recovery
+
+Inspection is read-only, opens the existing registry in SQLite read-only mode,
+and does not chain into apply. It will not create a missing registry, migrate
+the schema, or fall back to a writable connection. The registry must have the
+schema version supported by this application. Inspection also refuses a
+database whose SQLite header indicates WAL journal mode, before opening it
+through SQLite: opening a WAL database may create or alter `-wal`/`-shm`
+sidecars, which inspection must avoid.
+
+Inspection requires a quiescent rollback-journal registry. Stop the MCP
+server, dashboard, and any other process that may write to the registry. If
+the registry requires maintenance, first create and verify a separate backup
+with a SQLite backup method suitable for its schema; do not delete, checkpoint,
+or manually change journal sidecars as an inspection workaround. The included
+`copy_registry_snapshot.py` backup command in section 2.1 requires the current
+schema version. Point inspection at an existing, verified rollback-journal
+copy when appropriate:
+
+```powershell
+uv run python scripts/reconcile_ingestions.py
+uv run python scripts/reconcile_ingestions.py --dataset-id ds_a1b2c3d4
+```
+
+For example, set the path for the current PowerShell session before running
+inspection:
+
+```powershell
+$env:FINANCIAL_MCP_DB_PATH = "D:\FinancialData\verified-registry.sqlite3"
+uv run python scripts/reconcile_ingestions.py
+```
+
+Header validation and the later SQLite read-only open are separate operations.
+They do not coordinate with external processes; a concurrent writer or
+filesystem change between those operations is a TOCTOU limitation. Stop
+writers and avoid concurrent external changes. Read-only mode is not a
+guarantee against arbitrary concurrent filesystem activity.
+
+Apply the automated decision tree only after reviewing inspection output:
+
+```powershell
+uv run python scripts/reconcile_ingestions.py --apply --dataset-id ds_a1b2c3d4
+```
+
+The force-fail path requires the exact dataset ID, a reason, and explicit
+acknowledgment when Elasticsearch positively reports that the alias is absent:
+
+```powershell
+uv run python scripts/reconcile_ingestions.py --force-fail `
+  --dataset-id ds_a1b2c3d4 --confirm-dataset-id ds_a1b2c3d4 `
+  --reason "verified first-ingestion failure" --acknowledge-absent
+```
+
+Apply and force-fail are explicit mutation modes. Apply takes the
+host-local alias transition lock, requires a resolved alias, and rechecks its
+state before applying the automated recovery decision. It can recover when
+the resolved alias points to the latest recorded staging index and the
+registry state meets the reconciliation rules; ambiguous or unrelated targets
+are reported without destructive recovery. Force-fail refuses a staging or
+unrelated alias target and additionally requires exact dataset ID confirmation
+and a non-empty reason; absent alias state requires `--acknowledge-absent`.
+Both modes refuse uncertain/error alias state, invalid dataset state, and
+corrupted dataset metadata. These safeguards do not coordinate other hosts or
+external alias writers. Neither mode deletes Elasticsearch indexes.
+SQLite and Elasticsearch do not provide a distributed transaction; stop
+competing writers before supervised recovery.
 
 ## 3. Configure Claude Desktop on Windows
 
@@ -117,6 +262,27 @@ The tool returns a generated ID such as `ds_a1b2c3d4e5f67890`. Use that exact ID
 `currency` defaults to `IDR` when omitted. Choose it deliberately. Set `allow_subunit=true` when the currency data needs decimal/subunit precision. If you later change currency or subunit handling, use `update_dataset` and re-ingest; updating SQLite metadata does not retroactively change an existing Elasticsearch index.
 
 `locale` (optional) selects the monetary separator convention for ingestion: `"id_ID"` (dot thousands, comma decimal) or `"en_US"` (comma thousands, dot decimal). Omitted/`null` preserves legacy parsing. The persisted value is authoritative for every future ingestion run and is never inferred from currency. An unsupported value is rejected. The dashboard API accepts and returns `locale`, but the dashboard frontend does not yet expose locale configuration; locale can be set through the MCP tools or the API. A dataset row whose persisted `locale` is corrupt is reported as a metadata error (isolated from healthy datasets in listings) and is never silently coerced to legacy parsing.
+
+Malformed or unsupported persisted dataset metadata, including `locale`,
+`column_mapping`, `value_type_hints`, and `capability_profile`, is reported as
+field-specific corruption. A corrupt row is isolated from healthy dataset
+listing results; its stored values are not substituted with defaults or
+returned as a healthy dataset. API/MCP diagnostics identify the dataset and
+field without returning the corrupt stored value.
+
+Changing a dataset locale applies to future ingestion only; it does not rewrite
+already indexed Elasticsearch documents. Historical separator ambiguity under
+legacy parsing cannot be inferred retroactively from stored normalized values.
+If source amounts may have been parsed with the wrong convention, preserve the
+source CSV, choose the correct locale, and plan a controlled re-ingestion into
+the dataset's staging workflow. Whole-unit amounts use Decimal `HALF_UP`
+rounding. Monetary values are parsed and converted as `Decimal`; for
+`allow_subunit` datasets the Elasticsearch mapping uses `scaled_float` with a
+scaling factor of 100. Persisted monetary values support at most two
+fractional digits. Values with more than two fractional digits are rejected
+before indexing rather than silently rounded by the mapping. Decimal values
+are serialized as exact numeric JSON tokens on the Elasticsearch bulk path;
+this is not arbitrary-precision support end-to-end.
 
 Use `list_datasets` to find IDs. Use `get_dataset_info` to inspect a dataset's status, active index/alias, mapping, and stored capability profile.
 
@@ -199,9 +365,9 @@ Use `list_datasets` to find a dataset ID before calling financial tools. Every f
 
 | Tool | Purpose and main inputs |
 | --- | --- |
-| `get_all_transactions` | Returns the most recent 50 transactions for `dataset_id`. |
-| `query_transactions` | Raw records or date aggregation. Inputs include `dataset_id`, inclusive `start_date` / `end_date` (`YYYY-MM-DD`), `type` (`Expense`, `Income`, or `Transfer`), `category`, `source_account` (legacy `source_name` is also accepted), `aggregation` (`daily`, `weekly`, `monthly`), and `limit` (1-10,000; default 50). |
-| `get_spending_by_category` | Category totals for a dataset. Accepts the query filters; `type` defaults to `Expense`. |
+| `get_all_transactions` | Returns a 50-row page for `dataset_id`. Omitting `offset` preserves the legacy response shape; passing `offset` (including `0` for the first page) adds `offset`, `has_more`, and `next_offset`. Offset is limited to 0-9950. |
+| `query_transactions` | Raw records or date aggregation. Inputs include `dataset_id`, inclusive `start_date` / `end_date` (`YYYY-MM-DD`), `type` (`Expense`, `Income`, or `Transfer`), `category`, `source_account` (legacy `source_name` is also accepted), `aggregation` (`daily`, `weekly`, `monthly`), `limit` (1-10,000; default 50), and raw-record `offset` (bounded so offset plus limit is at most 10,000). |
+| `get_spending_by_category` | Expense totals for up to 20 categories, ordered by total descending and category ascending for ties. Accepts date, category, and source-account filters; `type` defaults to `Expense`. |
 | `get_financial_summary` | Income, expense, net cash flow, and expense-category totals for `dataset_id`. Transfers are excluded from consolidated cash-flow figures. |
 
 ### Dataset tools
@@ -213,7 +379,7 @@ Use `list_datasets` to find a dataset ID before calling financial tools. Every f
 | `get_dataset_info` | Inspect dataset metadata and capability profile. |
 | `get_dataset_capabilities` | Inspect per-tool and per-prompt support and missing fields. |
 | `get_dataset_ingestion_history` | Inspect recent ingestion attempts. |
-| `update_dataset` | Update name, description, currency, or subunit handling. |
+| `update_dataset` | Update name, description, currency, subunit handling, or monetary locale. |
 | `recompute_capabilities` | Recompute capabilities from the active dataset and live Elasticsearch coverage. |
 | `delete_dataset` | Mark a dataset deleted and purge registry history; it does not delete Elasticsearch indexes. |
 
@@ -230,7 +396,10 @@ For tools that accept a parameter object, `query_transactions` example:
 }
 ```
 
-Dates are inclusive and must use `YYYY-MM-DD`. A capability guard may reject an unsupported operation or return a warning when support is partial.
+Dates are calendar dates without timezone conversion, inclusive at both ends,
+and must use `YYYY-MM-DD`. Category and source-account matching is exact and
+case-insensitive. A capability guard may reject an unsupported operation or
+return a warning when support is partial.
 
 ## 9. Available MCP prompts
 
@@ -266,7 +435,7 @@ If an alias switch or a later metadata step has an ambiguous outcome:
 1. Stop starting another ingestion for that dataset.
 2. Inspect `get_dataset_info`, `get_dataset_ingestion_history`, and the dataset alias target in Elasticsearch.
 3. Do not assume SQLite alone proves which physical index is serving data, and do not delete either candidate index while the alias outcome is unclear.
-4. Use the `DatasetManager.reconcile_stuck_ingestions` Python API with an Elasticsearch alias resolver when the actual alias can be inspected. This recovery API is not exposed as an MCP tool or CLI command. Ambiguous cases may require an operator to inspect the alias and follow the diagnostic before any manual rollback.
+4. Run `python scripts/reconcile_ingestions.py --dataset-id <id>` for read-only predictions. After reviewing the result, apply only with `--apply --dataset-id <id>`. The supervised `--force-fail` path requires an exact ID confirmation and a meaningful reason; an absent alias additionally requires `--acknowledge-absent`. Unavailable or errored alias inspection always refuses mutation.
 
 An unambiguous failure before an alias switch is recorded as failed; an existing active dataset is restored when possible. The previous physical index is retained for recovery. Old physical indexes are not automatically cleaned up. Deleting a dataset is a registry operation and does not remove its Elasticsearch indexes. Back up the SQLite registry and Elasticsearch data independently.
 
@@ -280,14 +449,47 @@ An unambiguous failure before an alias switch is recorded as failed; an existing
 
 ## 13. Tests and project files
 
+The project declares Python support as `>=3.11`; this declaration is distinct
+from the specific versions validated by CI. The workflow is configured for
+Python 3.11, 3.12, 3.13, and 3.14. Hosted [Actions run #52750748602](https://github.com/agik20/financial-mcp/actions/runs/52750748602)
+passed non-integration tests and clean-install/package smoke checks on all four
+versions, plus mypy and dependency-drift checks on Python 3.14. Its separate
+Elasticsearch integration job passed against the disposable Elasticsearch
+8.17.0 service, and Gitleaks passed. This evidence applies to candidate commit
+`bf78ac07e317a8638e7f7c89d5a25a744e0edda7`; it is hosted CI validation, not
+proof of production deployment or production-data safety, and the candidate
+has not been merged into `main`. Previously recorded local test evidence is
+Python 3.12.3 and 3.14.
+
 From the project root, run:
 
 ```powershell
 uv sync --locked --group dev
-uv run python -m pytest tests/ -q
+uv run python -m pytest tests/ -m "not integration" -q
 uv run python -m mypy financial_mcp/
+uv run python scripts/check_dependency_drift.py
 ```
 
-CI runs the tests and mypy on Python 3.14 and performs a Gitleaks scan. No separate lint tool is configured in the project.
+The command above runs the non-integration suite. Real Elasticsearch tests are
+not part of that default command and fail closed without explicit opt-in and a
+verified disposable cluster. To run them, use only a temporary Elasticsearch
+8.17.0 service bound to loopback, with no persistent volume, no API key, and a
+unique cluster name. Set `FINANCIAL_MCP_ES_INTEGRATION=1`,
+`ES_HOST=http://127.0.0.1:9200`, an empty `ES_API_KEY`, and the matching
+`FINANCIAL_MCP_ES_CLUSTER_NAME` and `FINANCIAL_MCP_ES_CLUSTER_UUID`. Verify
+the live cluster name, UUID, and exact server version before running:
+
+```powershell
+uv run python -m pytest tests/test_dashboard_es_e2e.py -m integration -q
+```
+
+The fixture checks identity before index changes, uses per-test `tmp_path`
+SQLite databases, and deletes only exact physical indices it recorded as
+owned. Do not use a production or existing user Elasticsearch service. See
+the [README testing instructions](README.md#testing-and-ci) for disposable
+container startup and identity-verification commands. CI additionally runs
+Python 3.11–3.14 unit and clean-install matrices, the separate integration
+job, mypy, dependency-drift checks, and Gitleaks. No separate lint tool is
+configured in the project.
 
 See the [README](README.md) for the product overview, [CHANGELOG](CHANGELOG.md) for public milestones, and [LICENSE](LICENSE) for licensing terms.

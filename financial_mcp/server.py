@@ -11,14 +11,22 @@ import calendar
 import re
 from contextlib import asynccontextmanager
 from datetime import datetime
-from typing import AsyncIterator, Optional
+from typing import Any, AsyncIterator, Optional
 
 from mcp.server.fastmcp import FastMCP
+from mcp.shared.exceptions import McpError
+from mcp.types import ErrorData, GetPromptResult
 
-from financial_mcp.datasets.repository import CorruptCapabilityProfileError
+from financial_mcp.datasets.repository import (
+    CorruptDatasetRowError,
+)
+from financial_mcp.datasets.models import Dataset
 from financial_mcp.runtime import RuntimeHeartbeat
 from financial_mcp.tools.analytics import register_analytics_tools
-from financial_mcp.tools.capability_guard import check_prompt_capability
+from financial_mcp.tools.capability_guard import (
+    check_prompt_capability,
+    metadata_corruption_payload,
+)
 from financial_mcp.tools.datasets import register_dataset_tools
 from financial_mcp.tools.transactions import register_transaction_tools
 
@@ -29,7 +37,59 @@ async def _mcp_lifespan(_server: FastMCP) -> AsyncIterator[dict[str, object]]:
         yield {}
 
 
-mcp = FastMCP("financial-transactions", lifespan=_mcp_lifespan)
+class FinancialFastMCP(FastMCP):
+    """Preserve typed metadata errors through FastMCP prompt wrappers.
+
+    FastMCP 1.26 wraps prompt exceptions in ValueError twice. Recover only
+    our structured metadata error from that exception context so the low-level
+    MCP server can serialize the original ErrorData to JSON-RPC.
+    """
+
+    async def get_prompt(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+    ) -> GetPromptResult:
+        try:
+            return await super().get_prompt(name, arguments)
+        except ValueError as exc:
+            metadata_error = _find_metadata_error(exc)
+            if metadata_error is not None:
+                raise metadata_error from None
+            raise
+
+
+def _find_metadata_error(exc: BaseException) -> McpError | None:
+    """Find our typed metadata failure in FastMCP's wrapper chain."""
+    cause: BaseException | None = exc
+    visited: set[int] = set()
+    while cause is not None and id(cause) not in visited:
+        visited.add(id(cause))
+        if isinstance(cause, McpError):
+            data = cause.error.data
+            if (
+                cause.error.code == -32603
+                and isinstance(data, dict)
+                and data.get("error") == "dataset_metadata_corrupt"
+                and data.get("metadata_error") is True
+                and isinstance(data.get("dataset_id"), str)
+                and data.get("metadata_field") in Dataset.model_fields
+                and isinstance(data.get("message"), str)
+                and set(data)
+                == {
+                    "error",
+                    "metadata_error",
+                    "dataset_id",
+                    "metadata_field",
+                    "message",
+                }
+            ):
+                return cause
+        cause = cause.__cause__ or cause.__context__
+    return None
+
+
+mcp = FinancialFastMCP("financial-transactions", lifespan=_mcp_lifespan)
 
 # Register tools
 register_transaction_tools(mcp)
@@ -41,6 +101,42 @@ register_dataset_tools(mcp)
 # Prompts
 # ---------------------------------------------------------------------------
 _MONTH_RE = re.compile(r"^[0-9]{4}-(0[1-9]|1[0-2])$")
+
+
+def _prompt_capability_guard(
+    dataset_id: str, prompt_name: str, month: str = "",
+):
+    """Fail closed with an MCP error when persisted metadata is corrupt."""
+    try:
+        return check_prompt_capability(dataset_id, prompt_name, month=month)
+    except CorruptDatasetRowError as exc:
+        raise _prompt_metadata_error(exc) from None
+
+
+def _prompt_metadata_error(exc: CorruptDatasetRowError) -> McpError:
+    """Build a sanitized, machine-identifiable prompt metadata error.
+
+    FastMCP's prompt wrapper catches ``McpError`` and re-raises ``ValueError``
+    using only its text. Include the stable error code and safe field/cause
+    category in that text so the MCP client's protocol error remains
+    identifiable after that wrapper; keep the structured data for runtimes
+    that preserve it.
+    """
+    payload = metadata_corruption_payload(exc)
+    field = str(payload["metadata_field"])
+    safe_field = field.replace("_", " ")
+    if exc.reason.startswith("validation failed"):
+        safe_cause = "validation failed"
+    elif exc.reason.startswith("malformed JSON"):
+        safe_cause = "malformed JSON"
+    else:
+        safe_cause = "invalid stored value"
+    message = (
+        f"dataset_metadata_corrupt: {safe_field} for dataset "
+        f"{exc.dataset_id!r} is corrupt ({safe_cause}); "
+        "prompt generation was refused"
+    )
+    return McpError(ErrorData(code=-32603, message=message, data=payload))
 
 
 def _coverage_months(dataset_id: str) -> Optional[set]:
@@ -58,22 +154,16 @@ def _coverage_months(dataset_id: str) -> Optional[set]:
     - non-empty set → ``coverage_computed`` is True and months are present
                       → KNOWN.
     """
-    try:
-        from financial_mcp.tools.capability_guard import _manager
-        ds = _manager().get_dataset(dataset_id)
-        cap = ds.capability_profile
-        if cap is None:
-            return None  # profile not computed yet → unknown
-        # Explicit computed-state discriminator: no empty-list ambiguity.
-        if not getattr(cap, "coverage_computed", False):
-            return None  # UNKNOWN — producer never ran
-        return set(cap.transaction_month_coverage)
-    except CorruptCapabilityProfileError:
-        # Phase 6.2.5 (Defect B): persisted profile corruption must
-        # never be downgraded to UNKNOWN.
-        raise
-    except Exception:
-        return None
+    from financial_mcp.tools.capability_guard import _manager
+
+    ds = _manager().get_dataset(dataset_id)
+    cap = ds.capability_profile
+    if cap is None:
+        return None  # profile not computed yet → unknown
+    # Explicit computed-state discriminator: no empty-list ambiguity.
+    if not getattr(cap, "coverage_computed", False):
+        return None  # UNKNOWN — producer never ran
+    return set(cap.transaction_month_coverage)
 
 
 @mcp.prompt()
@@ -107,7 +197,7 @@ def monthly_report(month: str = "", *, dataset_id: str) -> str:
 
     # Phase 6.2.2: pass the validated month so branch-specific capability
     # evaluation uses only the selected branch's tool dependencies.
-    guard = check_prompt_capability(dataset_id, "monthly_report", month=month)
+    guard = _prompt_capability_guard(dataset_id, "monthly_report", month=month)
     if guard is not None and guard.get("status") == "unsupported":
         return (
             f"Laporan bulanan untuk dataset {dataset_id!r} tidak dapat "
@@ -135,7 +225,10 @@ def monthly_report(month: str = "", *, dataset_id: str) -> str:
         # Phase 6.2.5 (Defect A): CONFIRMED_EMPTY (coverage_computed=True,
         # months == set()) warns for every month; UNKNOWN (None) never warns.
         _month_no_data_note = ""
-        _coverage = _coverage_months(dataset_id)
+        try:
+            _coverage = _coverage_months(dataset_id)
+        except CorruptDatasetRowError as exc:
+            raise _prompt_metadata_error(exc) from None
         if _coverage is not None and month not in _coverage:
             if _coverage:
                 _coverage_detail = (
@@ -203,7 +296,7 @@ def spending_analysis(
         A prompt string for the LLM to call weekly-aggregation and
         category tools, both scoped to the requested date range.
     """
-    guard = check_prompt_capability(dataset_id, "spending_analysis")
+    guard = _prompt_capability_guard(dataset_id, "spending_analysis")
     if guard is not None and guard.get("status") == "unsupported":
         return (
             f"Analisis pengeluaran untuk dataset {dataset_id!r} tidak dapat "
@@ -249,7 +342,7 @@ def cashflow_check(dataset_id: str) -> str:
         A prompt string instructing the LLM to call summary and
         monthly-trend tools, scoped to the requested dataset.
     """
-    guard = check_prompt_capability(dataset_id, "cashflow_check")
+    guard = _prompt_capability_guard(dataset_id, "cashflow_check")
     if guard is not None and guard.get("status") == "unsupported":
         return (
             f"Pengecekan cashflow untuk dataset {dataset_id!r} tidak dapat "

@@ -4,12 +4,12 @@ Starts the real ``financial_mcp.server`` as a subprocess and talks to it
 through the official MCP Python SDK stdio client
 (``mcp.client.stdio.stdio_client`` + ``mcp.ClientSession``).
 
-Isolation: ``financial_mcp.datasets.repository._DEFAULT_DB_PATH`` is
-derived from the package location (``financial_mcp/../..``) and has no
-environment override, so each test copies the package into ``tmp_path``
-and runs ``python -m financial_mcp.server`` with ``cwd`` and ``PYTHONPATH``
-pointing at that copy.  The server therefore opens
-``tmp_path/srv/datasets.sqlite3`` and never touches the project database.
+Isolation: each test copies the package into ``tmp_path`` and runs
+``python -m financial_mcp.server`` with ``cwd``/``PYTHONPATH`` pointing at
+that copy and ``FINANCIAL_MCP_DB_PATH`` set to the test's own
+``tmp_path/srv/datasets.sqlite3`` (Phase 9.3 / F4: the registry default is
+now a per-user application data directory and is overridable via env, so
+the server never touches the project database).
 
 AC01 subprocess start + MCP initialize handshake
 AC02 tool discovery via the client
@@ -46,9 +46,19 @@ from tests.profile_factory import make_profile
 
 _PKG_DIR = Path(__file__).resolve().parent.parent / "financial_mcp"
 
-#: Writes its PID to argv[1], then runs the real server module.
+#: Duplicates protocol stdout to argv[2] while launching the real server.
 _LAUNCHER = (
-    "import os, runpy, sys; "
+    "import io, os, runpy, sys\n"
+    "class Tee(io.RawIOBase):\n"
+    " def __init__(self, fd, path):\n"
+    "  self.fd = os.dup(fd); self.capture = open(path, 'ab', buffering=0)\n"
+    " def writable(self): return True\n"
+    " def fileno(self): return self.fd\n"
+    " def write(self, data):\n"
+    "  raw = bytes(data); self.capture.write(raw); os.write(self.fd, raw); return len(raw)\n"
+    " def flush(self): self.capture.flush()\n"
+    "sys.stdout = io.TextIOWrapper(Tee(sys.stdout.fileno(), sys.argv[2]), "
+    "encoding='utf-8', write_through=True); "
     "open(sys.argv[1], 'w').write(str(os.getpid())); "
     "runpy.run_module('financial_mcp.server', run_name='__main__')"
 )
@@ -91,6 +101,17 @@ def _corrupt(db_path: Path, dataset_id: str, raw: str) -> None:
 
 def _tool_text(result) -> str:
     return "".join(getattr(c, "text", "") for c in result.content)
+
+
+def _raw_metadata_error_frame(path: Path) -> dict:
+    """Read the server's captured JSON-RPC error line from stdio."""
+    for line in path.read_text(encoding="utf-8").splitlines():
+        frame = json.loads(line)
+        error = frame.get("error")
+        data = error.get("data") if isinstance(error, dict) else None
+        if isinstance(data, dict) and data.get("error") == "dataset_metadata_corrupt":
+            return frame
+    raise AssertionError("raw JSON-RPC metadata error response was not captured")
 
 
 def _assert_no_leak(message: str, root: Path) -> None:
@@ -157,12 +178,17 @@ async def _stdio_server(tmp_path: Path, seed):
         mgr.repo.close()
 
     pidfile = tmp_path / "server.pid"
+    protocol_capture = root / "protocol.jsonl"
     errlog_path = tmp_path / "server.stderr.log"
     params = StdioServerParameters(
         command=sys.executable,
-        args=["-c", _LAUNCHER, str(pidfile)],
+        args=["-c", _LAUNCHER, str(pidfile), str(protocol_capture)],
         cwd=str(root),
-        env={**os.environ, "PYTHONPATH": str(root)},
+        env={
+            **os.environ,
+            "PYTHONPATH": str(root),
+            "FINANCIAL_MCP_DB_PATH": str(db_path),
+        },
     )
     errlog = open(errlog_path, "w", encoding="utf-8")
     try:
@@ -263,15 +289,16 @@ class TestStdioTransport:
         async with _stdio_server(tmp_path, seed) as (session, ids, root, _, _init):
             good_id, bad_id = ids["good"], ids["bad"]
 
-            # AC04: list_datasets fails closed, no partial list.
+            # Corrupt rows are isolated; healthy rows and attributable
+            # metadata errors are returned together without failing the tool.
             r = await session.call_tool("list_datasets", {})
-            assert r.isError
-            msg = _tool_text(r)
-            assert bad_id in msg
-            assert "capability profile" in msg
-            assert "not found" not in msg
-            assert "good" not in msg
-            _assert_no_leak(msg, root)
+            assert not r.isError
+            listing = json.loads(_tool_text(r))
+            assert listing["count"] == 1
+            assert listing["datasets"][0]["dataset_id"] == good_id
+            assert listing["metadata_errors"][0]["dataset_id"] == bad_id
+            assert listing["metadata_errors"][0]["metadata_field"] == "capability_profile"
+            _assert_no_leak(_tool_text(r), root)
 
             r = await session.call_tool("get_dataset_info", {"dataset_id": bad_id})
             assert r.isError
@@ -289,11 +316,20 @@ class TestStdioTransport:
                 await session.get_prompt(
                     "monthly_report", {"month": "2025-01", "dataset_id": bad_id},
                 )
-            pmsg = str(exc_info.value)
+            assert exc_info.value.error.code == -32603
+            pmsg = exc_info.value.error.message
+            assert "dataset_metadata_corrupt" in pmsg
             assert bad_id in pmsg
             assert "capability profile" in pmsg
             assert "Buatkan laporan" not in pmsg  # no fabricated prompt
             _assert_no_leak(pmsg, root)
+            raw_error = _raw_metadata_error_frame(root / "protocol.jsonl")
+            assert raw_error["jsonrpc"] == "2.0"
+            assert raw_error["error"]["code"] == -32603
+            assert raw_error["error"]["data"]["dataset_id"] == bad_id
+            assert raw_error["error"]["data"]["metadata_field"] == "capability_profile"
+            assert "dataset_metadata_corrupt" in raw_error["error"]["message"]
+            _assert_no_leak(json.dumps(raw_error), root)
 
             # AC06: same session/process still serves healthy requests.
             r = await session.call_tool("get_dataset_info", {"dataset_id": good_id})
@@ -329,16 +365,22 @@ class TestStdioTransport:
             assert r.isError
             msg = _tool_text(r)
             assert bad_id in msg
-            assert "validation failed" in msg
-            assert "capability profile" in msg
-            assert '"available_fields"' not in msg  # no fabricated profile JSON
-            assert "status" not in msg  # no per-tool capability payload
+            payload = r.structuredContent
+            assert payload is not None
+            assert payload["error"] == "dataset_metadata_corrupt"
+            assert payload["metadata_field"] == "capability_profile"
+            assert '"available_fields"' not in msg  # no persisted profile dump
+            assert "status" not in payload  # no per-tool capability payload
             _assert_no_leak(msg, root)
 
-            with pytest.raises(McpError):
+            with pytest.raises(McpError) as prompt_exc:
                 await session.get_prompt(
                     "monthly_report", {"month": "2025-01", "dataset_id": bad_id},
                 )
+            assert prompt_exc.value.error.code == -32603
+            assert "dataset_metadata_corrupt" in prompt_exc.value.error.message
+            assert prompt_exc.value.error.data["error"] == "dataset_metadata_corrupt"
+            assert prompt_exc.value.error.data["metadata_field"] == "capability_profile"
 
             # Healthy dataset still works in the same session.
             r = await session.call_tool(

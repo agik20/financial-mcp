@@ -27,12 +27,14 @@ Scenarios covered (spec list 1-16):
 
 import json
 import sqlite3
+from decimal import Decimal
 
 import pytest
 
 from financial_mcp.datasets.manager import DatasetManager
 from financial_mcp.datasets.models import DatasetStatus
 from financial_mcp.datasets.repository import DatasetRepository
+from financial_mcp.es_client import ExactDecimalJsonSerializer
 
 
 # ---------------------------------------------------------------------------
@@ -96,9 +98,29 @@ class FakeIndices:
 
 
 class _JSONSerializer:
-    @staticmethod
-    def dumps(obj):
-        return json.dumps(obj, separators=(",", ":")).encode("utf-8")
+    """Use the same exact Decimal wire serializer as production clients."""
+
+    def __init__(self):
+        self._serializer = ExactDecimalJsonSerializer()
+
+    def dumps(self, obj):
+        return self._serializer.dumps(obj)
+
+
+def test_fake_es_json_serializer_preserves_decimal_as_exact_number():
+    serialized = _JSONSerializer().dumps({"amount": Decimal("123456789012345.67")})
+    assert serialized == b'{"amount":123456789012345.67}'
+
+
+def test_fake_es_bulk_round_trip_preserves_decimal_precision():
+    client = FakeESClient()
+    wire = _JSONSerializer().dumps({"transaction_id": "tx-1", "amount": Decimal("0.10")})
+
+    client.bulk([wire])
+
+    assert client.bulk_documents == [
+        {"transaction_id": "tx-1", "amount": Decimal("0.10")}
+    ]
 
 
 class _FakeOtelSpan:
@@ -154,7 +176,10 @@ class FakeESClient:
 
     def bulk(self, operations, **kw):
         ops = [
-            json.loads(a.decode("utf-8") if isinstance(a, (bytes, bytearray)) else a)
+            json.loads(
+                a.decode("utf-8") if isinstance(a, (bytes, bytearray)) else a,
+                parse_float=Decimal,
+            )
             for a in (operations or [])
         ]
         self.bulk_documents.extend(

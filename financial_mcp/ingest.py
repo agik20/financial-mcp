@@ -1662,6 +1662,24 @@ def _payload_docs(docs):
     ]
 
 
+def _serialize_payload_docs(docs: List[Dict[str, Any]]) -> str:
+    """Encode the temporary ingestion payload without converting Decimal to float."""
+    def decimal_as_text(value: Any) -> str:
+        from decimal import Decimal
+
+        if isinstance(value, Decimal):
+            if not value.is_finite():
+                raise ValueError("non-finite monetary value cannot be serialized")
+            return str(value)
+        raise TypeError(
+            f"Object of type {type(value).__name__} is not JSON serializable"
+        )
+
+    return json.dumps(
+        _payload_docs(docs), ensure_ascii=False, default=decimal_as_text,
+    )
+
+
 def _load_dataset_documents_from_payload(
     payload: str,
     dataset_id: str,
@@ -1691,6 +1709,28 @@ def _load_dataset_documents_from_payload(
                 f"Invalid transaction at row {row_number}: expected object"
             )
         doc_clean = {k: v for k, v in doc.items() if not k.startswith("_")}
+        if allow_subunit:
+            # Decimal values cross this temporary JSON boundary as strings;
+            # restore them exactly before validation and Elasticsearch bulk
+            # serialization instead of passing through binary float.
+            from decimal import Decimal, InvalidOperation
+
+            for field in ("amount", "signed_amount"):
+                value = doc_clean.get(field)
+                if isinstance(value, str):
+                    try:
+                        parsed = Decimal(value)
+                    except InvalidOperation:
+                        raise ValueError(
+                            f"Validation failed at row {row_number}: "
+                            f"invalid monetary value in {field}"
+                        ) from None
+                    if not parsed.is_finite():
+                        raise ValueError(
+                            f"Validation failed at row {row_number}: "
+                            f"non-finite monetary value in {field}"
+                        )
+                    doc_clean[field] = parsed
         try:
             validate_flexible_doc(
                 doc_clean,
@@ -1705,7 +1745,7 @@ def _load_dataset_documents_from_payload(
         if tid in seen:
             raise ValueError(f"Duplicate transaction_id: {tid}")
         seen.add(tid)
-        out.append(doc)
+        out.append(doc_clean)
     return out
 
 
@@ -1981,17 +2021,7 @@ def ingest_dataset_csv(
         _signed_coverage = compute_post_conversion_coverage(docs)
         _tx_month_coverage = compute_transaction_month_coverage(docs)
 
-        import json as _json
-        from decimal import Decimal as _Decimal
-
-        def _decimal_to_float(o: _Decimal) -> float:
-            return float(o)
-
-        payload = _json.dumps(
-            _payload_docs(docs),
-            ensure_ascii=False,
-            default=_decimal_to_float,
-        )
+        payload = _serialize_payload_docs(docs)
         _load_dataset_documents_from_payload(
             payload, dataset_id, currency=currency,
             allow_subunit=allow_subunit,
@@ -2133,39 +2163,64 @@ def main() -> None:
     # wins; explicit overrides that disagree are rejected.  Without a
     # dataset_id, an omitted flag falls back to the legacy default (False).
 
-    # Phase 4 global-alias write guard: if a dataset registry already
-    # exists (i.e. at least one dataset has been created) and the caller
-    # omitted --dataset-id, reject the run before touching ES.  The
-    # dataset-less global-alias write is intentional legacy
-    # compatibility for single-dataset deployments that have NOT yet
-    # registered data; once a dataset record exists the supported path
-    # is to always pass --dataset-id.  An explicit --force-global-alias
-    # opt-out preserves the legacy write for operators who still need
-    # it; programmatic callers (run_ingest directly) are unaffected —
-    # this guard is CLI-only.
-    if not args.dataset_id and not args.force_global_alias:
+    # The explicit legacy override bypasses only the non-empty-registry
+    # refusal, never an unavailable or corrupt registry.
+    if not args.dataset_id:
+        import sqlite3
+        import sys
+
         from financial_mcp.datasets.manager import DatasetManager
+        from financial_mcp.datasets.repository import CorruptDatasetRowError
+
+        manager = None
         try:
-            mgr = DatasetManager()
-            existing = [d for d in mgr.list_datasets() if d.status != "deleted"]
-            if existing:
-                ids = ", ".join(d.dataset_id for d in existing[:3])
-                more = "..." if len(existing) > 3 else ""
-                print(
-                    f"FAIL dataset-less ingestion into the global alias "
-                    f"'financial-transactions-active' is blocked: "
-                    f"dataset registry already contains "
-                    f"{len(existing)} dataset(s) ({ids}{more}). "
-                    f"Pass --dataset-id to target a specific dataset, "
-                    f"or --force-global-alias to use the legacy global "
-                    f"write intentionally.",
-                )
-                raise SystemExit(1)
-        except Exception:
-            # Registry unavailable (no DB file yet, connection error,
-            # etc.) — fall through to the legacy dataset-less path rather
-            # than blocking ingestion for a non-existent registry.
-            pass
+            manager = DatasetManager()
+            existing = [
+                dataset
+                for dataset in manager.list_datasets(include_deleted=True)
+                if dataset.status != "deleted"
+            ]
+        except CorruptDatasetRowError as exc:
+            print(
+                "FAIL dataset-less ingestion is blocked: registry metadata "
+                f"is corrupt for dataset {exc.dataset_id!r} "
+                f"(field {exc.metadata_field}). Repair or restore the "
+                "registry before retrying. No Elasticsearch operation was "
+                "attempted.",
+                file=sys.stderr,
+            )
+            raise SystemExit(1) from exc
+        except (
+            OSError,
+            sqlite3.Error,
+            RuntimeError,
+            ValueError,
+        ) as exc:
+            print(
+                "FAIL dataset-less ingestion is blocked: registry could not "
+                f"be verified ({type(exc).__name__}). Check the registry "
+                "path, permissions, and schema. No Elasticsearch operation "
+                "was attempted.",
+                file=sys.stderr,
+            )
+            raise SystemExit(1) from exc
+        finally:
+            if manager is not None:
+                manager.repo.close()
+
+        if existing and not args.force_global_alias:
+            ids = ", ".join(d.dataset_id for d in existing[:3])
+            more = "..." if len(existing) > 3 else ""
+            print(
+                f"FAIL dataset-less ingestion into the global alias "
+                f"'{LEGACY_ES_INDEX}' is blocked: "
+                f"dataset registry already contains "
+                f"{len(existing)} dataset(s) ({ids}{more}). "
+                f"Pass --dataset-id to target a specific dataset, "
+                f"or --force-global-alias to use the legacy global "
+                f"write intentionally.",
+            )
+            raise SystemExit(1)
 
     if args.csv:
         from financial_mcp.ingest import ingest_dataset_csv as _csv_pipeline

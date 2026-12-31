@@ -41,6 +41,12 @@ Dataset lifecycle states include `created`, `profiling`, `mapping_required`, `va
 
 The mapping used for CSV conversion is persisted as dataset metadata and is also used to compute the dataset capability profile. The MCP tools expose capability inspection and recomputation; there is no interactive MCP mapping editor. For command examples and operational details, see the [User Manual](USER_MANUAL.md).
 
+Transaction dates are canonical calendar dates (`YYYY-MM-DD`) without a
+retained timezone. User-supplied date filters include both calendar-date
+endpoints. Raw transaction queries use stable date and transaction ID ordering
+and return `offset`, `has_more`, and `next_offset`. Category and account filters
+are exact keyword matches that ignore case.
+
 ## Technology stack
 
 - Python 3.11 or newer
@@ -131,20 +137,70 @@ It binds to `127.0.0.1:8765` by default and refuses non-loopback bind addresses.
 
 ## Testing and CI
 
-Run the test suite and type checker from the repository root:
+Run the local non-integration suite and static checks from the repository root:
 
 ```powershell
 uv sync --locked --group dev
-uv run python -m pytest tests/ -q
+uv run python -m pytest tests/ -m "not integration" -q
 uv run python -m mypy financial_mcp/
+uv run python scripts/check_dependency_drift.py
 ```
 
-GitHub Actions runs tests and mypy on Python 3.14 and includes a Gitleaks secret scan. The repository does not currently configure a separate lint job.
+The real Elasticsearch tests are marked `integration`. They fail closed unless
+explicitly enabled and given a verified disposable cluster; they do not
+silently skip or connect when configuration is absent. Use only a temporary,
+unauthenticated Elasticsearch 8.17.0 service with no persistent volume, bound
+to loopback. Do not point these tests at an existing or production cluster.
+Choose one unique cluster name and use the exact same value in both PowerShell
+windows. The following starts an isolated container in the first window:
+
+```powershell
+$clusterName = "financial-mcp-local-replace-with-unique-suffix"
+Write-Output $clusterName
+docker run --rm --name financial-mcp-es-it `
+  --publish 127.0.0.1:9200:9200 `
+  --env "discovery.type=single-node" `
+  --env "xpack.security.enabled=false" `
+  --env "cluster.name=$clusterName" `
+  --env "ES_JAVA_OPTS=-Xms512m -Xmx512m" `
+  docker.elastic.co/elasticsearch/elasticsearch:8.17.0
+```
+
+In another window, set `$clusterName` to that same value. Set integration
+opt-in only after the container is ready. Verify that the live cluster name,
+UUID, and exact version match before running the tests:
+
+```powershell
+$clusterName = "financial-mcp-local-replace-with-unique-suffix"
+$info = Invoke-RestMethod http://127.0.0.1:9200/
+if ($info.cluster_name -ne $clusterName -or
+    $info.version.number -ne "8.17.0" -or
+    -not $info.cluster_uuid) {
+  throw "Elasticsearch identity or version does not match the disposable service."
+}
+$env:FINANCIAL_MCP_ES_INTEGRATION = "1"
+$env:ES_HOST = "http://127.0.0.1:9200"
+$env:ES_API_KEY = ""
+$env:FINANCIAL_MCP_ES_CLUSTER_NAME = $clusterName
+$env:FINANCIAL_MCP_ES_CLUSTER_UUID = $info.cluster_uuid
+uv run python -m pytest tests/test_dashboard_es_e2e.py -m integration -q
+```
+
+The test fixture verifies that identity again before index operations, uses
+per-test `tmp_path` SQLite databases, and deletes only exact physical indices
+recorded as owned by that test. Stopping the container removes the disposable
+cluster. The CI integration job additionally uses a run-and-attempt-specific
+cluster name and database path and publishes its results separately. The
+complete Python matrix, clean-install checks, secret scan, integration test,
+mypy, and dependency-drift validation run in GitHub Actions; a local unit run
+does not claim those hosted checks.
+
+The GitHub Actions workflow is configured to run non-integration tests and clean-install/package smoke checks on Python 3.11, 3.12, 3.13, and 3.14. Hosted run [#52750748602](https://github.com/agik20/financial-mcp/actions/runs/52750748602) passed both matrices, mypy, dependency-drift checks, Elasticsearch integration against disposable Elasticsearch 8.17.0, and Gitleaks on candidate commit `bf78ac07e317a8638e7f7c89d5a25a744e0edda7`. These results validate that commit in CI; they do not establish production deployment or production-data safety, and the candidate has not been merged into `main`. The repository does not currently configure a separate lint job.
 
 ## Known limitations
 
 - SQLite and Elasticsearch updates are coordinated as a recoverable ingestion lifecycle, not one atomic transaction. An ambiguous Elasticsearch alias outcome may require operator investigation and recovery.
-- Recovery reconciliation is available through the Python `DatasetManager` API; it is not exposed as an MCP tool or a command-line recovery command.
+- Stuck ingestion reconciliation is available through `scripts/reconcile_ingestions.py`; inspection and apply are separate commands, and recovery is not exposed as an MCP tool.
 - Deleting a dataset changes its registry lifecycle state; it does not automatically remove Elasticsearch indexes.
 - Reference-dataset scripts expect local CSV files that are not distributed with the repository. They are not generic CSV registration commands.
 - Automatic mapping may not resolve every CSV layout. The MCP interface has no interactive mapping editor; ambiguous mappings require an explicit mapping through the Python ingestion API or a suitable application-specific workflow.

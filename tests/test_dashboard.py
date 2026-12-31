@@ -394,6 +394,65 @@ def test_dashboard_health_and_runtime_endpoints_are_local_observations(
         assert client.get("/static/app.css").status_code == 200
 
 
+@pytest.mark.parametrize(
+    ("column", "raw"),
+    [
+        ("capability_profile", "{broken"),
+        ("locale", "xx_XX"),
+        ("column_mapping", "{broken"),
+        ("value_type_hints", "{broken"),
+    ],
+)
+def test_dashboard_metadata_degradation_does_not_fail_readiness(
+    tmp_path, monkeypatch, column, raw,
+):
+    import sqlite3
+
+    client, dataset_id, db_path, _es = _dashboard_test_client(
+        tmp_path, monkeypatch,
+    )
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            f"UPDATE datasets SET {column} = ? WHERE dataset_id = ?",
+            (raw, dataset_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with client:
+        health = client.get("/api/health")
+        assert health.status_code == 200
+        body = health.json()
+        assert body["sqlite"]["status"] == "ok"
+        assert body["elasticsearch"]["status"] == "ok"
+        assert body["metadata"]["status"] == "degraded"
+        assert body["corrupt_dataset_count"] == 1
+        assert client.get("/api/ready").status_code == 200
+
+        listed = client.get("/api/datasets").json()
+        assert listed["count"] == 0
+        assert listed["metadata_errors"][0]["dataset_id"] == dataset_id
+        assert listed["metadata_errors"][0]["metadata_field"] == column
+
+
+def test_dashboard_readiness_fails_when_elasticsearch_unavailable(tmp_path):
+    db_path = tmp_path / "unavailable.sqlite3"
+    manager = DatasetManager(db_path=str(db_path))
+    manager.repo.close()
+    app = create_app(
+        manager_factory=lambda: DatasetManager(db_path=str(db_path)),
+        es_client_factory=lambda: None,
+    )
+    with TestClient(
+        app,
+        base_url="http://127.0.0.1",
+        client=("127.0.0.1", 50000),
+    ) as client:
+        assert client.get("/api/ready").status_code == 503
+
+
 def test_dashboard_can_register_a_dataset_in_the_sqlite_registry(
     tmp_path, monkeypatch,
 ):

@@ -81,11 +81,70 @@ class IngestSkip(Exception):
     doing: every managed dataset is already ACTIVE with valid metadata."""
 
 
-def _find_dataset(mgr, source_filename: str):
-    for d in mgr.list_datasets():
-        if d.source_filename == source_filename:
-            return d
-    return None
+def discover_targets(mgr, target_keys, key: str):
+    """Two-result correlation of the registry for operator scripts
+    (Phase 9.2 §5.1): classify corrupt rows and duplicate targets before
+    any write.
+
+    *key* is the raw identity column the script matches targets on
+    (``source_filename`` or ``dataset_name``).  Corrupt rows are never
+    constructed as ``Dataset``; they are classified from the raw
+    identity projection only.  Returns
+    ``(healthy_by_key, warnings, stops)`` — every stop condition is
+    collected (no diagnostic is suppressed by an earlier one); a
+    non-empty *stops* means the caller must print each line and exit 2
+    without writing anything.
+    """
+    targets = set(target_keys)
+    identities = mgr.list_dataset_identities(include_deleted=False)
+    healthy, errors = mgr.list_datasets_with_errors(include_deleted=False)
+    identity_by_id = {row["dataset_id"]: row for row in identities}
+    healthy_by_id = {d.dataset_id: d for d in healthy}
+    error_ids = {exc.dataset_id for exc in errors}
+    if set(identity_by_id) != set(healthy_by_id) | error_ids:
+        raise RuntimeError(
+            "dataset identity listing diverged from validated listing; "
+            "refusing to classify targets"
+        )
+
+    warnings = []
+    stops = []
+    for exc in sorted(errors, key=lambda e: e.dataset_id):
+        value = identity_by_id[exc.dataset_id].get(key)
+        if not value:
+            stops.append(
+                f"[fail] cannot classify corrupt row "
+                f"dataset_id={exc.dataset_id}: {key} is NULL/empty"
+            )
+        elif value in targets:
+            stops.append(
+                f"[fail] corrupt metadata for target {value!r} "
+                f"dataset_id={exc.dataset_id}: {exc.reason}"
+            )
+        else:
+            warnings.append(
+                f"[warn] corrupt non-target row dataset_id={exc.dataset_id} "
+                f"{key}={value!r}"
+            )
+
+    groups: dict = {}
+    for row in identities:
+        value = row.get(key)
+        if value in targets:
+            groups.setdefault(value, []).append(row["dataset_id"])
+    for value, ids in groups.items():
+        if len(ids) > 1:
+            stops.append(
+                f"[fail] duplicate target identity {key}={value!r}: "
+                f"dataset_ids={sorted(ids)}"
+            )
+
+    healthy_by_key = {}
+    for ds_id, ds in healthy_by_id.items():
+        value = identity_by_id[ds_id].get(key)
+        if value in targets:
+            healthy_by_key[value] = ds
+    return healthy_by_key, warnings, stops
 
 
 def _file_hash(path: str) -> str:
@@ -225,12 +284,27 @@ def register(mgr, dry_run: bool = False) -> dict:
     creation, no status transition, no metadata update.  It reports
     the planned actions.  For ACTIVE datasets the validation is
     purely on persisted state (no CSV profiling).
+
+    Phase 9.2: before any write the registry is classified per audit
+    §5.1 — corrupt target (A), unclassifiable corrupt row (C) or
+    duplicate target identity (D) stops the run with exit code 2;
+    corrupt non-target rows (B) are printed as warnings.
     """
     from financial_mcp.datasets.models import DatasetStatus
 
+    healthy_by_key, warnings, stops = discover_targets(
+        mgr, DATASETS.keys(), key="source_filename",
+    )
+    for warning in warnings:
+        print(f"  {warning}")
+    if stops:
+        for stop in stops:
+            print(f"  {stop}")
+        raise SystemExit(2)
+
     out: dict = {}
     for fname, spec in DATASETS.items():
-        ds = _find_dataset(mgr, fname)
+        ds = healthy_by_key.get(fname)
 
         # D3: already ACTIVE -> validate, then skip all mutation paths.
         if ds is not None and ds.status == DatasetStatus.ACTIVE:

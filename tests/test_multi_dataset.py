@@ -37,6 +37,23 @@ from financial_mcp.schema.mapper import auto_map
 from financial_mcp.schema.profiler import profile_file
 
 
+def _tool_json_result(result):
+    """Decode direct FastMCP tool results across JSON and MCP result forms."""
+    structured = getattr(result, "structuredContent", None)
+    if structured is not None:
+        return structured
+    if isinstance(result, str):
+        return json.loads(result)
+    text_parts = [
+        content.text
+        for content in getattr(result, "content", [])
+        if getattr(content, "type", None) == "text"
+    ]
+    if text_parts:
+        return json.loads("".join(text_parts))
+    raise AssertionError(f"tool result has no JSON payload: {type(result).__name__}")
+
+
 # ---------------------------------------------------------------------------
 # DatasetManager lifecycle
 # ---------------------------------------------------------------------------
@@ -210,9 +227,11 @@ class TestDatasetMcpTools:
 
     @pytest.mark.asyncio
     async def test_get_dataset_info_unknown_id(self):
-        result = json.loads(await self.mcp._tool_manager._tools["get_dataset_info"].fn(
-            dataset_id="ds_nonexistent"
-        ))
+        result = _tool_json_result(
+            await self.mcp._tool_manager._tools["get_dataset_info"].fn(
+                dataset_id="ds_nonexistent"
+            )
+        )
         assert "error" in result
 
     @pytest.mark.asyncio
@@ -1183,7 +1202,7 @@ class TestToolExecution:
             mcp = self._make_mcp_server()
             fn = self._get_tool_fn(mcp, "get_all_transactions")
             result = _run_async(fn(dataset_id=ds_id))
-            parsed = json.loads(result)
+            parsed = _tool_json_result(result)
             assert parsed.get("status") in ("unsupported", "partial"), (
                 f"expected unsupported/partial guard, got: {parsed}"
             )
@@ -1212,7 +1231,6 @@ class TestToolExecution:
         require_dataset with a dataset_not_found error before the
         capability guard runs.
         """
-        import json
         import financial_mcp.tools.capability_guard as cg
         from financial_mcp.datasets.manager import DatasetManager
 
@@ -1229,7 +1247,7 @@ class TestToolExecution:
             mcp = self._make_mcp_server()
             fn = self._get_tool_fn(mcp, "get_all_transactions")
             result = _run_async(fn(dataset_id="ds_nonexistent999"))
-            parsed = json.loads(result)
+            parsed = _tool_json_result(result)
             assert parsed.get("error") == "dataset_not_found", (
                 f"unknown dataset must be blocked, got: {parsed}"
             )

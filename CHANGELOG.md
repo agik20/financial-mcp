@@ -2,6 +2,28 @@
 
 Product-facing milestones, organized by project phase rather than release date.
 
+## Unreleased (local candidate; not yet released)
+
+### User-visible changes
+
+- Added explicit `id_ID` and `en_US` monetary locale parsing for CSV ingestion while preserving legacy parsing when no locale is selected.
+- Preserved monetary values as `Decimal` through conversion and Elasticsearch bulk serialization. Whole-unit datasets retain `HALF_UP` rounding; subunit values are accepted only at the precision supported by the Elasticsearch mapping.
+- Isolated malformed persisted `column_mapping`, `value_type_hints`, locale, and capability-profile metadata during listing and exposed sanitized, field-specific diagnostics instead of returning corrupted records as healthy datasets.
+- Clarified transaction query behavior: date ranges include both endpoints, category and account filters are exact case-insensitive matches, and raw transaction results support bounded offset pagination.
+
+### Compatibility changes
+
+- Subunit monetary values with more than two fractional digits are rejected rather than being silently rounded by the Elasticsearch `scaled_float` mapping.
+- Dataset locale is persisted and applies to future ingestion only. Existing indexed data is not rewritten when locale or subunit settings change.
+- The default SQLite registry location is now per-user application data. Existing explicit `FINANCIAL_MCP_DB_PATH` configurations remain supported, and repository-root legacy registries require an explicit migration or path selection.
+
+### Operational changes
+
+- Added a verified, copy-based legacy SQLite registry migration utility. It refuses to overwrite an existing target and leaves the source registry untouched.
+- Added read-only recovery inspection, WAL-mode refusal, and explicit apply/force-fail gates with alias-state safeguards; inspection does not automatically proceed to mutation.
+- Configured CI unit tests and clean-install smoke checks for Python 3.11, 3.12, 3.13, and 3.14.
+- Recorded hosted validation for candidate commit `b14a06a729ddd51d5cb38b04f1d3682b71dd905b`: [Actions run #52670889956](https://github.com/agik20/financial-mcp/actions/runs/52670889956) passed both Python matrices, mypy, dependency-drift checks, disposable Elasticsearch 8.17.0 integration tests, and Gitleaks. This is CI evidence only, not a production deployment or production-data safety assessment; the candidate remains unreleased and unmerged.
+
 ## Phase 7 - Local operations dashboard
 
 - Added an optional web dashboard, loopback-bound by default, for dataset status, CSV uploads, ingestion history, Elasticsearch index observations, and local service health.

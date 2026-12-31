@@ -26,7 +26,7 @@ from financial_mcp.datasets.models import (
     IngestionRecord,
     IngestionStartSnapshot,
 )
-from financial_mcp.datasets.repository import DatasetRepository, _DEFAULT_DB_PATH
+from financial_mcp.datasets.repository import DatasetRepository, default_db_path
 from financial_mcp.datasets.models import CapabilityProfile
 
 
@@ -56,10 +56,13 @@ class DatasetManager:
         self,
         repo: Optional[DatasetRepository] = None,
         db_path: str = "",
+        read_only: bool = False,
     ) -> None:
         if repo is None:
-            path = db_path or _DEFAULT_DB_PATH
-            repo = DatasetRepository(path)
+            # Phase 9.3 (F4): explicit db_path > FINANCIAL_MCP_DB_PATH >
+            # platform data dir (resolved at call time).
+            path = db_path or default_db_path()
+            repo = DatasetRepository(path, read_only=read_only)
         self.repo = repo
 
     # -- CRUD --------------------------------------------------------------
@@ -95,6 +98,9 @@ class DatasetManager:
 
     def list_datasets_with_errors(self, include_deleted: bool = False):
         return self.repo.list_datasets_with_errors(include_deleted=include_deleted)
+
+    def list_dataset_identities(self, include_deleted: bool = False):
+        return self.repo.list_dataset_identities(include_deleted=include_deleted)
 
     def get_dataset(self, dataset_id: str) -> Dataset:
         ds = self.repo.get_dataset(dataset_id)
@@ -615,6 +621,9 @@ class DatasetManager:
     def reconcile_stuck_ingestions(
         self,
         resolve_alias_target: "Callable[[str], Optional[str]]",
+        *,
+        apply: bool = True,
+        dataset_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Detect and reconcile datasets stuck in INGESTING status.
 
@@ -661,12 +670,89 @@ class DatasetManager:
             A list of diagnostic dicts, one per stuck dataset:
             ``{"dataset_id", "action", "detail"}`` where ``action`` is
             one of ``"recovered"`` or ``"ambiguous"``.
+
+            Phase 9.2: the registry listing isolates corrupt rows —
+            a dataset whose persisted locale or capability profile fails
+            validation is never reconstructed (and therefore never mutates
+            state). It is reported as an entry with
+            ``action="skipped_corrupt"`` whose detail states metadata is
+            corrupt and ingestion history was not inspected, so the open-record
+            state is unknown.  An I/O failure while reading a dataset's
+            ingestion history (``sqlite3.Error`` or ``OSError``) produces
+            the same read-only diagnostic with the note that history
+            inspection failed; any other exception propagates.  Healthy
+            datasets keep their prior behavior; corrupt rows are never
+            written to.
         """
+        if not apply:
+            # Run the exact apply decision tree against an in-memory SQLite
+            # snapshot. This preserves meaningful predictions while making
+            # it impossible for this call to write to the source registry.
+            snapshot = sqlite3.connect(":memory:")
+            self.repo.conn.backup(snapshot)
+            snapshot.row_factory = sqlite3.Row
+            snapshot.execute("PRAGMA foreign_keys = ON")
+            shadow_repo = DatasetRepository.__new__(DatasetRepository)
+            shadow_repo.db_path = ":memory:"
+            shadow_repo.read_only = False
+            shadow_repo._conn = snapshot
+            shadow = DatasetManager(repo=shadow_repo)
+            try:
+                predicted = shadow.reconcile_stuck_ingestions(
+                    resolve_alias_target,
+                    apply=True,
+                    dataset_id=dataset_id,
+                )
+            finally:
+                shadow_repo.close()
+            return [
+                {**entry, "predicted": True, "predicted_action": entry["action"]}
+                for entry in predicted
+            ]
+
         from financial_mcp.datasets.models import DatasetStatus
         from financial_mcp.es_client import dataset_alias
 
         results: List[Dict[str, Any]] = []
-        for ds in self.repo.list_datasets():
+        datasets, corrupt = self.repo._load_dataset_rows()
+        for exc in corrupt:
+            if dataset_id is not None and exc.dataset_id != dataset_id:
+                continue
+            results.append({
+                "dataset_id": exc.dataset_id,
+                "action": "skipped_corrupt",
+                "detail": (
+                    f"persisted metadata for dataset {exc.dataset_id!r} is "
+                    f"corrupt ({type(exc).__name__}); metadata was not "
+                    "inspected and its ingestion history was not read; "
+                    "the open-record state is unknown. Repair the stored "
+                    "metadata using its relevant repair path, then reconcile again."
+                ),
+            })
+        for ds in datasets:
+            if dataset_id is not None and ds.dataset_id != dataset_id:
+                continue
+            # Phase 9.2.1: per-dataset ingestion-history read with a
+            # narrow fault boundary.  Only I/O-level failures
+            # (``sqlite3.Error``, ``OSError``) are isolated into the
+            # read-only diagnostic — a programming error must propagate
+            # rather than be silently downgraded to a skipped row.
+            # Nothing has been mutated at this point.
+            try:
+                history = self.repo.ingestion_history(ds.dataset_id)
+            except (sqlite3.Error, OSError) as exc:
+                results.append({
+                    "dataset_id": ds.dataset_id,
+                    "action": "skipped_corrupt",
+                    "detail": (
+                        f"ingestion history inspection failed for dataset "
+                        f"{ds.dataset_id!r} ({type(exc).__name__}: "
+                        f"{exc}); the open-record state is unknown. No "
+                        "dataset state was changed; inspect the durable "
+                        "ingestion history manually and reconcile again."
+                    ),
+                })
+                continue
             if ds.status == DatasetStatus.ACTIVE:
                 # Phase 6.3.1 (P0): repair the legacy intermediate state
                 # ACTIVE + open record.  The pre-6.3.1 in_progress path
@@ -675,7 +761,6 @@ class DatasetManager:
                 # the old reconcile skipped forever (it only scanned
                 # INGESTING).  The alias remains the ground truth; no write
                 # is ever driven by an unresolvable lookup.
-                history = self.repo.ingestion_history(ds.dataset_id)
                 last_ing = history[0] if history else None
                 if last_ing is None or last_ing.status != "in_progress":
                     continue
@@ -745,7 +830,6 @@ class DatasetManager:
             if ds.status != DatasetStatus.INGESTING:
                 continue
 
-            history = self.repo.ingestion_history(ds.dataset_id)
             # Phase 6.3 (D4): ingestion_history is ordered created_at DESC,
             # so the NEWEST attempt is history[0].  The pre-6.3 code read
             # history[-1] — the OLDEST record — so any dataset with more
@@ -1187,18 +1271,13 @@ class DatasetManager:
                 f"dataset {dataset_id!r} is {ds.status!r}, not INGESTING; "
                 "nothing to force-fail"
             )
-        ok = self.repo.conditional_fail(
-            dataset_id, from_status=DatasetStatus.INGESTING, reason=reason,
-        )
+        # Dataset transition and closing the latest in-progress attempt are
+        # one SQLite transaction, so a crash cannot leave half-applied state.
+        ok = self.repo.force_fail_ingestion(dataset_id, reason)
         if not ok:
             return False, (
                 f"dataset {dataset_id!r} changed state concurrently; "
                 "no write performed"
-            )
-        history = self.repo.ingestion_history(dataset_id)
-        if history and history[0].status == "in_progress":
-            self.repo.complete_ingestion(
-                history[0].ingestion_id, "failed", reason,
             )
         return True, f"dataset {dataset_id!r} force-failed from INGESTING"
 

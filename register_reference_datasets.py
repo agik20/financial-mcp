@@ -27,7 +27,7 @@ Run from the project root.
 import argparse
 import logging
 import os
-from typing import Optional
+from typing import Any, Optional
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
 logger = logging.getLogger("register_datasets")
@@ -63,20 +63,13 @@ _SPEC_A = _Spec(
 # in exactly one place.
 from scripts.register_bc_only import _B, _C as _BC  # noqa: E402
 
-_SPEC_BY_FILENAME = {
+_SPEC_BY_FILENAME: dict[str, Any] = {
     os.path.basename(_SPEC_A.path): _SPEC_A,
     os.path.basename(_B.path): _B,
     os.path.basename(_BC.path): _BC,
 }
 
 _DATASET_A_FILENAME = os.path.basename(_SPEC_A.path)
-
-
-def _find_dataset(mgr, source_filename: str):
-    for d in mgr.list_datasets():
-        if d.source_filename == source_filename:
-            return d
-    return None
 
 
 def _refresh_metadata(ds, spec, dry_run: bool, mgr):
@@ -250,7 +243,10 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--db-path", default="",
-        help="SQLite metadata DB path (default: repo-level datasets.sqlite3)",
+        help=(
+            "SQLite metadata DB path (default: FINANCIAL_MCP_DB_PATH or the "
+            "per-user application data directory)"
+        ),
     )
     parser.add_argument(
         "--dry-run", action="store_true",
@@ -267,11 +263,23 @@ def main() -> None:
 
     mgr = DatasetManager(db_path=args.db_path)
 
+    from scripts.register_bc_only import discover_targets
+
+    healthy_by_key, warnings, stops = discover_targets(
+        mgr, _SPEC_BY_FILENAME.keys(), key="source_filename",
+    )
+    for warning in warnings:
+        print(f"  {warning}")
+    if stops:
+        for stop in stops:
+            print(f"  {stop}")
+        raise SystemExit(2)
+
     summary = []
     for fname, spec in _SPEC_BY_FILENAME.items():
         print(f"\n{'='*60}\n{spec.name}  ({spec.path})\n{'='*60}")
 
-        ds = _find_dataset(mgr, fname)
+        ds = healthy_by_key.get(fname)
         if ds is None:
             if args.dry_run:
                 print(f"  [dry-run] would create dataset for {spec.name} "

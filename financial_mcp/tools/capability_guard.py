@@ -7,19 +7,89 @@ safe to import from anywhere.
 """
 
 import json
-from typing import Any, Dict, FrozenSet, Optional
+from typing import Any, Dict, Optional
+
+from mcp.types import CallToolResult, TextContent
 
 from financial_mcp.datasets.manager import DatasetManager, DatasetNotFound
-from financial_mcp.datasets.models import DatasetStatus
+from financial_mcp.datasets.models import Dataset, DatasetStatus
+from financial_mcp.datasets.repository import CorruptDatasetRowError
 from financial_mcp.es_client import DATASET_ID_RE
 
 __all__ = [
+    "DatasetRequirementError",
     "check_optional_filter_capability",
     "check_prompt_capability",
     "check_tool_capability",
     "guard_response",
     "require_dataset",
 ]
+
+
+class DatasetRequirementError(Exception):
+    """Expected dataset selection or lifecycle failure at the query gate."""
+
+    def __init__(
+        self,
+        code: str,
+        tool_name: str,
+        message: str,
+        dataset_id: Optional[str] = None,
+        status: Optional[str] = None,
+    ) -> None:
+        self.code = code
+        self.tool_name = tool_name
+        self.message = message
+        self.dataset_id = dataset_id
+        self.status = status
+        super().__init__(message)
+
+    def as_payload(self) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "error": self.code,
+            "tool": self.tool_name,
+            "message": self.message,
+        }
+        if self.dataset_id is not None:
+            payload["dataset_id"] = self.dataset_id
+        if self.status is not None:
+            payload["status"] = self.status
+        return payload
+
+
+def metadata_corruption_payload(exc: CorruptDatasetRowError) -> Dict[str, Any]:
+    """Return a stable MCP payload without exposing stored values/details."""
+    return {
+        "error": "dataset_metadata_corrupt",
+        "metadata_error": True,
+        "dataset_id": exc.dataset_id,
+        "metadata_field": exc.metadata_field,
+        "message": f"Dataset {exc.dataset_id!r} has corrupt metadata and cannot be queried.",
+    }
+
+
+def structured_error_result(payload: Dict[str, Any]) -> CallToolResult:
+    """Build an MCP error result with readable and machine-readable JSON."""
+    return CallToolResult(
+        content=[TextContent(
+            type="text",
+            text=json.dumps(payload, indent=2, ensure_ascii=False),
+        )],
+        structuredContent=payload,
+        isError=True,
+    )
+
+
+def dataset_error_result(
+    exc: DatasetRequirementError | CorruptDatasetRowError,
+) -> CallToolResult:
+    """Return a structured MCP tool error without leaking corrupt values."""
+    payload = (
+        exc.as_payload()
+        if isinstance(exc, DatasetRequirementError)
+        else metadata_corruption_payload(exc)
+    )
+    return structured_error_result(payload)
 
 
 def _manager() -> DatasetManager:
@@ -32,12 +102,11 @@ def _manager() -> DatasetManager:
 def require_dataset(
     dataset_id: Optional[str],
     tool_name: str,
-) -> Optional[Dict[str, Any]]:
+) -> Dataset:
     """Enforce an explicit, registry-verified dataset before a financial query.
 
-    Returns ``None`` when *dataset_id* is valid and the dataset exists in
-    an eligible (queryable) state, otherwise a structured error dict the
-    caller should serialise and return without touching Elasticsearch.
+    Returns the validated dataset or raises a typed expected failure.
+    Corrupt persisted metadata propagates as ``CorruptDatasetRowError``.
 
     Phase 6.1.1: eliminates the empty-``dataset_id`` global-alias bypass.
     Every financial query must name a concrete dataset; there is no
@@ -52,49 +121,38 @@ def require_dataset(
     """
     raw = dataset_id if dataset_id is not None else ""
     if not raw.strip():
-        return {
-            "error": "dataset_id_required",
-            "tool": tool_name,
-            "message": "dataset_id must be a non-empty dataset ID. Use "
-                       "list_datasets to discover available datasets and "
-                       "pass the chosen ID explicitly.",
-        }
+        raise DatasetRequirementError(
+            "dataset_id_required", tool_name,
+            "dataset_id must be a non-empty dataset ID. Use list_datasets "
+            "to discover available datasets and pass the chosen ID explicitly.",
+        )
     if not DATASET_ID_RE.match(raw):
-        return {
-            "error": "invalid_dataset_id",
-            "tool": tool_name,
-            "dataset_id": raw,
-            "message": f"invalid dataset_id format: {raw!r}. Expected "
-                       "ds_<3-40 lowercase alphanumerics/underscores>.",
-        }
+        raise DatasetRequirementError(
+            "invalid_dataset_id", tool_name,
+            f"invalid dataset_id format: {raw!r}. Expected "
+            "ds_<3-40 lowercase alphanumerics/underscores>.", dataset_id=raw,
+        )
     try:
         ds = _manager().get_dataset(raw)
     except DatasetNotFound:
-        return {
-            "error": "dataset_not_found",
-            "tool": tool_name,
-            "dataset_id": raw,
-            "message": f"dataset {raw!r} not found in the registry. Use "
-                       "list_datasets to see available dataset IDs.",
-        }
+        raise DatasetRequirementError(
+            "dataset_not_found", tool_name,
+            f"dataset {raw!r} not found in the registry. Use list_datasets "
+            "to see available dataset IDs.", dataset_id=raw,
+        ) from None
     if ds.status == DatasetStatus.DELETED:
-        return {
-            "error": "dataset_not_found",
-            "tool": tool_name,
-            "dataset_id": ds.dataset_id,
-            "message": f"dataset {ds.dataset_id!r} has been deleted and "
-                       "can no longer be queried.",
-        }
+        raise DatasetRequirementError(
+            "dataset_not_found", tool_name,
+            f"dataset {ds.dataset_id!r} has been deleted and can no longer be queried.",
+            dataset_id=ds.dataset_id,
+        )
     if ds.status not in (DatasetStatus.CREATED, DatasetStatus.ACTIVE):
-        return {
-            "error": "dataset_not_active",
-            "tool": tool_name,
-            "dataset_id": ds.dataset_id,
-            "status": ds.status,
-            "message": f"dataset {ds.dataset_id!r} is in status "
-                       f"{ds.status!r} and is not eligible for queries.",
-        }
-    return None
+        raise DatasetRequirementError(
+            "dataset_not_active", tool_name,
+            f"dataset {ds.dataset_id!r} is in status {ds.status!r} and is not eligible for queries.",
+            dataset_id=ds.dataset_id, status=str(ds.status),
+        )
+    return ds
 
 
 def check_tool_capability(
@@ -119,7 +177,7 @@ def check_tool_capability(
     mgr = _manager()
     try:
         dataset = mgr.get_dataset(dataset_id)
-    except LookupError:
+    except DatasetNotFound:
         return {
             "status": "unsupported",
             "tool": tool_name,
@@ -191,8 +249,9 @@ def check_prompt_capability(
     the *unselected* branch does not degrade the result.
     """
     # L2: canonical status gate — identical to the guard used by tools
-    status_guard = require_dataset(dataset_id, prompt_name)
-    if status_guard is not None:
+    try:
+        require_dataset(dataset_id, prompt_name)
+    except DatasetRequirementError as status_error:
         # Normalise the canonical status-gate guard into the guard shape
         # the prompt handler understands ("status" key).  The raw
         # require_dataset dict uses "error" for the code; the handler
@@ -200,20 +259,20 @@ def check_prompt_capability(
         # rejection text.  Both error types (dataset_not_found and
         # dataset_not_active) map to "unsupported" — the handler
         # prints the "message" field either way.
-        code = status_guard.get("error", "unknown")
+        code = status_error.code
         return {
             "status": "unsupported",
             "prompt": prompt_name,
-            "dataset_id": dataset_id,
+            "dataset_id": status_error.dataset_id or dataset_id,
             "error": code,
-            "status_detail": status_guard.get("status", ""),
+            "status_detail": status_error.status or "",
             "missing_capabilities": [],
-            "message": status_guard.get("message", f"dataset error: {code}"),
+            "message": status_error.message,
         }
     mgr = _manager()
     try:
         dataset = mgr.get_dataset(dataset_id)
-    except LookupError:
+    except DatasetNotFound:
         return {
             "status": "unsupported",
             "prompt": prompt_name,
@@ -325,7 +384,7 @@ def check_optional_filter_capability(
     mgr = _manager()
     try:
         dataset = mgr.get_dataset(dataset_id)
-    except LookupError:
+    except DatasetNotFound:
         return None  # unknown dataset — the tool's own guard handles it
     profile = dataset.capability_profile
     if profile is None:

@@ -27,6 +27,7 @@ load_dotenv(dotenv_path=_ENV_FILE, override=False)
 # --- Elasticsearch -----------------------------------------------------------
 ES_HOST: str = os.getenv("ES_HOST", "http://localhost:9200")
 ES_API_KEY: Optional[str] = os.getenv("ES_API_KEY")
+ES_INTEGRATION_OPT_IN: str = os.getenv("FINANCIAL_MCP_ES_INTEGRATION", "")
 
 # The application queries the stable alias below -- never a physical index.
 ES_INDEX: str = "financial-transactions-active"

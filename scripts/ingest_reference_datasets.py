@@ -25,15 +25,12 @@ REFERENCE_DATASETS = [
 ]
 
 
-def _decimal_default(obj) -> float:
-    """JSON serializer for Decimal monetary values (F-061).
-
-    A float is the correct wire form: it matches what json.load() returns
-    for the sub-unit values in the source CSVs, and the ES sub-unit
-    mapping (scaled_float) accepts it with full precision.
-    """
+def _decimal_default(obj) -> str:
+    """Preserve Decimal values exactly across JSON serialization."""
     if isinstance(obj, Decimal):
-        return float(obj)
+        if not obj.is_finite():
+            raise ValueError("non-finite monetary values cannot be serialized")
+        return str(obj)
     raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
 
 
@@ -43,11 +40,24 @@ def main() -> None:
                         help="Profile + convert, but do not write to ES")
     args = parser.parse_args()
 
+    # Phase 9.2 §5.1: classify corrupt rows and duplicate targets from
+    # the raw identity projection before any ingestion.  This script is
+    # keyed on dataset_name.
+    from scripts.register_bc_only import discover_targets
+
     mgr = DatasetManager()
-    existing = {d.dataset_name: d for d in mgr.list_datasets()}
+    healthy_by_key, warnings, stops = discover_targets(
+        mgr, [name for name, _, _ in REFERENCE_DATASETS], key="dataset_name",
+    )
+    for warning in warnings:
+        print(warning)
+    if stops:
+        for stop in stops:
+            print(stop)
+        raise SystemExit(2)
 
     for name, currency, path in REFERENCE_DATASETS:
-        ds = existing.get(name)
+        ds = healthy_by_key.get(name)
         if ds is None:
             print(f"[skip] {name!r} not registered; run register script first")
             continue

@@ -2161,7 +2161,148 @@ class TestCliAllowSubunitFlag:
 class TestGlobalAliasWriteGuard:
     """Phase 4: dataset-less CLI ingestion is blocked when a dataset
     registry already contains at least one non-deleted dataset;
-    --force-global-alias or passing --dataset-id bypasses the guard."""
+    --force-global-alias bypasses only that non-empty-registry refusal."""
+
+    @pytest.mark.parametrize(
+        ("column", "raw"),
+        [
+            ("column_mapping", "{broken-column-mapping"),
+            ("value_type_hints", "{broken-value-type-hints"),
+        ],
+    )
+    @pytest.mark.parametrize("force_global_alias", [False, True])
+    def test_datasetless_ingestion_fails_closed_for_corrupt_metadata(
+        self, tmp_path, monkeypatch, capsys, column, raw, force_global_alias,
+    ):
+        import sqlite3
+        import financial_mcp.ingest as mod
+        from financial_mcp.datasets.manager import DatasetManager
+
+        db_path = tmp_path / "corrupt-registry.sqlite3"
+        manager = DatasetManager(db_path=str(db_path))
+        dataset = manager.create_dataset(name="corrupt metadata")
+        manager.repo.close()
+        with sqlite3.connect(db_path) as connection:
+            connection.execute(
+                f"UPDATE datasets SET {column} = ? WHERE dataset_id = ?",
+                (raw, dataset.dataset_id),
+            )
+        monkeypatch.setenv("FINANCIAL_MCP_DB_PATH", str(db_path))
+
+        def reject_ingestion(*_args, **_kwargs):
+            pytest.fail("global alias ingestion was attempted")
+
+        monkeypatch.setattr(mod, "run_ingest", reject_ingestion)
+        monkeypatch.setattr(mod, "create_es_client", reject_ingestion)
+        argv = ["x", "--data-path", "f.json"]
+        if force_global_alias:
+            argv.append("--force-global-alias")
+        monkeypatch.setattr("sys.argv", argv)
+
+        with pytest.raises(SystemExit) as exc_info:
+            mod.main()
+
+        assert exc_info.value.code == 1
+        error = capsys.readouterr().err
+        assert "registry metadata is corrupt" in error
+        assert dataset.dataset_id in error
+        assert column in error
+        assert raw not in error
+        assert "No Elasticsearch operation was attempted" in error
+
+    @pytest.mark.parametrize(
+        ("column", "raw"),
+        [
+            ("column_mapping", "{broken-deleted-column-mapping"),
+            ("value_type_hints", "{broken-deleted-value-type-hints"),
+        ],
+    )
+    @pytest.mark.parametrize("force_global_alias", [False, True])
+    def test_datasetless_ingestion_fails_closed_for_corrupt_deleted_metadata(
+        self, tmp_path, monkeypatch, capsys, column, raw, force_global_alias,
+    ):
+        import sqlite3
+        import financial_mcp.ingest as mod
+        from financial_mcp.datasets.manager import DatasetManager
+
+        db_path = tmp_path / "corrupt-deleted-registry.sqlite3"
+        manager = DatasetManager(db_path=str(db_path))
+        dataset = manager.create_dataset(name="deleted corrupt metadata")
+        manager.repo.close()
+        with sqlite3.connect(db_path) as connection:
+            connection.execute(
+                f"UPDATE datasets SET status = 'deleted', {column} = ? "
+                "WHERE dataset_id = ?",
+                (raw, dataset.dataset_id),
+            )
+        monkeypatch.setenv("FINANCIAL_MCP_DB_PATH", str(db_path))
+
+        def reject_ingestion(*_args, **_kwargs):
+            pytest.fail("global alias ingestion was attempted")
+
+        monkeypatch.setattr(mod, "run_ingest", reject_ingestion)
+        monkeypatch.setattr(mod, "create_es_client", reject_ingestion)
+        argv = ["x", "--data-path", "f.json"]
+        if force_global_alias:
+            argv.append("--force-global-alias")
+        monkeypatch.setattr("sys.argv", argv)
+
+        with pytest.raises(SystemExit) as exc_info:
+            mod.main()
+
+        assert exc_info.value.code == 1
+        error = capsys.readouterr().err
+        assert "registry metadata is corrupt" in error
+        assert dataset.dataset_id in error
+        assert column in error
+        assert raw not in error
+        assert "No Elasticsearch operation was attempted" in error
+
+    @pytest.mark.parametrize("force_global_alias", [False, True])
+    def test_datasetless_ingestion_fails_closed_when_registry_listing_fails(
+        self, tmp_path, monkeypatch, capsys, force_global_alias,
+    ):
+        import sqlite3
+        import financial_mcp.ingest as mod
+        import financial_mcp.datasets.manager as manager_module
+        from financial_mcp.datasets.manager import DatasetManager
+
+        db_path = tmp_path / "inaccessible-registry.sqlite3"
+        manager = DatasetManager(db_path=str(db_path))
+        manager.repo.close()
+        monkeypatch.setenv("FINANCIAL_MCP_DB_PATH", str(db_path))
+        closed = []
+
+        class FailingRegistry:
+            repo = type("Repository", (), {"close": lambda _self: closed.append(True)})()
+
+            def list_datasets(self, include_deleted=False):
+                raise sqlite3.OperationalError("private database failure detail")
+
+        monkeypatch.setattr(
+            manager_module, "DatasetManager", lambda: FailingRegistry(),
+        )
+
+        def reject_ingestion(*_args, **_kwargs):
+            pytest.fail("global alias ingestion was attempted")
+
+        monkeypatch.setattr(mod, "run_ingest", reject_ingestion)
+        monkeypatch.setattr(mod, "create_es_client", reject_ingestion)
+        argv = ["x", "--data-path", "f.json"]
+        if force_global_alias:
+            argv.append("--force-global-alias")
+        monkeypatch.setattr("sys.argv", argv)
+
+        with pytest.raises(SystemExit) as exc_info:
+            mod.main()
+
+        assert exc_info.value.code == 1
+        error = capsys.readouterr().err
+        assert "registry could not be verified" in error
+        assert "OperationalError" in error
+        assert "private database failure detail" not in error
+        assert "No Elasticsearch operation was attempted" in error
+        assert closed == [True]
 
     def test_blocked_when_dataset_exists(self, tmp_path, monkeypatch, capsys):
         import financial_mcp.ingest as mod
@@ -2236,6 +2377,35 @@ class TestGlobalAliasWriteGuard:
         monkeypatch.setattr("sys.argv", ["x", "--data-path", "f.json"])
         mod.main()
         assert seen.get("run") is True
+
+    def test_allowed_with_healthy_deleted_dataset(self, tmp_path, monkeypatch, capsys):
+        import sqlite3
+        import financial_mcp.ingest as mod
+        from financial_mcp.datasets.manager import DatasetManager
+
+        db = str(tmp_path / "deleted-registry.sqlite3")
+        manager = DatasetManager(db_path=db)
+        dataset = manager.create_dataset(name="deleted")
+        manager.repo.close()
+        with sqlite3.connect(db) as connection:
+            connection.execute(
+                "UPDATE datasets SET status = 'deleted' WHERE dataset_id = ?",
+                (dataset.dataset_id,),
+            )
+        monkeypatch.setenv("FINANCIAL_MCP_DB_PATH", db)
+        seen = {}
+
+        def fake_run(path, *, dataset_id=None, allow_subunit=None):
+            seen["dataset_id"] = dataset_id
+            result = mod.IngestResult()
+            result.success = True
+            return result
+
+        monkeypatch.setattr(mod, "run_ingest", fake_run)
+        monkeypatch.setattr("sys.argv", ["x", "--data-path", "f.json"])
+        mod.main()
+
+        assert seen["dataset_id"] is None
 
     def test_force_global_alias_bypasses_guard(self, tmp_path, monkeypatch, capsys):
         import financial_mcp.ingest as mod

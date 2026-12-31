@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from pydantic import ValidationError
 
+from financial_mcp.datasets.db_path import resolve_or_raise, sqlite_readonly_uri
 from financial_mcp.datasets.models import (
     CapabilityProfile,
     Dataset,
@@ -25,7 +26,23 @@ from financial_mcp.datasets.models import (
 )
 
 
-class CorruptCapabilityProfileError(RuntimeError):
+class CorruptDatasetRowError(Exception):
+    """Base class for persisted dataset-row metadata corruption."""
+
+    def __init__(
+        self,
+        dataset_id: str,
+        reason: str,
+        message: str,
+        metadata_field: str = "dataset",
+    ) -> None:
+        self.dataset_id = dataset_id
+        self.reason = reason
+        self.metadata_field = metadata_field
+        super().__init__(message)
+
+
+class CorruptCapabilityProfileError(CorruptDatasetRowError, RuntimeError):
     """A persisted ``capability_profile`` row is unreadable or invalid.
 
     Phase 6.2.5 (Defect B): corruption must fail closed — never be
@@ -35,15 +52,16 @@ class CorruptCapabilityProfileError(RuntimeError):
     """
 
     def __init__(self, dataset_id: str, reason: str) -> None:
-        self.dataset_id = dataset_id
-        self.reason = reason
         super().__init__(
+            dataset_id,
+            reason,
             f"persisted capability profile for dataset {dataset_id!r} is "
-            f"invalid: {reason}"
+            f"invalid: {reason}",
+            metadata_field="capability_profile",
         )
 
 
-class CorruptLocaleError(ValueError):
+class CorruptLocaleError(CorruptDatasetRowError, ValueError):
     """A persisted ``locale`` value is not a supported locale tag.
 
     Phase 8.2 Stage 2.2: fails closed like
@@ -54,10 +72,24 @@ class CorruptLocaleError(ValueError):
     """
 
     def __init__(self, dataset_id: str, reason: str) -> None:
-        self.dataset_id = dataset_id
-        self.reason = reason
         super().__init__(
-            f"persisted locale for dataset {dataset_id!r} is invalid: {reason}"
+            dataset_id,
+            reason,
+            f"persisted locale for dataset {dataset_id!r} is invalid: {reason}",
+            metadata_field="locale",
+        )
+
+
+class CorruptDatasetFieldError(CorruptDatasetRowError, ValueError):
+    """A persisted dataset field cannot be decoded or validated."""
+
+    def __init__(self, dataset_id: str, metadata_field: str, reason: str) -> None:
+        super().__init__(
+            dataset_id,
+            reason,
+            f"persisted {metadata_field} for dataset {dataset_id!r} is "
+            f"invalid: {reason}",
+            metadata_field=metadata_field,
         )
 
 
@@ -105,9 +137,13 @@ _SCHEMA_MIGRATIONS: Dict[int, List[str]] = {
     ],
 }
 
-_DEFAULT_DB_PATH = os.path.normpath(
-    os.path.join(os.path.dirname(__file__), "..", "..", "datasets.sqlite3")
-)
+#: Phase 9.3 (F4): the registry default is resolved at *call* time by
+#: :func:`financial_mcp.datasets.db_path.resolve_or_raise` — never a
+#: package-relative constant resolved at import time.  Kept as a
+#: function so import has no filesystem side effects (B1).
+def default_db_path() -> str:
+    """Return the resolved default registry database path (call-time)."""
+    return resolve_or_raise()
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS _meta (
@@ -159,6 +195,57 @@ def _utcnow() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _decode_json_object(
+    row: sqlite3.Row,
+    field: str,
+    dataset_id: str,
+    *,
+    missing_is_empty: bool = False,
+) -> Dict[str, Any]:
+    if field not in row.keys():
+        if missing_is_empty:
+            return {}
+        raise CorruptDatasetFieldError(dataset_id, field, "field is missing")
+
+    # Older registry rows use NULL, empty text, or JSON null for no metadata.
+    raw = row[field]
+    if raw is None or raw == "":
+        return {}
+    try:
+        value = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError, TypeError) as exc:
+        raise CorruptDatasetFieldError(
+            dataset_id, field, f"malformed JSON ({exc})",
+        ) from exc
+
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        cause = ValueError("expected a JSON object")
+        raise CorruptDatasetFieldError(
+            dataset_id, field, str(cause),
+        ) from cause
+    return value
+
+
+def _decode_allow_subunit(raw: Any, dataset_id: str) -> bool:
+    try:
+        value = int(raw or 0)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise CorruptDatasetFieldError(
+            dataset_id, "allow_subunit", "expected an integer 0 or 1",
+        ) from exc
+    if isinstance(raw, float) and raw != value:
+        raise CorruptDatasetFieldError(
+            dataset_id, "allow_subunit", "expected an integer 0 or 1",
+        )
+    if value not in (0, 1):
+        raise CorruptDatasetFieldError(
+            dataset_id, "allow_subunit", "expected an integer 0 or 1",
+        )
+    return bool(value)
+
+
 def _row_to_dataset(row: sqlite3.Row) -> Dataset:
     dataset_id = row["dataset_id"]
     profile_raw = row["capability_profile"]
@@ -166,7 +253,7 @@ def _row_to_dataset(row: sqlite3.Row) -> Dataset:
     if profile_raw not in (None, "null", ""):
         try:
             profile = json.loads(profile_raw)
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, UnicodeDecodeError, TypeError) as exc:
             raise CorruptCapabilityProfileError(
                 dataset_id, f"malformed JSON ({exc})"
             ) from exc
@@ -179,6 +266,12 @@ def _row_to_dataset(row: sqlite3.Row) -> Dataset:
                 ) from exc
     allow_subunit_raw = row["allow_subunit"] if "allow_subunit" in row.keys() else 0
     locale_raw = row["locale"] if "locale" in row.keys() else None
+    column_mapping = _decode_json_object(
+        row, "column_mapping", dataset_id,
+    )
+    value_type_hints = _decode_json_object(
+        row, "value_type_hints", dataset_id, missing_is_empty=True,
+    )
     try:
         return Dataset(
             dataset_id=dataset_id,
@@ -188,12 +281,10 @@ def _row_to_dataset(row: sqlite3.Row) -> Dataset:
             source_filename=row["source_filename"],
             file_path=row["file_path"],
             currency=row["currency"],
-            allow_subunit=bool(int(allow_subunit_raw or 0)),
+            allow_subunit=_decode_allow_subunit(allow_subunit_raw, dataset_id),
             locale=locale_raw,
-            column_mapping=json.loads(row["column_mapping"]) or {},
-            value_type_hints=json.loads(
-                row["value_type_hints"] if "value_type_hints" in row.keys() else "{}"
-            ) or {},
+            column_mapping=column_mapping,
+            value_type_hints=value_type_hints,
             capability_profile=profile,
             active_index=row["active_index"],
             active_alias=row["active_alias"],
@@ -203,11 +294,14 @@ def _row_to_dataset(row: sqlite3.Row) -> Dataset:
             last_ingested_at=row["last_ingested_at"],
         )
     except ValidationError as exc:
-        # Translate only locale-field errors; any other validation failure
-        # is a different corruption and must propagate untouched.
-        if all(error.get("loc") == ("locale",) for error in exc.errors()):
+        errors = exc.errors()
+        if errors and all(error.get("loc", ())[0:1] == ("locale",) for error in errors):
             raise CorruptLocaleError(dataset_id, f"validation failed ({exc})") from exc
-        raise
+        location = errors[0].get("loc", ()) if errors else ()
+        field = str(location[0]) if location else "dataset"
+        raise CorruptDatasetFieldError(
+            dataset_id, field, f"validation failed ({exc})",
+        ) from exc
 
 
 def _row_to_ingestion(row: sqlite3.Row) -> IngestionRecord:
@@ -258,18 +352,38 @@ class DatasetRepository:
     use ``check_same_thread=False`` and serialise access externally.
     """
 
-    def __init__(self, db_path: str = _DEFAULT_DB_PATH) -> None:
-        self.db_path = db_path
+    def __init__(self, db_path: str = "", read_only: bool = False) -> None:
+        # Phase 9.3 (F4): ``""`` means "resolve" (constructor arg >
+        # FINANCIAL_MCP_DB_PATH > platform data dir), at call time.
+        self.read_only = read_only
+        self.db_path = resolve_or_raise(db_path)
         self._conn: Optional[sqlite3.Connection] = None
+        if not read_only:
+            # Lazy creation: only a writable repository creates the
+            # parent data directory / database file.
+            parent = os.path.dirname(self.db_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
         self._connect()
-        self._ensure_schema()
+        if not read_only:
+            self._ensure_schema()
 
     # -- connection ---------------------------------------------------------
 
     def _connect(self) -> None:
-        self._conn = sqlite3.connect(self.db_path)
+        # Keep lock waits explicit and consistent in writable and read-only
+        # connections. SQLite still owns its normal rollback journal policy.
+        connect_options = {"timeout": 5.0}
+        if self.read_only:
+            # B1.7: mode=ro (never immutable=1) — a live database may be
+            # shared with a concurrent writer process.
+            uri = sqlite_readonly_uri(self.db_path)
+            self._conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        else:
+            self._conn = sqlite3.connect(self.db_path, timeout=5.0)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys = ON")
+        self._conn.execute("PRAGMA busy_timeout = 5000")
 
     def _ensure_schema(self) -> None:
         conn = self._conn
@@ -394,26 +508,68 @@ class DatasetRepository:
 
     def list_datasets_with_errors(
         self, include_deleted: bool = False
-    ) -> Tuple[List[Dataset], List[CorruptLocaleError]]:
-        """Like :meth:`list_datasets`, but isolates corrupt-locale rows.
+    ) -> Tuple[List[Dataset], List[CorruptDatasetRowError]]:
+        """Like :meth:`list_datasets`, but isolates corrupt metadata rows.
 
-        A single row with an invalid persisted locale is returned as a
-        :class:`CorruptLocaleError` instead of poisoning the whole
-        listing.  Other corruption (e.g. ``capability_profile``) still
-        raises as before.
+        Invalid persisted locales and capability profiles are returned as
+        typed row errors instead of poisoning healthy rows. Other failures
+        still propagate.
         """
+        query = "SELECT * FROM datasets"
+        if not include_deleted:
+            query += " WHERE status != 'deleted'"
+        return self._load_dataset_rows(include_deleted)
+
+    def _load_dataset_rows(
+        self, include_deleted: bool = False
+    ) -> Tuple[List[Dataset], List[CorruptDatasetRowError]]:
+        """Return healthy rows and isolated metadata corruption errors."""
         query = "SELECT * FROM datasets"
         if not include_deleted:
             query += " WHERE status != 'deleted'"
         rows = self.conn.execute(query).fetchall()
         datasets: List[Dataset] = []
-        errors: List[CorruptLocaleError] = []
+        errors: List[CorruptDatasetRowError] = []
         for row in rows:
             try:
                 datasets.append(_row_to_dataset(row))
-            except CorruptLocaleError as exc:
+            except CorruptDatasetRowError as exc:
                 errors.append(exc)
         return datasets, errors
+
+    def list_dataset_identities(
+        self, include_deleted: bool = False
+    ) -> List[Dict[str, Optional[str]]]:
+        """Raw identity projection of every dataset row — no ``Dataset``.
+
+        Phase 9.2 (§5.1): operator scripts correlate this listing with
+        :meth:`list_datasets_with_errors` by ``dataset_id`` so a corrupt
+        row can be classified from its stored identity columns without
+        ever constructing a ``Dataset`` (and without re-reading the row).
+
+        Identical ``include_deleted`` semantics to
+        :meth:`list_datasets`.  Deterministic ordering by
+        ``dataset_id`` (byte order).  Values are the raw persisted
+        strings — never validated, never coerced.
+        """
+        query = (
+            "SELECT dataset_id, dataset_name, source_filename, status, locale "
+            "FROM datasets"
+        )
+        if not include_deleted:
+            query += " WHERE status != 'deleted'"
+        query += " ORDER BY dataset_id"
+        rows = self.conn.execute(query).fetchall()
+        return [
+            {
+                "dataset_id": row["dataset_id"],
+                "dataset_name": row["dataset_name"],
+                "source_filename": row["source_filename"],
+                "status": row["status"],
+                "locale": row["locale"],
+            }
+            for row in rows
+        ]
 
     def update_dataset(self, dataset_id: str, **changes: Any) -> Dataset:
         """Apply an explicit mutable-metadata patch, never a stale row image."""
@@ -1127,6 +1283,37 @@ class DatasetRepository:
         )
         self.conn.commit()
         return affected.rowcount > 0
+
+    def force_fail_ingestion(self, dataset_id: str, reason: str) -> bool:
+        """Atomically fail a stuck dataset and close its open latest attempt."""
+        now = _utcnow()
+        with self.conn:
+            row = self.conn.execute(
+                "SELECT description FROM datasets WHERE dataset_id=?",
+                (dataset_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            description = row["description"] or ""
+            new_description = f"{description}\n[failed: {reason}]" if reason else description
+            changed = self.conn.execute(
+                """UPDATE datasets
+                      SET status='failed', description=?, updated_at=?
+                    WHERE dataset_id=? AND status='ingesting'""",
+                (new_description, now, dataset_id),
+            )
+            if changed.rowcount != 1:
+                return False
+            self.conn.execute(
+                """UPDATE ingestion_history
+                      SET status='failed', completed_at=?, error_message=?
+                    WHERE ingestion_id=(
+                        SELECT ingestion_id FROM ingestion_history
+                         WHERE dataset_id=? ORDER BY rowid DESC LIMIT 1
+                    ) AND status='in_progress'""",
+                (now, reason, dataset_id),
+            )
+        return True
 
     def claim_dataset_deletion(self, dataset_id: str) -> Optional[str]:
         """Conditionally claim deletion and return the resulting/current status."""

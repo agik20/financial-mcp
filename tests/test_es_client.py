@@ -238,6 +238,41 @@ class TestValidateTransaction:
         with pytest.raises(ValueError, match="amount must be non-negative"):
             validate_transaction(_valid_doc({"amount": -100}))
 
+    def test_signed_long_boundary_values_are_valid(self):
+        long_max = 9223372036854775807
+        validate_transaction(_valid_doc({
+            "amount": long_max,
+            "signed_amount": -long_max,
+        }))
+        validate_transaction(_valid_doc({
+            "type": "Income",
+            "category": "Salary",
+            "parent_category": "Financial",
+            "amount": long_max,
+            "signed_amount": long_max,
+        }))
+
+    @pytest.mark.parametrize(
+        ("amount", "signed_amount", "field"),
+        [
+            (9223372036854775808, -9223372036854775808, "amount"),
+            (-9223372036854775809, 0, "amount"),
+            (1, 9223372036854775808, "signed_amount"),
+            (1, -9223372036854775809, "signed_amount"),
+        ],
+    )
+    def test_signed_long_out_of_range_values_are_rejected(
+        self, amount, signed_amount, field,
+    ):
+        with pytest.raises(
+            ValueError,
+            match=f"{field} exceeds Elasticsearch's signed 64-bit range",
+        ):
+            validate_transaction(_valid_doc({
+                "amount": amount,
+                "signed_amount": signed_amount,
+            }))
+
     def test_float_amount(self):
         with pytest.raises(ValueError, match="amount must be an integer"):
             validate_transaction(_valid_doc({"amount": 150000.0}))
@@ -434,6 +469,25 @@ class TestGenerateActions:
         with pytest.raises(ValueError):
             list(generate_actions(str(p), "test-index"))
 
+    def test_out_of_range_batch_fails_before_actions_are_yielded(self, tmp_path):
+        long_max = 9223372036854775807
+        docs = [
+            _valid_doc(),
+            _valid_doc({
+                "transaction_id": "TX-OVERFLOW",
+                "amount": long_max + 1,
+                "signed_amount": -(long_max + 1),
+            }),
+        ]
+        p = _write_json(tmp_path, docs)
+        yielded = []
+
+        with pytest.raises(ValueError, match="amount exceeds Elasticsearch's signed 64-bit range"):
+            for action in generate_actions(str(p), "test-index"):
+                yielded.append(action)
+
+        assert yielded == []
+
     def test_file_not_found(self):
         with pytest.raises(FileNotFoundError):
             list(generate_actions("/nonexistent/path.json", "test-index"))
@@ -466,7 +520,7 @@ class TestAsyncEsClient:
 
     async def test_async_elasticsearch_constructs(self):
         """Proves aiohttp is available: construction raises ValueError if not."""
-        client = AsyncElasticsearch(hosts=["http://localhost:9200"])
+        client = AsyncElasticsearch(hosts=["http://127.0.0.1:1"])
         assert isinstance(client, AsyncElasticsearch)
         await client.close()
 
@@ -486,7 +540,12 @@ class TestAsyncEsClient:
             async with es_client.get_async_es_client():
                 pass
         options = mock_cls.call_args.kwargs
-        assert options == {"hosts": [es_client.ES_HOST]}
+        assert options == {
+            "hosts": [es_client.ES_HOST],
+            "request_timeout": 10,
+            "max_retries": 2,
+            "retry_on_timeout": True,
+        }
 
     async def test_get_async_es_client_passes_api_key_when_set(self):
         mock_cls = mock.MagicMock()
@@ -498,6 +557,9 @@ class TestAsyncEsClient:
         options = mock_cls.call_args.kwargs
         assert options["hosts"] == [es_client.ES_HOST]
         assert options["api_key"] == "test-key-123"
+        assert options["request_timeout"] == 10
+        assert options["max_retries"] == 2
+        assert options["retry_on_timeout"] is True
 
     async def test_get_async_es_client_no_api_key_when_unset(self):
         mock_cls = mock.MagicMock()
@@ -508,6 +570,9 @@ class TestAsyncEsClient:
                 pass
         options = mock_cls.call_args.kwargs
         assert "api_key" not in options
+        assert options["request_timeout"] == 10
+        assert options["max_retries"] == 2
+        assert options["retry_on_timeout"] is True
 
 
 # ---------------------------------------------------------------------------

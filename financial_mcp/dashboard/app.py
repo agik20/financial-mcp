@@ -44,7 +44,9 @@ from financial_mcp.dashboard.schemas import (
     ServiceHealth,
 )
 from financial_mcp.datasets.manager import DatasetManager, DatasetNotFound
-from financial_mcp.datasets.repository import CorruptLocaleError
+from financial_mcp.datasets.repository import (
+    CorruptDatasetRowError,
+)
 from financial_mcp.datasets.models import Dataset, IngestionRecord
 from financial_mcp.es_client import create_es_client, dataset_alias
 from financial_mcp.ingest import MappingRequired, ingest_dataset_csv
@@ -79,6 +81,7 @@ _UPLOAD_REQUEST_MAX_BYTES = _UPLOAD_MAX_BYTES + _MULTIPART_OVERHEAD_BYTES
 _UPLOAD_CHUNK_BYTES = 64 * 1024
 _MAX_CONCURRENT_UPLOADS = 2
 _MAX_PENDING_INGESTIONS = 8
+_MAX_RETAINED_OPERATIONS = 1000
 _UPLOAD_BODY_TIMEOUT_SECONDS = 120
 _UPLOAD_DIRECTORY_RE = re.compile(
     r"^financial-mcp-dashboard-(\d+)-([0-9a-f]{32})$"
@@ -167,6 +170,7 @@ class _OperationStore:
                 raise RuntimeError("upload admission reservation was lost")
             self._upload_reservations.pop(reservation_id)
             self._operations[operation.operation_id] = operation
+            self._prune_terminal_operations()
 
     def release_upload(self, reservation_id: str) -> None:
         with self._lock:
@@ -190,6 +194,18 @@ class _OperationStore:
                 "needs_investigation",
             ):
                 self._active_datasets.discard(operation.dataset_id)
+                self._prune_terminal_operations()
+
+    def _prune_terminal_operations(self) -> None:
+        """Bound process memory while retaining all queued/running work."""
+        terminal = [
+            operation_id
+            for operation_id, operation in self._operations.items()
+            if operation.status not in ("queued", "running")
+        ]
+        excess = len(self._operations) - _MAX_RETAINED_OPERATIONS
+        for operation_id in terminal[:max(0, excess)]:
+            self._operations.pop(operation_id, None)
 
     def get(self, operation_id: str) -> Optional[_Operation]:
         with self._lock:
@@ -1279,9 +1295,11 @@ def create_app(
         sqlite_health = ServiceHealth(status="ok")
         es_health = ServiceHealth(status="ok")
 
+        corrupt_count = 0
         try:
             with _manager_scope(manager_factory) as manager:
-                manager.list_datasets_with_errors()
+                _datasets, metadata_errors = manager.list_datasets_with_errors()
+                corrupt_count = len(metadata_errors)
         except Exception as exc:
             logger.warning("Dashboard SQLite health check failed (%s)", type(exc).__name__)
             sqlite_health = ServiceHealth(
@@ -1339,7 +1357,11 @@ def create_app(
 
         overall: Literal["ok", "degraded"] = (
             "ok"
-            if sqlite_health.status == "ok" and es_health.status == "ok"
+            if (
+                sqlite_health.status == "ok"
+                and es_health.status == "ok"
+                and corrupt_count == 0
+            )
             else "degraded"
         )
         return HealthResponse(
@@ -1348,16 +1370,51 @@ def create_app(
             dashboard=ServiceHealth(status="ok"),
             sqlite=sqlite_health,
             elasticsearch=es_health,
+            metadata=ServiceHealth(
+                status="degraded" if corrupt_count else "ok",
+                error_code="dataset_metadata_corrupt" if corrupt_count else None,
+                message=(
+                    "One or more dataset rows have corrupt metadata."
+                    if corrupt_count else None
+                ),
+            ),
+            corrupt_dataset_count=corrupt_count,
             upload_max_bytes=_UPLOAD_MAX_BYTES,
+        )
+
+    @application.get("/api/ready")
+    def get_ready() -> JSONResponse:
+        health = get_health()
+        infrastructure_ready = (
+            health.sqlite.status == "ok"
+            and health.elasticsearch.status != "unavailable"
+        )
+        return JSONResponse(
+            status_code=200 if infrastructure_ready else 503,
+            content={
+                "status": "ready" if infrastructure_ready else "not_ready",
+                "checked_at": health.checked_at,
+                "metadata": health.metadata.model_dump(),
+                "corrupt_dataset_count": health.corrupt_dataset_count,
+            },
         )
 
     @application.get("/api/datasets")
     def list_datasets() -> dict[str, Any]:
-        # Phase 8.2 Stage 2.2: corrupt-locale rows are isolated instead of
-        # poisoning the whole listing — healthy datasets remain reachable
-        # and the corrupt ones are surfaced as explicit metadata errors.
+        # Corrupt locale/profile rows are isolated instead of poisoning the
+        # whole listing; healthy datasets remain reachable and corrupt rows
+        # are surfaced as explicit metadata errors.
+        # Phase 9.2: two-source listing.  Corrupt rows are isolated and
+        # classified from the raw identity projection (never reconstructed
+        # into a Dataset), so a bad locale can never poison the healthy
+        # listing and a corrupt row stays visible with its persisted
+        # identity columns alongside its error.
         with _manager_scope(manager_factory) as manager:
-            datasets, locale_errors = manager.list_datasets_with_errors()
+            datasets, metadata_errors = manager.list_datasets_with_errors()
+            identities = {
+                row["dataset_id"]: row
+                for row in manager.list_dataset_identities()
+            }
         active = [dataset for dataset in datasets if dataset.status == "active"]
         payload: dict[str, Any] = {
             "count": len(datasets),
@@ -1367,11 +1424,23 @@ def create_app(
             ),
             "datasets": [_dataset_response(dataset).model_dump() for dataset in datasets],
         }
-        if locale_errors:
-            payload["metadata_errors"] = [
-                {"dataset_id": exc.dataset_id, "error": str(exc)}
-                for exc in locale_errors
-            ]
+        if metadata_errors:
+            error_entries = []
+            for exc in metadata_errors:
+                row = identities.get(exc.dataset_id, {})
+                entry = {
+                    "dataset_id": exc.dataset_id,
+                    "dataset_name": row.get("dataset_name"),
+                    "source_filename": row.get("source_filename"),
+                    "status": row.get("status"),
+                    "locale": row.get("locale"),
+                    "metadata_field": exc.metadata_field,
+                    "error": (
+                        f"Dataset {exc.dataset_id!r} has corrupt metadata."
+                    ),
+                }
+                error_entries.append(entry)
+            payload["metadata_errors"] = error_entries
         return payload
 
     @application.post(
@@ -1412,12 +1481,12 @@ def create_app(
                         "Dataset was not found.",
                     ).model_dump(),
                 ) from exc
-            except CorruptLocaleError as exc:
+            except CorruptDatasetRowError as exc:
                 raise HTTPException(
                     status_code=409,
                     detail=_error_response(
                         "dataset_metadata_error",
-                        str(exc),
+                        f"Dataset {exc.dataset_id!r} has corrupt metadata.",
                     ).model_dump(),
                 ) from exc
             records = manager.ingestion_history(dataset_id)
@@ -1535,12 +1604,12 @@ def create_app(
                             "Dataset was not found.",
                         ).model_dump(),
                     ) from exc
-                except CorruptLocaleError as exc:
+                except CorruptDatasetRowError as exc:
                     raise HTTPException(
                         status_code=409,
                         detail=_error_response(
                             "dataset_metadata_error",
-                            str(exc),
+                            f"Dataset {exc.dataset_id!r} has corrupt metadata.",
                         ).model_dump(),
                     ) from exc
                 if (
@@ -1646,12 +1715,12 @@ def create_app(
                         "Dataset was not found.",
                     ).model_dump(),
                 ) from exc
-            except CorruptLocaleError as exc:
+            except CorruptDatasetRowError as exc:
                 raise HTTPException(
                     status_code=409,
                     detail=_error_response(
                         "dataset_metadata_error",
-                        str(exc),
+                        f"Dataset {exc.dataset_id!r} has corrupt metadata.",
                     ).model_dump(),
                 ) from exc
         return _dataset_response(dataset)
@@ -1673,7 +1742,7 @@ def create_app(
     @application.get("/api/elasticsearch/indices")
     def get_elasticsearch_indices() -> dict[str, Any]:
         with _manager_scope(manager_factory) as manager:
-            datasets, _locale_errors = manager.list_datasets_with_errors()
+            datasets, _metadata_errors = manager.list_datasets_with_errors()
         client: Optional[Elasticsearch] = None
         try:
             client = es_client_factory()
