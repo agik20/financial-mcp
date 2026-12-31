@@ -195,7 +195,7 @@ complete Python matrix, clean-install checks, secret scan, integration test,
 mypy, and dependency-drift validation run in GitHub Actions; a local unit run
 does not claim those hosted checks.
 
-The GitHub Actions workflow is configured to run non-integration tests and clean-install/package smoke checks on Python 3.11, 3.12, 3.13, and 3.14. Hosted run [#52670889956](https://github.com/agik20/financial-mcp/actions/runs/52670889956) passed both matrices, mypy, dependency-drift checks, Elasticsearch integration against disposable Elasticsearch 8.17.0, and Gitleaks on candidate commit `b14a06a729ddd51d5cb38b04f1d3682b71dd905b`. These results validate that commit in CI; they do not establish production deployment or production-data safety, and the candidate has not been merged into `main`. The repository does not currently configure a separate lint job.
+The GitHub Actions workflow is configured to run non-integration tests and clean-install/package smoke checks on Python 3.11, 3.12, 3.13, and 3.14. Hosted run [#52750748602](https://github.com/agik20/financial-mcp/actions/runs/52750748602) passed both matrices, mypy, dependency-drift checks, Elasticsearch integration against disposable Elasticsearch 8.17.0, and Gitleaks on candidate commit `bf78ac07e317a8638e7f7c89d5a25a744e0edda7`. These results validate that commit in CI; they do not establish production deployment or production-data safety, and the candidate has not been merged into `main`. The repository does not currently configure a separate lint job.
 
 ## Known limitations
 

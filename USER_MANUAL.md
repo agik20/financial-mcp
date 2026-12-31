@@ -451,12 +451,12 @@ An unambiguous failure before an alias switch is recorded as failed; an existing
 
 The project declares Python support as `>=3.11`; this declaration is distinct
 from the specific versions validated by CI. The workflow is configured for
-Python 3.11, 3.12, 3.13, and 3.14. Hosted [Actions run #52670889956](https://github.com/agik20/financial-mcp/actions/runs/52670889956)
+Python 3.11, 3.12, 3.13, and 3.14. Hosted [Actions run #52750748602](https://github.com/agik20/financial-mcp/actions/runs/52750748602)
 passed non-integration tests and clean-install/package smoke checks on all four
 versions, plus mypy and dependency-drift checks on Python 3.14. Its separate
 Elasticsearch integration job passed against the disposable Elasticsearch
 8.17.0 service, and Gitleaks passed. This evidence applies to candidate commit
-`b14a06a729ddd51d5cb38b04f1d3682b71dd905b`; it is hosted CI validation, not
+`bf78ac07e317a8638e7f7c89d5a25a744e0edda7`; it is hosted CI validation, not
 proof of production deployment or production-data safety, and the candidate
 has not been merged into `main`. Previously recorded local test evidence is
 Python 3.12.3 and 3.14.
